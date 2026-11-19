@@ -1972,8 +1972,18 @@ function createSshRequest(fetcher, lifetime) {
     '/hosts', '/connect', '/disconnect', '/stop', '/interaction', '/ports',
     '/web/list', '/web/open', '/web/attach', '/web/stop', '/web/discovered', '/web/discovered/attach',
     '/web/discovered/stop', '/web/discovered/restart', '/web/discovered/sync', '/cleanup-runtime',
+    '/job/get', '/job/cancel',
   ]);
   const error = (code) => Object.assign(new Error(code), { code });
+  const JOB_POLL_MS = 150;
+  // A poll delay that rejects with the caller's cancellation, so an abandoned
+  // operation also cancels its server-side job instead of leaving it running.
+  const jobDelay = (ms, signal) => new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(error('OPERATION_CANCELLED')); return; }
+    const timer = setTimeout(() => { signal?.removeEventListener?.('abort', onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(timer); reject(error('OPERATION_CANCELLED')); };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
   return async (path, { body = {}, signal } = {}) => {
     if (!getPaths.has(path) && !postPaths.has(path)) throw error('WORKSPACE_INVALID_REQUEST');
     const combined = lifetime && signal ? AbortSignal.any([lifetime, signal]) : lifetime ?? signal;
@@ -1991,6 +2001,34 @@ function createSshRequest(fetcher, lifetime) {
       value = await response.json();
     } catch { throw error(combined?.aborted ? 'OPERATION_CANCELLED' : 'SSH_REMOTE_UNREACHABLE'); }
     if (combined?.aborted) throw error('OPERATION_CANCELLED');
+    // Long operations (connect, sync, open) answer 202 + a job id and keep
+    // running on the Host. The outcome is read back through short job/get
+    // polls; an aborted caller cancels the job so nothing is left running.
+    if (response.status === 202 && typeof value?.job?.id === 'string') {
+      const id = value.job.id;
+      const read = () => fetcher('/api/ssh-remote/job/get', {
+        method: 'POST', credentials: 'same-origin', signal: combined,
+        headers: { accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify({ id }),
+      });
+      const cancel = () => {
+        void fetcher('/api/ssh-remote/job/cancel', {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }), keepalive: true,
+        }).catch(() => {});
+      };
+      for (;;) {
+        if (combined?.aborted) { cancel(); throw error('OPERATION_CANCELLED'); }
+        let state = null;
+        try { state = await (await read()).json(); } catch { cancel(); throw error(combined?.aborted ? 'OPERATION_CANCELLED' : 'SSH_REMOTE_UNREACHABLE'); }
+        if (combined?.aborted) { cancel(); throw error('OPERATION_CANCELLED'); }
+        if (state?.ok !== true || !state?.job) {
+          throw error(/^[A-Z][A-Z0-9_]{0,63}$/.test(state?.error?.code) ? state.error.code : 'SSH_REMOTE_UNREACHABLE');
+        }
+        if (state.job.phase === 'done') { value = state.job.result ?? null; break; }
+        if (state.job.phase === 'failed') { value = { ok: false, error: state.job.error }; break; }
+        try { await jobDelay(JOB_POLL_MS, combined); } catch { cancel(); throw error('OPERATION_CANCELLED'); }
+      }
+    }
     if (!response.ok || value?.ok === false) {
       const code = /^[A-Z][A-Z0-9_]{0,63}$/.test(value?.error?.code) ? value.error.code : 'SSH_REMOTE_UNREACHABLE';
       throw error(code);

@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import { ConnectionStore } from './store.js';
 import { SshRemoteService } from './service.js';
+import { createJobStore } from './jobs.js';
 import { DEFAULT_PROFILE_ID, normalizeProfileId } from './profiles.js';
 import { SshRemoteError } from './ssh/errors.js';
 import { publicError, safeMessage } from './diagnostics.js';
@@ -17,7 +18,7 @@ function json(value, status = 200) {
 }
 
 function httpStatus(code) {
-  if (code === 'HOST_NOT_FOUND') return 404;
+  if (code === 'HOST_NOT_FOUND' || code === 'REMOTE_JOB_NOT_FOUND') return 404;
   if (code === 'SERVICE_DISPOSED') return 503;
   if (code === 'SYNC_CONFIRMATION_REQUIRED' || code === 'HOST_BUSY'
     || code === 'HOST_NOT_CONNECTED' || code === 'PROFILE_NOT_WEB' || code === 'REMOTE_INSTANCE_UNAVAILABLE'
@@ -207,10 +208,21 @@ export async function apply(ctx, config = {}) {
     credentials: ctx.credentials,
     // Read lazily: the config editor may load after this plugin does.
     configEditor: () => ctx.get?.('configEditor') ?? null,
+    ...config.service,
   });
   let eventClients = 0;
+  // SSH dials, remote exec round trips and a full sync can run for minutes.
+  // They are jobs: the route answers 202 + { ok: true, job: { id } } at once
+  // and the work keeps running here, so DSH Desktop's ten-second drain of
+  // in-flight /api requests before an update never waits on one.
+  const jobs = createJobStore({
+    codeOf: (cause) => {
+      const code = publicError(cause)?.code;
+      return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/u.test(code) ? code : 'REMOTE_OPERATION_FAILED';
+    },
+  });
 
-  function route(path, methods, handler, { events = false } = {}) {
+  function route(path, methods, handler, { events = false, job = false } = {}) {
     ctx.effect(() => ctx.connection.fetch.register({
       path,
       methods,
@@ -222,7 +234,12 @@ export async function apply(ctx, config = {}) {
           return sse(service, request, () => { eventClients -= 1; });
         }
         try {
-          return json(await handler(request));
+          const input = await body(request);
+          if (job) {
+            const id = jobs.start('ssh-remote: ' + path, (signal) => handler(input, signal, request));
+            return Response.json({ ok: true, job: { id } }, { status: 202, headers: JSON_HEADERS });
+          }
+          return json(await handler(input, request.signal, request));
         } catch (cause) {
           await recordRouteFailure(request, cause);
           return errorResponse(cause);
@@ -233,30 +250,30 @@ export async function apply(ctx, config = {}) {
 
   route('/api/ssh-remote/status', ['GET'], () => service.status());
   route('/api/ssh-remote/events', ['GET'], null, { events: true });
-  route('/api/ssh-remote/ssh-hosts', ['GET', 'POST'], async (request) => {
-    const input = await body(request);
+  route('/api/ssh-remote/job/get', ['POST'], (input) => {
+    const job = jobs.get(input.id);
+    if (!job) throw new SshRemoteError('REMOTE_JOB_NOT_FOUND', 'The job is no longer available.');
+    return { ok: true, job };
+  });
+  route('/api/ssh-remote/job/cancel', ['POST'], (input) => {
+    if (typeof input.id !== 'string' || !input.id) throw new SshRemoteError('INVALID_REQUEST', 'A job id is required.');
+    return { ok: true, cancelled: jobs.cancel(input.id) };
+  });
+  route('/api/ssh-remote/ssh-hosts', ['GET', 'POST'], (input, signal, request) => {
     const query = request.method === 'GET' ? new URL(request.url).searchParams.get('query') ?? '' : input.query ?? '';
     return service.sshHosts({ query });
   });
-  route('/api/ssh-remote/hosts', ['POST'], async (request) => {
-    const input = await body(request);
+  route('/api/ssh-remote/hosts', ['POST'], (input) => {
     if (input.action === 'remove' || input.op === 'remove') return service.remove(hostId(input));
     if (input.action !== undefined && input.action !== 'upsert') throw new SshRemoteError('INVALID_REQUEST', 'hosts action must be upsert or remove.');
     const value = input.host ?? input;
     if (value.hostId !== undefined && value.id === undefined) value.id = value.hostId;
     return service.upsert(value);
   });
-  route('/api/ssh-remote/connect', ['POST'], async (request) => {
-    const input = await body(request);
-    return service.connect(hostId(input));
-  });
-  route('/api/ssh-remote/disconnect', ['POST'], async (request) => service.disconnect(hostId(await body(request))));
-  route('/api/ssh-remote/stop', ['POST'], async (request) => {
-    const input = await body(request);
-    return service.stop(hostId(input), { instanceId: input.instanceId });
-  });
-  route('/api/ssh-remote/web/list', ['POST'], async (request) => {
-    const input = await body(request);
+  route('/api/ssh-remote/connect', ['POST'], (input) => service.connect(hostId(input)), { job: true });
+  route('/api/ssh-remote/disconnect', ['POST'], (input) => service.disconnect(hostId(input)));
+  route('/api/ssh-remote/stop', ['POST'], (input) => service.stop(hostId(input), { instanceId: input.instanceId }), { job: true });
+  route('/api/ssh-remote/web/list', ['POST'], async (input) => {
     const listed = await service.webList(hostId(input));
     return {
       ok: true,
@@ -265,74 +282,50 @@ export async function apply(ctx, config = {}) {
       profilesSource: listed.profilesSource,
       connected: listed.connected,
     };
-  });
-  route('/api/ssh-remote/web/open', ['POST'], async (request) => {
-    const input = await body(request);
+  }, { job: true });
+  route('/api/ssh-remote/web/open', ['POST'], async (input, signal) => {
     const host = await service.webOpen(hostId(input), {
       profileId: profileId(input),
       profileName: typeof input.profileName === 'string' ? input.profileName.slice(0, 256) : undefined,
-      signal: request.signal,
+      signal,
     });
     return { ok: true, instanceId: host.instanceId, url: host.url, profileId: host.profileId };
-  });
+  }, { job: true });
   // Hosts on the remote machine that this manager did not start. Read-only:
   // the card's authenticated URL is only handed out by the attach route.
-  route('/api/ssh-remote/web/discovered', ['POST'], async (request) => {
-    const input = await body(request);
-    return service.discoveredHosts(hostId(input), { signal: request.signal });
-  });
-  // The four routes below run multi-step remote changes. They deliberately do
-  // not forward the request signal: a closed panel must not abort a change
-  // halfway through, so the service owns each operation's lifetime instead
-  // (HOST_BUSY while one is already running).
-  route('/api/ssh-remote/web/discovered/stop', ['POST'], async (request) => {
-    const input = await body(request);
-    return service.stopDiscovered(hostId(input), {
-      instanceId: typeof input.instanceId === 'string' ? input.instanceId : '',
-    });
-  });
-  route('/api/ssh-remote/cleanup-runtime', ['POST'], async (request) => {
-    const input = await body(request);
-    return service.cleanupRemoteRuntime(hostId(input));
-  });
-  route('/api/ssh-remote/web/discovered/sync', ['POST'], async (request) => {
-    const input = await body(request);
-    return service.syncDiscovered(hostId(input), {
-      instanceId: typeof input.instanceId === 'string' ? input.instanceId : '',
-    });
-  });
-  route('/api/ssh-remote/web/discovered/restart', ['POST'], async (request) => {
-    const input = await body(request);
-    return service.restartDiscovered(hostId(input), {
-      instanceId: typeof input.instanceId === 'string' ? input.instanceId : '',
-    });
-  });
-  route('/api/ssh-remote/web/discovered/attach', ['POST'], async (request) => {
-    const input = await body(request);
-    return service.attachDiscovered(hostId(input), {
-      instanceId: typeof input.instanceId === 'string' ? input.instanceId : '',
-      signal: request.signal,
-    });
-  });
-  route('/api/ssh-remote/web/attach', ['POST'], async (request) => {
-    const input = await body(request);
+  route('/api/ssh-remote/web/discovered', ['POST'], (input, signal) => service.discoveredHosts(hostId(input), { signal }), { job: true });
+  // The four routes below run multi-step remote changes as jobs. The job owns
+  // the operation's signal, so a closed panel cannot abort a change halfway
+  // through; a second operation on the same host answers HOST_BUSY.
+  route('/api/ssh-remote/web/discovered/stop', ['POST'], (input) => service.stopDiscovered(hostId(input), {
+    instanceId: typeof input.instanceId === 'string' ? input.instanceId : '',
+  }), { job: true });
+  route('/api/ssh-remote/cleanup-runtime', ['POST'], (input) => service.cleanupRemoteRuntime(hostId(input)), { job: true });
+  route('/api/ssh-remote/web/discovered/sync', ['POST'], (input) => service.syncDiscovered(hostId(input), {
+    instanceId: typeof input.instanceId === 'string' ? input.instanceId : '',
+  }), { job: true });
+  route('/api/ssh-remote/web/discovered/restart', ['POST'], (input) => service.restartDiscovered(hostId(input), {
+    instanceId: typeof input.instanceId === 'string' ? input.instanceId : '',
+  }), { job: true });
+  route('/api/ssh-remote/web/discovered/attach', ['POST'], (input, signal) => service.attachDiscovered(hostId(input), {
+    instanceId: typeof input.instanceId === 'string' ? input.instanceId : '',
+    signal,
+  }), { job: true });
+  route('/api/ssh-remote/web/attach', ['POST'], async (input) => {
     const host = await service.webAttach(hostId(input), { instanceId: instanceId(input) });
     return { ok: true, instanceId: host.instanceId, url: host.url, profileId: host.profileId };
-  });
-  route('/api/ssh-remote/web/stop', ['POST'], async (request) => {
-    const input = await body(request);
+  }, { job: true });
+  route('/api/ssh-remote/web/stop', ['POST'], async (input) => {
     const stopped = await service.webStop(hostId(input), { instanceId: instanceId(input) });
     return { ok: true, instanceId: stopped.instanceId, profileId: stopped.profileId };
-  });
-  route('/api/ssh-remote/autoconnect', ['POST'], async (request) => {
-    const input = await body(request);
+  }, { job: true });
+  route('/api/ssh-remote/autoconnect', ['POST'], async (input) => {
     const id = hostId(input);
     if (typeof input.autoConnect !== 'boolean') throw new SshRemoteError('INVALID_REQUEST', 'autoConnect must be boolean.');
     const result = await service.upsert({ id, autoConnect: input.autoConnect });
     return { ok: true, host: result.host };
   });
-  route('/api/ssh-remote/interaction', ['POST'], async (request) => {
-    const input = await body(request);
+  route('/api/ssh-remote/interaction', ['POST'], (input) => {
     if (typeof input.requestId !== 'string' || !input.requestId) throw new SshRemoteError('INVALID_REQUEST', 'requestId is required.');
     const handled = input.cancel === true
       ? service.interactions.cancel(input.requestId)
@@ -340,8 +333,7 @@ export async function apply(ctx, config = {}) {
     if (!handled) throw new SshRemoteError('INTERACTION_NOT_FOUND', 'The interaction is no longer active.');
     return { ok: true, handled: true };
   });
-  route('/api/ssh-remote/ports', ['POST'], async (request) => {
-    const input = await body(request);
+  route('/api/ssh-remote/ports', ['POST'], async (input) => {
     const id = hostId(input);
     let result = null;
     if (input.action === 'add') result = await service.addPort(id, input.forward ?? input);
@@ -353,6 +345,7 @@ export async function apply(ctx, config = {}) {
   // Hot reload replaces this plugin without restarting the app: the storage
   // domain must be closed here or the next instance cannot open it.
   ctx.effect(() => async () => {
+    jobs.dispose();
     await service.close();
     await store.close();
   });

@@ -13,8 +13,11 @@ const PREFIX = '/api/workspace-shell';
 const SECRET = 'private-token-never-appear';
 const POST_ROUTES = [
   '/catalog', '/web/open', '/web/attach', '/web/attach-discovered', '/tui/open', '/terminal/read', '/terminal/write', '/terminal/resize', '/runtime/stop', '/runtime/close-owner', '/hosts/upgrade',
+  '/job/get', '/job/cancel',
   '/tab-order/get', '/tab-order/set', '/tab-appearance/get', '/tab-appearance/set',
 ];
+// Routes whose work runs as a local job: they answer 202 + { job: { id } }.
+const JOB_ROUTES = new Set(['/web/open', '/tui/open', '/runtime/stop', '/hosts/upgrade', '/runtime/close-owner']);
 const GET_ROUTES = ['/terminal', '/assets/xterm.js', '/assets/addon-fit.js', '/assets/terminal-document.js', '/assets/xterm.css'];
 
 function deferred() {
@@ -114,12 +117,23 @@ async function responseJson(response) {
   return response.json();
 }
 
-test('registers exactly twenty routes with the real connection method/body contract', async (t) => {
+/** Reads a submitted job back through job/get until it settles. */
+async function settle(state, id) {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const job = (await responseJson(await call(state, '/job/get', { input: { id } }))).result;
+    if (job && job.phase !== 'running') return job;
+    if (Date.now() > deadline) throw new Error(`job ${id} did not settle`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+test('registers exactly twenty-two routes with the real connection method/body contract', async (t) => {
   const state = setup(t);
   assert.deepEqual([...state.routes.keys()].sort(), [...POST_ROUTES, ...GET_ROUTES].map((path) => PREFIX + path).sort());
   for (const path of POST_ROUTES) {
     assert.deepEqual(state.routes.get(PREFIX + path).methods, ['POST']);
-    assert.equal(state.routes.get(PREFIX + path).requestBody, 'streaming');
+    assert.equal(state.routes.get(PREFIX + path).requestBody, 'buffered');
   }
   for (const path of GET_ROUTES) {
     assert.deepEqual(state.routes.get(PREFIX + path).methods, ['GET']);
@@ -129,7 +143,7 @@ test('registers exactly twenty routes with the real connection method/body contr
   assert.equal(state.routes.size, 0);
 });
 
-test('POST routes project known kwargs and preserve the Request signal instead of a body signal', async (t) => {
+test('POST routes project known kwargs and the job owns the signal', async (t) => {
   const state = setup(t);
   const controller = new AbortController();
   const cases = [
@@ -144,23 +158,26 @@ test('POST routes project known kwargs and preserve the Request signal instead o
     ['/runtime/stop', { runtimeId: 'runtime-tui', ownerId: 'owner' }],
     ['/hosts/upgrade', { runtimeId: 'runtime-web', ownerId: 'owner' }],
   ];
-  let actualRequestSignal;
   for (const [suffix, input, signal] of cases) {
     const response = await call(state, suffix, {
       input: { ...input, unknownKwarg: SECRET },
-      ...(signal ? { signal, onRequest: (request) => { actualRequestSignal = request.signal; } } : {}),
+      ...(signal ? { signal } : {}),
     });
-    assert.equal(response.status, 200);
-    assert.equal((await responseJson(response)).ok, true);
+    const body = await responseJson(response);
+    assert.equal(response.status, JOB_ROUTES.has(suffix) ? 202 : 200);
+    assert.equal(body.ok, true);
+    if (JOB_ROUTES.has(suffix)) await settle(state, body.job.id);
   }
   assert.deepEqual(state.service.calls.map((call) => call.method), ['catalog', 'openWeb', 'attachWeb', 'attachDiscovered', 'openTui', 'readTerminal', 'writeTerminal', 'resizeTerminal', 'stop', 'upgrade']);
   for (const call of state.service.calls) assert.equal('unknownKwarg' in call.input, false);
   const open = state.service.calls[1].input;
-  assert.equal(open.signal, actualRequestSignal);
-  assert.equal(open.signal === actualRequestSignal, true);
+  // The job owns the signal: live, not aborted, and never the request body's.
+  assert.equal(typeof open.signal?.addEventListener, 'function');
+  assert.equal(open.signal?.aborted, false);
+  assert.notEqual(open.signal, SECRET);
+  assert.notEqual(open.signal, controller.signal);
   assert.equal(open.confirmIndependentHost, false);
   assert.equal('unknownKwarg' in open, false);
-  assert.equal(open.signal?.aborted, false);
 });
 
 test('JSON content type is required and malformed or non-object bodies fail without diagnostics', async (t) => {
@@ -209,18 +226,26 @@ test('service failures expose only allowlisted codes and never messages, causes,
       async stop() { throw Object.assign(new Error(SECRET), { code: 'RUNTIME_OWNER_MISMATCH', safe: true }); },
     }),
   });
+  // Failures inside job routes surface through job/get, never the response.
   const failed = await call(state, '/web/open', { input: { profileId: 'web', ownerId: 'owner' } });
-  assert.equal(failed.status, 400);
-  assert.deepEqual(await responseJson(failed), { ok: false, error: { code: 'WEB_STARTUP_FAILED' } });
+  assert.equal(failed.status, 202);
+  const failedJob = await settle(state, (await responseJson(failed)).job.id);
+  assert.equal(failedJob.phase, 'failed');
+  assert.deepEqual(failedJob.error, { code: 'WEB_STARTUP_FAILED' });
+
   const forbidden = await call(state, '/runtime/stop', { input: { runtimeId: 'runtime-web', ownerId: 'owner' } });
-  assert.equal(forbidden.status, 403);
-  assert.deepEqual(await responseJson(forbidden), { ok: false, error: { code: 'RUNTIME_OWNER_MISMATCH' } });
+  assert.equal(forbidden.status, 202);
+  const forbiddenJob = await settle(state, (await responseJson(forbidden)).job.id);
+  assert.equal(forbiddenJob.phase, 'failed');
+  assert.deepEqual(forbiddenJob.error, { code: 'RUNTIME_OWNER_MISMATCH' });
 
   const unknown = setup(t, { service: fakeService({ async openWeb() { throw new Error(SECRET, { cause: SECRET }); } }) });
   const response = await call(unknown, '/web/open', { input: { profileId: 'web', ownerId: 'owner' } });
-  assert.equal(response.status, 500);
-  assert.deepEqual(await responseJson(response), { ok: false, error: { code: 'WORKSPACE_REQUEST_FAILED' } });
-  assert.equal(JSON.stringify(response).includes(SECRET), false);
+  assert.equal(response.status, 202);
+  const unknownJob = await settle(unknown, (await responseJson(response)).job.id);
+  assert.equal(unknownJob.phase, 'failed');
+  assert.deepEqual(unknownJob.error, { code: 'WORKSPACE_REQUEST_FAILED' });
+  assert.equal(JSON.stringify(unknownJob).includes(SECRET), false);
 });
 
 test('the terminal document uses fixed self assets, a restrictive CSP, and no runtime or owner data', async (t) => {
@@ -286,8 +311,10 @@ test('close-owner stops only explicitly enumerated stoppable owned active TUI ru
     ownerId: 'owner',
     runtimeIds: ['owned-running', 'owned-starting', 'owned-stopping', 'web', 'foreign', 'external', 'current-local', 'exited', 'failed'],
   } });
-  assert.equal(response.status, 200);
-  assert.deepEqual((await responseJson(response)).result, { stopped: 3 });
+  assert.equal(response.status, 202);
+  const job = await settle(state, (await responseJson(response)).job.id);
+  assert.equal(job.phase, 'done');
+  assert.deepEqual(job.result, { stopped: 3 });
   assert.deepEqual(service.calls.filter((call) => call.method === 'stop').map((call) => [call.input.runtimeId, call.input.ownerId]), [
     ['owned-running', 'owner'], ['owned-starting', 'owner'], ['owned-stopping', 'owner'],
   ]);
@@ -298,8 +325,10 @@ test('close-owner rejects missing or invalid runtimeIds before reading the catal
   const invalidValues = [undefined, null, 'runtime-1', [1], ['bad/id'], Array.from({ length: 1025 }, (_, index) => `runtime-${index}`)];
   for (const runtimeIds of invalidValues) {
     const response = await call(state, '/runtime/close-owner', { input: { ownerId: 'owner', ...(runtimeIds !== undefined ? { runtimeIds } : {}) } });
-    assert.equal(response.status, 400);
-    assert.deepEqual(await responseJson(response), { ok: false, error: { code: 'INVALID_INPUT' } });
+    assert.equal(response.status, 202);
+    const job = await settle(state, (await responseJson(response)).job.id);
+    assert.equal(job.phase, 'failed');
+    assert.deepEqual(job.error, { code: 'INVALID_INPUT' });
   }
   assert.equal(state.service.calls.length, 0);
 });
@@ -397,7 +426,7 @@ test('dispose is idempotent, awaits asynchronous unregister, and removes every r
   const pending = dispose();
   assert.equal(dispose(), pending);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(state.released.length, 20);
+  assert.equal(state.released.length, 22);
   assert.equal(firstFinished, false);
   assert.equal(secondFinished, false);
   first.resolve();
@@ -407,7 +436,7 @@ test('dispose is idempotent, awaits asynchronous unregister, and removes every r
   assert.equal(secondFinished, true);
   assert.equal(state.routes.size, 0);
   await dispose();
-  assert.equal(state.released.length, 20);
+  assert.equal(state.released.length, 22);
 });
 
 test('one rejected unregister does not block other cleanup or leak its error', async (t) => {
@@ -422,7 +451,7 @@ test('one rejected unregister does not block other cleanup or leak its error', a
     assert.equal(JSON.stringify(error).includes(SECRET), false);
     return true;
   });
-  assert.equal(state.released.length, 20);
+  assert.equal(state.released.length, 22);
   assert.equal(state.routes.size, 1);
   assert.equal(state.routes.has(`${PREFIX}/catalog`), true);
 });

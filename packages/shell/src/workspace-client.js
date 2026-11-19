@@ -281,14 +281,40 @@ export function createWorkspaceClient(deps) {
     getSnapshot: () => sshConnections,
     subscribe: (listener) => { connectionListeners.add(listener); return () => connectionListeners.delete(listener); },
   });
+  // Routes that wait on subprocess startup or exit answer with 202 + a job id;
+  // the outcome is read back through short job/get polls, so no request is
+  // ever held open while the work runs. The caller's signal cancels the job.
+  const jobDelay = (ms, signal) => new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(error('OPERATION_CANCELLED')); return; }
+    const timer = setTimeout(() => { signal?.removeEventListener?.('abort', onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(timer); reject(error('OPERATION_CANCELLED')); };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
   async function api(path, input = {}, signal) {
     let response, value;
+    const post = (target, payload, extra) => fetcher('/api/workspace-shell' + target, { method: 'POST', credentials: 'same-origin',
+      headers: { accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(payload), ...extra, signal: extra?.signal ?? signal });
     try {
-      response = await fetcher('/api/workspace-shell' + path, { method: 'POST', credentials: 'same-origin',
-        headers: { accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(input), signal });
+      response = await post(path, input);
       value = await response.json();
     } catch (cause) { throw error(signal?.aborted ? 'OPERATION_CANCELLED' : 'WORKSPACE_UNREACHABLE'); }
     if (!response.ok || value?.ok !== true) throw error(codeOf(value?.error));
+    if (response.status === 202 && typeof value.job?.id === 'string') {
+      for (;;) {
+        if (signal?.aborted) {
+          void post('/job/cancel', { id: value.job.id }, { signal: undefined, keepalive: true }).catch(() => {});
+          throw error('OPERATION_CANCELLED');
+        }
+        let state;
+        try { state = await (await post('/job/get', { id: value.job.id })).json(); } catch (cause) { throw error(signal?.aborted ? 'OPERATION_CANCELLED' : 'WORKSPACE_UNREACHABLE'); }
+        if (state?.ok !== true || !state.result) throw error(codeOf(state?.error));
+        const job = state.result;
+        if (job.phase === 'done') { value = { ok: true, result: job.result }; break; }
+        if (job.phase === 'failed') { value = { ok: false, error: job.error }; break; }
+        await jobDelay(150, signal);
+      }
+      if (value?.ok !== true) throw error(codeOf(value.error));
+    }
     if (path === '/tui/open' && typeof value.result?.runtimeId === 'string') { ownedTerminals.add(value.result.runtimeId); void refresh(); }
     if (path === '/runtime/stop') ownedTerminals.delete(input.runtimeId);
     return value.result;

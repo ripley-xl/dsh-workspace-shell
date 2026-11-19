@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { createJobStore } from 'dsh-workspace-guest/session-host';
 import { validateTabAppearance, validateTabOrder } from './workspace-preferences-store.js';
 
 const PREFIX = '/api/workspace-shell';
@@ -31,6 +32,14 @@ async function body(request) {
 
 export function registerShellRoutes(ctx, service, { assetRoot = new URL('../../assets/', import.meta.url), preferences = null } = {}) {
   const releases = [];
+  // Opening a Web or TUI Host, stopping one and upgrading a profile wait on
+  // subprocess startup and exit — up to the 30 s startup budget. They run as
+  // local jobs so every request returns immediately and DSH Desktop's update
+  // hand-off (a 10 s drain of in-flight /api requests) never stalls on them.
+  const jobs = createJobStore({
+    codeOf: (cause) => cause?.safe === true && /^[A-Z][A-Z0-9_]{0,63}$/u.test(cause.code) ? cause.code : 'WORKSPACE_REQUEST_FAILED',
+  });
+  releases.push(() => { jobs.dispose(); return Promise.resolve(); });
   const handlers = {
     '/catalog': (input) => service.catalog({ ownerId: input.ownerId }),
     '/web/open': (input, signal) => service.openWeb({ profileId: input.profileId, ownerId: input.ownerId, confirmIndependentHost: input.confirmIndependentHost === true, signal }),
@@ -54,6 +63,12 @@ export function registerShellRoutes(ctx, service, { assetRoot = new URL('../../a
       if (results.some((item) => item.status === 'rejected')) throw invalid('RUNTIME_STOP_FAILED');
       return { stopped: owned.length };
     },
+    '/job/get': (input) => {
+      const job = jobs.get(input.id);
+      if (!job) throw invalid('WORKSPACE_JOB_NOT_FOUND');
+      return job;
+    },
+    '/job/cancel': (input) => ({ cancelled: jobs.cancel(input.id) }),
     // Tab order and appearance are per-profile UI preferences: unavailable
     // storage reports empty reads and unsaved writes instead of failing tab
     // creation on the Client.
@@ -75,6 +90,7 @@ export function registerShellRoutes(ctx, service, { assetRoot = new URL('../../a
       return { saved: await preferences.writeAppearance(entries) };
     },
   };
+  const jobHandlers = new Set(['/web/open', '/tui/open', '/runtime/stop', '/hosts/upgrade', '/runtime/close-owner']);
   let disposal;
   const dispose = () => {
     if (disposal) return disposal;
@@ -82,14 +98,18 @@ export function registerShellRoutes(ctx, service, { assetRoot = new URL('../../a
     disposal.catch(() => {}); return disposal;
   };
   try {
-    for (const [path, handler] of Object.entries(handlers)) releases.push(ctx.connection.fetch.register({ path: PREFIX + path, methods: ['POST'], requestBody: 'streaming', async fetch(request) {
+    for (const [path, handler] of Object.entries(handlers)) releases.push(ctx.connection.fetch.register({ path: PREFIX + path, methods: ['POST'], requestBody: 'buffered', async fetch(request) {
       try {
         const input = await body(request);
+        if (jobHandlers.has(path)) {
+          const id = jobs.start('workspace-shell:' + path.slice(1), (signal) => handler(input, signal));
+          return Response.json({ ok: true, job: { id } }, { status: 202, headers: common });
+        }
         const result = await handler(input, request.signal);
         return Response.json({ ok: true, result: result ?? null }, { headers: common });
       } catch (error) {
         const code = safeCode(error);
-        const status = code === 'REQUEST_TOO_LARGE' ? 413 : code === 'RUNTIME_OWNER_MISMATCH' ? 403 : code === 'WORKSPACE_REQUEST_FAILED' ? 500 : 400;
+        const status = code === 'REQUEST_TOO_LARGE' ? 413 : code === 'WORKSPACE_JOB_NOT_FOUND' ? 404 : code === 'RUNTIME_OWNER_MISMATCH' ? 403 : code === 'WORKSPACE_REQUEST_FAILED' ? 500 : 400;
         return Response.json({ ok: false, error: { code } }, { status, headers: common });
       }
     } }));

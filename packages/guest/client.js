@@ -1018,12 +1018,30 @@ function createSessionHostClient({ ctx, window, applyDraft }) {
   const commandIds = new Set();
   const received = new Map();
   const publish = (next) => { if (lifetime.signal.aborted) return; snapshot = { ...snapshot, ...next }; for (const fn of listeners) { try { fn(); } catch {} } };
+  // Routes that wait on other windows or other Hosts answer with 202 + a job
+  // id; the outcome is read back through short job/get polls so no request is
+  // ever held open while the work runs.
+  const cancelJob = (id) => {
+    void window.fetch('/api/workspace-session-hosts/job/cancel', { method: 'POST', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }), keepalive: true }).catch(() => {});
+  };
   async function api(route, input, signal = lifetime.signal) {
-    const response = await window.fetch('/api/workspace-session-hosts/' + route, { method: 'POST', credentials: 'same-origin',
-      headers: { 'content-type': 'application/json' }, body: JSON.stringify(input), signal: AbortSignal.any([signal, lifetime.signal]) });
+    const combined = AbortSignal.any([signal, lifetime.signal]);
+    const post = (name, value) => window.fetch('/api/workspace-session-hosts/' + name, { method: 'POST', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify(value), signal: combined });
+    const response = await post(route, input);
     const body = await response.json();
     if (!response.ok || body?.ok !== true) throw fail(body?.error?.code ?? 'SESSION_HOST_UNAVAILABLE');
-    return body.result;
+    if (response.status !== 202 || typeof body.job?.id !== 'string') return body.result;
+    for (;;) {
+      if (combined.aborted) { cancelJob(body.job.id); throw fail('SESSION_NAVIGATION_CANCELLED'); }
+      const state = await (await post('job/get', { id: body.job.id })).json();
+      if (state?.ok !== true || !state.result) throw fail(state?.error?.code ?? 'SESSION_HOST_UNAVAILABLE');
+      const job = state.result;
+      if (job.phase === 'done') return job.result;
+      if (job.phase === 'failed') throw fail(job.error?.code ?? 'SESSION_NAVIGATION_FAILED');
+      await delay(150, combined);
+    }
   }
   const currentSession = () => {
     if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null) return null;

@@ -30,6 +30,17 @@ function post(route, value, raw) {
   }));
 }
 
+/** Reads a submitted job back through job/get until it settles. */
+async function settleJob(routes, id) {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const state = await (await post(routes.get('/api/ssh-remote/job/get'), { id })).json();
+    if (state?.ok === true && state.job?.phase !== 'running') return state.job;
+    if (Date.now() > deadline) throw new Error(`job ${id} did not settle`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 test('manager routes upsert and remove hosts with structured errors', async (t) => {
   const { routes } = await routeFixture(t);
   assert.ok(inject.includes('storageDomain'));
@@ -43,9 +54,15 @@ test('manager routes upsert and remove hosts with structured errors', async (t) 
   assert.equal(status.connections.length, 1);
   assert.equal(status.dshVersion, '1.0.0');
   assert.equal(JSON.stringify(status).includes('local-secret'), false);
+  // Connect is a long operation: it answers 202 + a job id, and the structured
+  // HOST_NOT_FOUND failure surfaces through job/get.
   const missing = await post(routes.get('/api/ssh-remote/connect'), { hostId: 'missing' });
-  assert.equal(missing.status, 404);
-  assert.equal((await missing.json()).error.code, 'HOST_NOT_FOUND');
+  assert.equal(missing.status, 202);
+  const missingJob = await missing.json();
+  assert.equal(typeof missingJob.job?.id, 'string');
+  const settled = await settleJob(routes, missingJob.job.id);
+  assert.equal(settled.phase, 'failed');
+  assert.equal(settled.error.code, 'HOST_NOT_FOUND');
   const removed = await post(routes.get('/api/ssh-remote/hosts'), { action: 'remove', hostId: created.host.id });
   assert.equal((await removed.json()).removed, true);
 });

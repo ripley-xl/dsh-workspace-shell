@@ -4267,14 +4267,40 @@ function createWorkspaceClient(deps) {
     getSnapshot: () => sshConnections,
     subscribe: (listener) => { connectionListeners.add(listener); return () => connectionListeners.delete(listener); },
   });
+  // Routes that wait on subprocess startup or exit answer with 202 + a job id;
+  // the outcome is read back through short job/get polls, so no request is
+  // ever held open while the work runs. The caller's signal cancels the job.
+  const jobDelay = (ms, signal) => new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(error('OPERATION_CANCELLED')); return; }
+    const timer = setTimeout(() => { signal?.removeEventListener?.('abort', onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(timer); reject(error('OPERATION_CANCELLED')); };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
   async function api(path, input = {}, signal) {
     let response, value;
+    const post = (target, payload, extra) => fetcher('/api/workspace-shell' + target, { method: 'POST', credentials: 'same-origin',
+      headers: { accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(payload), ...extra, signal: extra?.signal ?? signal });
     try {
-      response = await fetcher('/api/workspace-shell' + path, { method: 'POST', credentials: 'same-origin',
-        headers: { accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(input), signal });
+      response = await post(path, input);
       value = await response.json();
     } catch (cause) { throw error(signal?.aborted ? 'OPERATION_CANCELLED' : 'WORKSPACE_UNREACHABLE'); }
     if (!response.ok || value?.ok !== true) throw error(codeOf(value?.error));
+    if (response.status === 202 && typeof value.job?.id === 'string') {
+      for (;;) {
+        if (signal?.aborted) {
+          void post('/job/cancel', { id: value.job.id }, { signal: undefined, keepalive: true }).catch(() => {});
+          throw error('OPERATION_CANCELLED');
+        }
+        let state;
+        try { state = await (await post('/job/get', { id: value.job.id })).json(); } catch (cause) { throw error(signal?.aborted ? 'OPERATION_CANCELLED' : 'WORKSPACE_UNREACHABLE'); }
+        if (state?.ok !== true || !state.result) throw error(codeOf(state?.error));
+        const job = state.result;
+        if (job.phase === 'done') { value = { ok: true, result: job.result }; break; }
+        if (job.phase === 'failed') { value = { ok: false, error: job.error }; break; }
+        await jobDelay(150, signal);
+      }
+      if (value?.ok !== true) throw error(codeOf(value.error));
+    }
     if (path === '/tui/open' && typeof value.result?.runtimeId === 'string') { ownedTerminals.add(value.result.runtimeId); void refresh(); }
     if (path === '/runtime/stop') ownedTerminals.delete(input.runtimeId);
     return value.result;
@@ -7501,12 +7527,30 @@ function createSessionHostClient({ ctx, window, applyDraft }) {
   const commandIds = new Set();
   const received = new Map();
   const publish = (next) => { if (lifetime.signal.aborted) return; snapshot = { ...snapshot, ...next }; for (const fn of listeners) { try { fn(); } catch {} } };
+  // Routes that wait on other windows or other Hosts answer with 202 + a job
+  // id; the outcome is read back through short job/get polls so no request is
+  // ever held open while the work runs.
+  const cancelJob = (id) => {
+    void window.fetch('/api/workspace-session-hosts/job/cancel', { method: 'POST', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }), keepalive: true }).catch(() => {});
+  };
   async function api(route, input, signal = lifetime.signal) {
-    const response = await window.fetch('/api/workspace-session-hosts/' + route, { method: 'POST', credentials: 'same-origin',
-      headers: { 'content-type': 'application/json' }, body: JSON.stringify(input), signal: AbortSignal.any([signal, lifetime.signal]) });
+    const combined = AbortSignal.any([signal, lifetime.signal]);
+    const post = (name, value) => window.fetch('/api/workspace-session-hosts/' + name, { method: 'POST', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify(value), signal: combined });
+    const response = await post(route, input);
     const body = await response.json();
     if (!response.ok || body?.ok !== true) throw fail(body?.error?.code ?? 'SESSION_HOST_UNAVAILABLE');
-    return body.result;
+    if (response.status !== 202 || typeof body.job?.id !== 'string') return body.result;
+    for (;;) {
+      if (combined.aborted) { cancelJob(body.job.id); throw fail('SESSION_NAVIGATION_CANCELLED'); }
+      const state = await (await post('job/get', { id: body.job.id })).json();
+      if (state?.ok !== true || !state.result) throw fail(state?.error?.code ?? 'SESSION_HOST_UNAVAILABLE');
+      const job = state.result;
+      if (job.phase === 'done') return job.result;
+      if (job.phase === 'failed') throw fail(job.error?.code ?? 'SESSION_NAVIGATION_FAILED');
+      await delay(150, combined);
+    }
   }
   const currentSession = () => {
     if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null) return null;

@@ -44,6 +44,29 @@ test('applying preferences backs the remote file up before replacing it', async 
     files: [{ target: 'storages/dsh-composer-plus/assistant-switch.json', text: '{"on":false}' }],
   });
   assert.deepEqual(result.synced, ['storages/dsh-composer-plus/assistant-switch.json']);
+  assert.deepEqual(result.unchanged, []);
   assert.ok(calls.some(([kind, line]) => kind === 'exec' && line.includes('bak-sync-')));
   assert.ok(calls.some(([kind, remote]) => kind === 'upload' && remote === '/home/user/.dsh/storages/dsh-composer-plus/assistant-switch.json'));
+});
+
+test('a preference that already matches is not rewritten or backed up', async () => {
+  const calls = [];
+  const channel = {
+    async exec(request) {
+      const script = String(request.args?.[1] ?? '');
+      calls.push(['exec', script]);
+      if (script.includes('printf %s "$HOME"')) return { code: 0, stdout: '/home/user', stderr: '' };
+      if (script.startsWith('cat ')) return { code: 0, stdout: '{"on":false}', stderr: '' };
+      return { code: 0, stdout: '', stderr: '' };
+    },
+    async upload(local, remote) { calls.push(['upload', remote]); },
+  };
+  const result = await applyPreferenceSync(channel, {
+    files: [{ target: 'storages/dsh-composer-plus/assistant-switch.json', text: '{"on":false}' }],
+  });
+  assert.deepEqual(result.synced, []);
+  assert.deepEqual(result.unchanged, ['storages/dsh-composer-plus/assistant-switch.json']);
+  assert.deepEqual(result.failed, []);
+  assert.equal(calls.some(([kind]) => kind === 'upload'), false, 'an identical file is not uploaded');
+  assert.equal(calls.some(([kind, line]) => kind === 'exec' && line.includes('bak-sync-')), false, 'an identical file is not backed up');
 });

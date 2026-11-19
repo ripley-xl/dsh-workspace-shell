@@ -3,7 +3,7 @@
 // card is how we find it again.
 
 import { SshRemoteError } from './ssh/errors.js';
-import { detachedCommandLine, filterLivePids, readRemoteHostCards } from './remote-hosts.js';
+import { detachedCommandLine, filterLivePids, interpreterBinDirectory, readRemoteHostCards } from './remote-hosts.js';
 
 const PROFILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const VERSION = /^[vV]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/u;
@@ -13,10 +13,6 @@ function checkProfile(profileId) {
     throw new SshRemoteError('INVALID_REQUEST', 'The profile identifier is not usable.');
   }
   return profileId;
-}
-
-function shellQuote(value) {
-  return `'${String(value).replaceAll("'", "'\\''")}'`;
 }
 
 /**
@@ -60,8 +56,12 @@ export async function startGuestHost(channel, { interpreter, profileId, workspac
   const line = detachedCommandLine(
     [interpreter.node, interpreter.dsh, '--profile', profileId, '--host', '127.0.0.1', '--port', '0', '--no-open'],
     workspace,
+    { binDirectory: interpreterBinDirectory(interpreter.node) },
   );
-  const started = await channel.exec({ command: 'sh', args: ['-c', line], signal });
+  // The login shell carries the user's nvm setup; the bin directory prefix also
+  // covers a nvm that is only loaded for interactive shells, so the Host's
+  // plugin manager can spawn `pnpm` later.
+  const started = await channel.exec({ command: 'sh', args: ['-lc', line], signal });
   if (started.code !== 0) throw new SshRemoteError('REMOTE_HOST_START_FAILED', 'The remote dsh could not be started.');
 }
 

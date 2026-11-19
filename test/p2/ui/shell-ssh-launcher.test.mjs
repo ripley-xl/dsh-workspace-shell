@@ -243,12 +243,19 @@ test('an api-level { ok: false } envelope is treated as a failure with its code'
   assert.equal(h.view.root.findAll((node) => node.type === 'button' && text(node) === 'New tab').length > 0, true);
 });
 
-test('module shape: factory, css tokens, no imports or ambient I/O', async () => {
+test('module shape: factory, css tokens, no ambient I/O, fragment imports only', async () => {
   assert.equal(typeof SshLauncher, 'function');
   assert.equal(typeof css, 'string');
   assert.ok(css.length > 2000);
+  // The build concatenates the launcher fragments and dissolves their local
+  // imports; those imports are the only ones the sources may carry.
+  const fragmentImport = /^import\s[^;]*from\s'\.\/(?:launcher\/)?(messages|normalize|components)\.js';\s*$/gm;
   const source = await readFile(new URL('../../../packages/manager/src/client/ssh-launcher.js', import.meta.url), 'utf8');
-  assert.doesNotMatch(source, /^\s*import\s/m);
+  assert.doesNotMatch(source.replace(fragmentImport, ''), /^\s*import\s/m);
+  for (const name of ['messages', 'normalize', 'components']) {
+    const fragment = await readFile(new URL(`../../../packages/manager/src/client/launcher/${name}.js`, import.meta.url), 'utf8');
+    assert.doesNotMatch(fragment.replace(fragmentImport, ''), /^\s*import\s/m, `${name}.js only imports from the fragment set`);
+  }
   assert.doesNotMatch(source, /\bfetch\s*\(/u);
   assert.doesNotMatch(source, /localStorage|sessionStorage/);
   assert.doesNotMatch(source, /WebSocket|EventSource/);
@@ -872,6 +879,84 @@ test('the sync confirmation closes once the sync finishes', async (t) => {
   await act(async () => {});
   const headings = h.view.root.findAll((node) => typeof node.props?.title === 'string' && node.props.title.includes('Sync this Web Host profile'));
   assert.equal(headings.length, 0, 'the dialog is gone after the sync completes');
+});
+
+test('a fully connected panel stops its background re-reads', async (t) => {
+  let statusCalls = 0;
+  await mountLauncher(t, {
+    handlers: {
+      '/status': () => {
+        statusCalls += 1;
+        return { ok: true, connections: connections([{ connected: true }, { connected: true, phase: 'connected' }]) };
+      },
+    },
+  });
+  await flushEffects();
+  const afterMount = statusCalls;
+  // The auto-connect loop used to re-read forever because it waited for a
+  // `connected` field the normalizer dropped; a settled panel must go quiet.
+  await new Promise((resolve) => setTimeout(resolve, 1700));
+  await flushEffects();
+  assert.equal(statusCalls, afterMount, 'no further status reads once every connection is connected');
+});
+
+test('a sync whose restart failed says so instead of claiming success', async (t) => {
+  const sync = deferred();
+  const notices = [];
+  const h = await mountLauncher(t, {
+    props: { notify: (value) => { notices.push(value.message); } },
+    handlers: {
+      '/web/discovered': () => ({ ok: true, hosts: [{ instanceId: 'inst-x', profileId: 'web', pid: 10, port: 3080 }] }),
+      '/web/discovered/sync': () => sync.promise,
+    },
+  });
+  const row = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Sync & update')[0];
+  await tap(row);
+  const confirm = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Sync & update').at(-1);
+  await tap(confirm);
+  await flushEffects(() => sync.resolve({
+    ok: true,
+    items: [{ name: 'demo', ok: true }],
+    config: { appended: ['demo-entry'] },
+    preferences: { synced: [], unchanged: [] },
+    restarted: null,
+    restartFailed: true,
+  }));
+  await act(async () => {});
+  assert.ok(notices.some((message) => /did not restart/u.test(message)),
+    `the restart failure is reported: ${JSON.stringify(notices)}`);
+  assert.equal(notices.some((message) => /the Host restarted/u.test(message)), false,
+    'the success wording is not used for a failed restart');
+});
+
+test('a long sync on one connection does not freeze the rows of another', async (t) => {
+  const sync = deferred();
+  const h = await mountLauncher(t, {
+    handlers: {
+      '/web/discovered': () => ({ ok: true, hosts: [{ instanceId: 'inst-x', profileId: 'web', pid: 10, port: 3080 }] }),
+      '/web/discovered/sync': () => sync.promise,
+    },
+  });
+  const switches = () => h.view.root.findAll((node) => node.type === 'input' && node.props.type === 'checkbox');
+  const moreButtons = () => h.view.root.findAll((node) => node.type === 'button' && /More actions/.test(label(node)));
+  const row = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Sync & update')[0];
+  await tap(row);
+  const confirm = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Sync & update').at(-1);
+  await tap(confirm);
+  assert.equal(h.of('/web/discovered/sync').length, 1);
+  // The row says what it is doing instead of going silently busy.
+  assert.ok(h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Syncing…').length >= 1,
+    'the row shows the sync in progress');
+  // Alpha is syncing; only Alpha's own controls block, Beta stays usable.
+  assert.equal(switches()[0].props.disabled, true, 'the syncing connection blocks its own switch');
+  assert.equal(switches()[1].props.disabled, false, 'the other connection is not blocked');
+  assert.equal(moreButtons()[0].props.disabled, true);
+  assert.equal(moreButtons()[1].props.disabled, false);
+  await flushEffects(() => sync.resolve({ ok: true, items: [], config: { appended: [] }, preferences: { synced: [], unchanged: [] } }));
+  await act(async () => {});
+  assert.equal(switches()[0].props.disabled, false, 'the switch recovers after the sync');
+  assert.equal(h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Syncing…').length, 0,
+    'the progress label clears with the operation');
 });
 
 test('an idle disconnect keeps the Host row actions on screen', async (t) => {

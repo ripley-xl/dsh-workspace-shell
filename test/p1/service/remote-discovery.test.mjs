@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
-import { serviceFixture } from './helpers.mjs';
+import { serviceFixture, waitFor } from './helpers.mjs';
 
 const INSTANCE = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
 
@@ -162,6 +165,8 @@ test('restart replays the card command line and waits for the new card', async (
   const respawn = fixture.state.execs.find((request) => String(request.args?.[1] ?? '').includes('nohup'));
   assert.match(respawn.args[1], /cd '\/home\/test'/u);
   assert.match(respawn.args[1], /'dsh'/u);
+  // The card served port 3080; the replay pins that port so tabs and forwards survive.
+  assert.match(respawn.args[1], /'--port' '3080'/u);
 });
 
 test('stop and restart refuse supervised or dead cards', async (t) => {
@@ -212,7 +217,7 @@ test('sync installs missing plugins, aligns configuration and restarts the Host'
     if (request.command === 'sh' && script.includes('workspace-hosts')) {
       return { code: 0, stdout: state.alive ? `${JSON.stringify(state.card)}\n` : '', stderr: '' };
     }
-    if (request.command === 'sh' && script.startsWith('exec ')) {
+    if (request.command === 'sh' && script.includes("'plugin' '--profile'")) {
       // The install runs in a login shell so `dsh plugin` can find pnpm.
       state.installs.push(script);
       return { code: 0, stdout: 'installed\n', stderr: '' };
@@ -231,6 +236,141 @@ test('sync installs missing plugins, aligns configuration and restarts the Host'
   assert.deepEqual(result.config.appended, ['local-only-entry']);
   assert.equal(state.uploaded, 1);
   assert.equal(result.restarted.instanceId, 'b'.repeat(32));
+});
+
+/**
+ * A connected host whose sync can be held open at the plugin-install step:
+ * `state.release()` lets it finish. One plugin is installable, the
+ * configuration converges without appendable entries, and the restart at the
+ * end revives the card on a new instance.
+ */
+async function gatedSyncFixture(t, { holdInstall = false, idleDisconnectMs } = {}) {
+  const localHome = mkdtempSync(path.join(os.tmpdir(), 'sync-home-'));
+  mkdirSync(path.join(localHome, 'profiles', 'desktop'), { recursive: true });
+  t.after(() => rmSync(localHome, { recursive: true, force: true }));
+  const fixture = await serviceFixture({
+    localBundles: async () => [{ name: 'dsh-missing', version: '1.0.0' }],
+    ...Number.isSafeInteger(idleDisconnectMs) ? { idleDisconnectMs } : {},
+  });
+  t.after(fixture.close);
+  fixture.service.localHome = () => localHome;
+  const record = await fixture.store.upsert({ hostAlias: 'p0-test', syncPolicy: { appearance: false } });
+  await fixture.service.connect(record.id);
+  const session = fixture.service.session(record.id);
+  const state = { alive: true, card: card(), installs: 0, gate: null, release: null };
+  state.gate = new Promise((resolve) => { state.release = resolve; });
+  session.channel.upload = async () => {};
+  session.channel.exec = async (request) => {
+    fixture.state.execs.push(request);
+    const script = String(request.args?.[1] ?? '');
+    if (request.command === 'sh' && script.includes('kill -0')) return { code: 0, stdout: state.alive ? `${state.card.pid}\n` : '', stderr: '' };
+    if (request.command === 'kill') { state.alive = false; return { code: 0, stdout: '', stderr: '' }; }
+    if (request.command === 'sh' && script.includes('profiles/web/package.json')) return { code: 0, stdout: JSON.stringify({ dependencies: {} }), stderr: '' };
+    if (request.command === 'sh' && script.includes("'plugin' '--profile'")) {
+      state.installs += 1;
+      if (holdInstall) await state.gate;
+      return { code: 0, stdout: 'installed\n', stderr: '' };
+    }
+    if (request.command === 'sh' && script.includes('nohup')) {
+      state.alive = true;
+      state.card = card({ instanceId: 'b'.repeat(32), pid: 9876, port: 3081 });
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (request.command === 'sh' && script.includes('workspace-hosts')) {
+      return { code: 0, stdout: state.alive ? `${JSON.stringify(state.card)}\n` : '', stderr: '' };
+    }
+    if (script.includes('printf %s "$HOME"')) return { code: 0, stdout: '/home/user', stderr: '' };
+    if (request.command === 'sh' && script.includes('cordis.patch.yml')) return { code: 0, stdout: '', stderr: '' };
+    if (request.command === 'node' && request.args?.includes('--dump-config')) return { code: 0, stdout: '[]\n', stderr: '' };
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  return { fixture, record, state };
+}
+
+test('a second sync on the same host is refused while one is running', async (t) => {
+  const { fixture, record, state } = await gatedSyncFixture(t, { holdInstall: true });
+  const first = fixture.service.syncDiscovered(record.id, { instanceId: INSTANCE });
+  await waitFor(() => state.installs === 1);
+  assert.equal(fixture.service.publicConnection(record.id).operation, 'sync');
+  await assert.rejects(
+    fixture.service.syncDiscovered(record.id, { instanceId: INSTANCE }),
+    (cause) => cause.code === 'HOST_BUSY',
+  );
+  state.release();
+  const result = await first;
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.items.map((item) => [item.name, item.ok]), [['dsh-missing', true]]);
+  assert.equal(fixture.service.publicConnection(record.id).operation, null);
+});
+
+test('a caller that goes away does not abort an in-flight sync', async (t) => {
+  const { fixture, record } = await gatedSyncFixture(t, {});
+  // The route layer no longer forwards the request signal: a panel closed
+  // mid-sync leaves the remote change to finish on the service's own signal.
+  const controller = new AbortController();
+  controller.abort();
+  const result = await fixture.service.syncDiscovered(record.id, { instanceId: INSTANCE, signal: controller.signal });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.items.map((item) => [item.name, item.ok]), [['dsh-missing', true]]);
+  assert.equal(result.restarted.instanceId, 'b'.repeat(32));
+});
+
+test('the idle disconnect waits for a running operation and still fires after it', async (t) => {
+  const { fixture, record, state } = await gatedSyncFixture(t, { holdInstall: true, idleDisconnectMs: 40 });
+  assert.equal(fixture.service.session(record.id).connected, true);
+  const first = fixture.service.syncDiscovered(record.id, { instanceId: INSTANCE });
+  await waitFor(() => state.installs === 1);
+  // The 40ms idle timer would have closed the channel long ago without the
+  // operation guard; a running sync must still hold a live transport.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(fixture.service.session(record.id).connected, true, 'an operation keeps the channel open');
+  state.release();
+  assert.equal((await first).ok, true);
+  await waitFor(() => fixture.service.session(record.id).connected === false, 2_000);
+});
+
+test('sync reports a failed restart instead of claiming the Host came back', async (t) => {
+  const localHome = (await import('node:fs')).mkdtempSync((await import('node:path')).join((await import('node:os')).tmpdir(), 'sync-home-'));
+  const fsMod = await import('node:fs');
+  fsMod.mkdirSync((await import('node:path')).join(localHome, 'profiles', 'web'), { recursive: true });
+  fsMod.mkdirSync((await import('node:path')).join(localHome, 'profiles', 'desktop'), { recursive: true });
+  t.after(() => fsMod.rmSync(localHome, { recursive: true, force: true }));
+  const fixture = await serviceFixture({ localBundles: async () => [{ name: 'dsh-missing', version: '1.0.0' }] });
+  t.after(fixture.close);
+  fixture.service.localHome = () => localHome;
+  const record = await fixture.store.upsert({ hostAlias: 'p0-test', syncPolicy: { appearance: false } });
+  await fixture.service.connect(record.id);
+  const session = fixture.service.session(record.id);
+  const state = { alive: true, card: card(), installs: [], uploaded: 0 };
+  session.channel.upload = async () => { state.uploaded += 1; };
+  session.channel.exec = async (request) => {
+    fixture.state.execs.push(request);
+    const script = String(request.args?.[1] ?? '');
+    if (request.command === 'sh' && script.includes('kill -0')) return { code: 0, stdout: state.alive ? `${state.card.pid}\n` : '', stderr: '' };
+    if (request.command === 'kill') { state.alive = false; return { code: 0, stdout: '', stderr: '' }; }
+    if (request.command === 'sh' && script.includes('profiles/web/package.json')) return { code: 0, stdout: JSON.stringify({ dependencies: {} }), stderr: '' };
+    if (request.command === 'sh' && script.includes('nohup')) return { code: 1, stdout: '', stderr: '' };
+    if (request.command === 'sh' && script.includes('workspace-hosts')) {
+      return { code: 0, stdout: state.alive ? `${JSON.stringify(state.card)}\n` : '', stderr: '' };
+    }
+    if (request.command === 'sh' && script.includes("'plugin' '--profile'")) {
+      state.installs.push(script);
+      return { code: 0, stdout: 'installed\n', stderr: '' };
+    }
+    if (String(request.args?.[1] ?? '').includes('printf %s "$HOME"')) return { code: 0, stdout: '/home/user', stderr: '' };
+    if (request.command === 'sh' && script.includes('cordis.patch.yml')) return { code: 0, stdout: '', stderr: '' };
+    if (request.command === 'node' && request.args?.includes('--dump-config')) return { code: 0, stdout: '[]\n', stderr: '' };
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const result = await fixture.service.syncDiscovered(record.id, { instanceId: INSTANCE });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.items.map((item) => [item.name, item.ok]), [['dsh-missing', true]]);
+  assert.equal(result.changed, true);
+  // The restart died after the old process was stopped: the result says so
+  // instead of leaving the UI to claim the Host restarted.
+  assert.equal(result.restarted, null);
+  assert.equal(result.restartFailed, true);
+  assert.equal(typeof result.restartError?.code, 'string');
 });
 
 test('web/open adopts or starts a guest Host instead of a controller instance', async (t) => {

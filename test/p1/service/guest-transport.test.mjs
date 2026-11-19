@@ -63,6 +63,25 @@ test('guest transport connects with the SSH channel alone', async (t) => {
   assert.equal(fixture.service.session(record.id).connected, true);
 });
 
+test('a guest connect reports connecting, never the removed installing phase', async (t) => {
+  const { waitFor } = await import('./helpers.mjs');
+  let release = null;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const fixture = await serviceFixture({
+    openGuestChannel: async () => {
+      await gate;
+      return { channel: fakeGuestChannel(), controller: null };
+    },
+  });
+  t.after(fixture.close);
+  const record = await fixture.store.upsert({ hostAlias: 'p0-test', syncPolicy: { appearance: false } });
+  const pending = fixture.service.connect(record.id);
+  await waitFor(() => fixture.service.publicConnection(record.id).phase === 'connecting');
+  release();
+  await pending;
+  assert.equal(fixture.service.publicConnection(record.id).phase, 'connected');
+});
+
 test('guest transport lists profiles and running Hosts from the remote machine', async (t) => {
   const { fixture, record } = await guestFixture(t);
   await fixture.service.connect(record.id);

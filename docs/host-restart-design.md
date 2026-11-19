@@ -151,6 +151,7 @@ Guest 页面保留的是执行与状态：收到页签命令后查 `/api/workspa
 - 助手：端口等待、端口复用、EADDRINUSE 退化、回执内容。
 - `host-discovery`：脏卡、过期卡、越权 URL、跨 profile 去重。
 - `local-runtimes`：注入 key、退出后接管、超时回落 `exited`、发现行不参与 stop。
+- `remote-hosts` / `guest-hosts`：启动、重启、远端插件安装的 shell 行把解释器 bin 目录前置到 `PATH`，并走登录 shell；相对解释器不加前缀。
 
 ## 12. 实现落点
 
@@ -198,7 +199,7 @@ Desktop profile **不要**把 `dsh-workspace-guest` 列为直接依赖。Shell �
 `webOpen` 在有 SSH 通道时先走 guest：
 
 1. 该 profile 已有存活、非受管的上报卡片 → 直接接管（复用/新建回环转发，URL 只换 host:port）；
-2. 没有卡片 → 用远端自己的 `node` + `dsh`（优先取同 profile 已有卡片的 `argv`，退而用登录 shell 的 `command -v node/dsh`）起 `dsh --profile <p> --host 127.0.0.1 --port 0 --no-open`，等新卡片上报后接管；
+2. 没有卡片 → 用远端自己的 `node` + `dsh`（优先取同 profile 已有卡片的 `argv`，退而用登录 shell 的 `command -v node/dsh`）起 `dsh --profile <p> --host 127.0.0.1 --port 0 --no-open`，等新卡片上报后接管；启动走登录 shell，并把解释器所在的 bin 目录放到 `PATH` 最前面，nvm 管理的 `node`、`pnpm`、`dsh` 才能被 Host 自己的插件面板找到；
 3. 版本对不上或找不到 `dsh` → 返回 `null`，退回 controller 路径（运行包仍在，这一步还没删）。
 
 `webAttach` / `webStop` 对 guest 实例同样走卡片：attach 复用转发，stop 按 pid 发信号。controller 管住的实例行为不变。

@@ -17,7 +17,8 @@
 - 远端 Guest 把身份写成 `<DSH_HOME>/workspace-hosts/<id>.json`（pid、端口、认证 URL、启动 argv，5 秒心跳、退出即删）。
 - manager 通过 SSH 读这些卡片：`web/list` 的 profile 从远端 profile 清单读，运行中的行从卡片生成。
 - 「新建页签」优先接管已有卡片；没有卡片时用远端 `dsh --profile <p> --host 127.0.0.1 --port 0 --no-open` 启动，等新卡片上报后接管；版本不一致直接报错。
-- 每一行的「打开 / 重启 / 停止 / 同步并更新」：重启用卡片里的 argv 原样重放（端口不变，页签不失效）；停止按 pid 发信号；同步并更新用远端 `dsh plugin --profile <p> add` 补齐缺失插件（只升不降、不推本机 `file:`/`link:` 路径），并把本机同名 profile 缺失的配置条目追加到远端 `cordis.patch.yml`，写入前用宿主的 `--dump-config` 校验，失败自动回滚。
+- 启动、重启和远端插件安装都走登录 shell，并把卡片里 Node 解释器所在的 bin 目录放到 `PATH` 最前面。nvm 管理的 `node`、`pnpm`、`dsh` 因此对 Host 及其插件面板可见；登录 shell 不加载 nvm 时，这个目录仍然能兜底。
+- 每一行的「打开 / 重启 / 停止 / 同步并更新」：重启用卡片里的 argv 重放并钉住卡片端口（argv 是 `--port 0` 或没有 `--port` 时替换成卡片端口，页签不失效）；停止按 pid 发信号；同步并更新用远端 `dsh plugin --profile <p> add` 补齐缺失插件（只升不降、不推本机 `file:`/`link:` 路径，manifest 里的 `^`/`~` 规格按其钉住的版本比较），并把本机 **desktop** profile 缺失的配置条目追加到远端 `cordis.patch.yml`，落盘后用宿主的 `--dump-config` 校验，被拒绝或中途失败时恢复原状（原文件不存在则删掉新写的文件）。
 
 ## 已实现
 

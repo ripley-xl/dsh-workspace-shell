@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+import { resolveRemoteHome, shellQuote } from './shell.js';
 import { SshRemoteError } from './ssh/errors.js';
 
 /** Files that are state or secrets rather than a preference. */
@@ -82,26 +83,36 @@ export async function planPreferenceSync({ home, profileId = 'desktop', targetPr
 
 /**
  * Copies the planned files next to the remote profile's DSH home. Each target
- * keeps a `.bak-sync-<stamp>` copy; an identical file is not rewritten.
+ * keeps a `.bak-sync-<stamp>` copy; a file whose remote content already
+ * matches is not rewritten, so a no-op sync cannot trigger a restart.
  */
 export async function applyPreferenceSync(channel, {
   files, signal, stamp = randomUUID().replaceAll('-', '').slice(0, 12),
 } = {}) {
-  if (!Array.isArray(files) || files.length === 0) return { synced: [], failed: [], backup: null };
+  if (!Array.isArray(files) || files.length === 0) return { synced: [], unchanged: [], failed: [], backup: null };
   if (!channel || typeof channel.upload !== 'function') {
     throw new SshRemoteError('INVALID_REQUEST', 'A connected SSH channel is required.');
   }
   const synced = [];
+  const unchanged = [];
   const failed = [];
-  const homeReply = await channel.exec({ command: 'sh', args: ['-c', 'printf %s "$HOME"'], signal });
-  const remoteHome = String(homeReply?.stdout ?? '').trim();
-  if (homeReply?.code !== 0 || !remoteHome.startsWith('/')) {
+  const home = await resolveRemoteHome(channel, { signal });
+  if (!home) {
     throw new SshRemoteError('REMOTE_STATE_SYNC_FAILED', 'The remote home directory could not be resolved.');
   }
-  const quote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+  const quote = shellQuote;
   for (const file of files) {
-    const absolute = `${remoteHome}/.dsh/${file.target}`;
+    const absolute = `${home}/.dsh/${file.target}`;
     const remote = quote(absolute);
+    try {
+      const current = await channel.exec({
+        command: 'sh', args: ['-c', `cat ${remote} 2>/dev/null || true`], signal,
+      });
+      if (current.code === 0 && current.stdout === file.text) {
+        unchanged.push(file.target);
+        continue;
+      }
+    } catch { /* an unreadable remote file is replaced, not skipped */ }
     const local = path.join(os.tmpdir(), `dsh-pref-${stamp}-${synced.length}.json`);
     try {
       await fs.writeFile(local, file.text, { mode: 0o600 });
@@ -117,5 +128,5 @@ export async function applyPreferenceSync(channel, {
       await fs.unlink(local).catch(() => {});
     }
   }
-  return { synced, failed, backup: stamp };
+  return { synced, unchanged, failed, backup: stamp };
 }

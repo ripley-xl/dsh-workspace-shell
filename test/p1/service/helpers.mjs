@@ -59,7 +59,7 @@ export function guestChannel(state = {}) {
  */
 export async function serviceFixture({
   version = '1.0.0', localBundles = async () => [], exec = null,
-  openGuestChannel = null, autoConnectOnStart = false, channel = null,
+  openGuestChannel = null, autoConnectOnStart = false, channel = null, idleDisconnectMs,
 } = {}) {
   const store = await createStore();
   const state = { execs: [], uploads: [], connects: 0, instances: [] };
@@ -72,6 +72,7 @@ export async function serviceFixture({
     localBundles,
     localHome: () => process.env.DSH_HOME ?? null,
     localReturnUrl: 'http://127.0.0.1:54542',
+    ...Number.isSafeInteger(idleDisconnectMs) && idleDisconnectMs > 0 ? { idleDisconnectMs } : {},
     openGuestChannel: openGuestChannel ?? (async () => {
       state.connects += 1;
       return { channel: guest, controller: null, installed: null, artifact: null, target: null, transportMode: 'guest' };

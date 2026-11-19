@@ -146,6 +146,7 @@ function sse(service, request, onClose) {
     clearInterval(heartbeat);
     service.off('connection', onConnection);
     service.off('removed', onRemoved);
+    service.off('operation', onOperation);
     service.interactions.off('interaction', onInteraction);
     service.interactions.off('interaction-ended', onInteractionEnded);
     request.signal.removeEventListener('abort', abort);
@@ -158,6 +159,7 @@ function sse(service, request, onClose) {
   };
   const onConnection = (connection) => send('connection', connection);
   const onRemoved = (value) => send('removed', value);
+  const onOperation = (value) => send('operation', value);
   const onInteraction = (value) => send('interaction', value);
   const onInteractionEnded = (value) => send('interaction-ended', value);
   const abort = () => {
@@ -169,6 +171,7 @@ function sse(service, request, onClose) {
       controller = streamController;
       service.on('connection', onConnection);
       service.on('removed', onRemoved);
+      service.on('operation', onOperation);
       service.interactions.on('interaction', onInteraction);
       service.interactions.on('interaction-ended', onInteractionEnded);
       request.signal.addEventListener('abort', abort, { once: true });
@@ -278,29 +281,30 @@ export async function apply(ctx, config = {}) {
     const input = await body(request);
     return service.discoveredHosts(hostId(input), { signal: request.signal });
   });
+  // The four routes below run multi-step remote changes. They deliberately do
+  // not forward the request signal: a closed panel must not abort a change
+  // halfway through, so the service owns each operation's lifetime instead
+  // (HOST_BUSY while one is already running).
   route('/api/ssh-remote/web/discovered/stop', ['POST'], async (request) => {
     const input = await body(request);
     return service.stopDiscovered(hostId(input), {
       instanceId: typeof input.instanceId === 'string' ? input.instanceId : '',
-      signal: request.signal,
     });
   });
   route('/api/ssh-remote/cleanup-runtime', ['POST'], async (request) => {
     const input = await body(request);
-    return service.cleanupRemoteRuntime(hostId(input), { signal: request.signal });
+    return service.cleanupRemoteRuntime(hostId(input));
   });
   route('/api/ssh-remote/web/discovered/sync', ['POST'], async (request) => {
     const input = await body(request);
     return service.syncDiscovered(hostId(input), {
       instanceId: typeof input.instanceId === 'string' ? input.instanceId : '',
-      signal: request.signal,
     });
   });
   route('/api/ssh-remote/web/discovered/restart', ['POST'], async (request) => {
     const input = await body(request);
     return service.restartDiscovered(hostId(input), {
       instanceId: typeof input.instanceId === 'string' ? input.instanceId : '',
-      signal: request.signal,
     });
   });
   route('/api/ssh-remote/web/discovered/attach', ['POST'], async (request) => {

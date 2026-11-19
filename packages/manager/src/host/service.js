@@ -17,13 +17,14 @@ import {
   terminateRemoteProcess, waitForReplacementCard,
 } from './remote-hosts.js';
 import { authenticationCallbacks, InteractionBroker, interactiveHostKeyVerifier } from './interactions.js';
+import { OperationGuard } from './operations.js';
 import { DEFAULT_PROFILE_ID, defaultProfiles, instanceRuntimeMatches, matchesProfile, normalizeInstanceList, normalizeProfileId, normalizeProfiles } from './profiles.js';
 import { createLatestVersionCache, isNewerVersion } from './registry.js';
 import { SharedStart } from './shared-start.js';
 import { SshRemoteError, operationCancelled, operationTimeout } from './ssh/errors.js';
 
-const ACTIVE_PHASES = new Set(['installing', 'upgrading', 'syncing', 'ready', 'switching', 'connected', 'reconnecting']);
-const PHASE_PRIORITY = ['failed', 'reconnecting', 'upgrading', 'installing', 'syncing', 'switching', 'starting', 'ready', 'connected', 'idle'];
+const ACTIVE_PHASES = new Set(['connecting', 'installing', 'upgrading', 'syncing', 'ready', 'switching', 'connected', 'reconnecting']);
+const PHASE_PRIORITY = ['failed', 'reconnecting', 'upgrading', 'installing', 'syncing', 'switching', 'starting', 'connecting', 'ready', 'connected', 'idle'];
 const DEFAULT_CONNECT_TIMEOUT_MS = 300_000;
 const DEFAULT_SYNC_TIMEOUT_MS = 180_000;
 const DEFAULT_STOP_TIMEOUT_MS = 150_000;
@@ -305,10 +306,6 @@ export class HostSession extends EventEmitter {
     this.alias = options.alias;
     this.channel = null;
     this.controller = null;
-    this.transportMode = 'controller';
-    this.installed = null;
-    this.artifact = null;
-    this.target = null;
     this.profiles = null;
     this.profilesError = null;
     this.operation = null;
@@ -322,8 +319,8 @@ export class HostSession extends EventEmitter {
   }
 
   get connected() {
-    // Guest transport has no controller: the SSH channel is the whole transport.
-    return Boolean(this.channel && !this.channel.closed && (this.controller || this.transportMode === 'guest'));
+    // Guest transport: the SSH channel is the whole transport.
+    return Boolean(this.channel && !this.channel.closed);
   }
 
   get busy() {
@@ -333,11 +330,6 @@ export class HostSession extends EventEmitter {
   attachTransport(session) {
     const previous = this.channel;
     this.channel = session.channel;
-    this.controller = session.controller ?? null;
-    this.transportMode = session.transportMode ?? (session.controller ? 'controller' : 'guest');
-    this.installed = session.installed;
-    this.artifact = session.artifact;
-    this.target = session.target;
     // Re-attaching the same channel (an in-place upgrade reuses it) must not
     // stack duplicate close handlers, and a replaced channel must no longer
     // clear the transport that replaced it.
@@ -390,7 +382,7 @@ export class SshRemoteService extends EventEmitter {
         authCallbacks: options2.authCallbacks,
         hostKeyVerifier: options2.hostKeyVerifier,
       });
-      return { channel, controller: null, installed: null, artifact: null, target: null, transportMode: 'guest' };
+      return { channel, controller: null };
     });
     // The profile on this machine that a foreign Host of the same name should
     // match. Falls back to the standard DSH home.
@@ -424,11 +416,15 @@ export class SshRemoteService extends EventEmitter {
     this.versionCache = options.versionCache ?? createLatestVersionCache({ fetch: options.fetch, ttlMs: options.versionTtlMs });
     this.latestVersion = options.latestVersion ?? ((name) => this.versionCache.latest(name));
     this.reconnectDelay = options.reconnectDelay ?? ((attempt) => Math.min(30_000, 1_000 * 2 ** (attempt - 1)));
-    this.maxReconnectAttempts = options.maxReconnectAttempts ?? 10;
     this.runtimes = new Map();
     this.sessions = new Map();
     this.profileRuntimesByHost = new Map();
     this.closingHosts = new WeakSet();
+    // Multi-step remote changes are server-owned: one per host, detached from
+    // the request that started them, refused while one is already running.
+    this.operations = options.operations ?? new OperationGuard({
+      onEvent: (value) => this.emit('operation', value),
+    });
     this.autoConnectTimer = null;
     this.autoConnectStarted = false;
     this.autoConnectAttempts = new Set();
@@ -447,21 +443,33 @@ export class SshRemoteService extends EventEmitter {
   }
 
   /**
-   * A legacy `connect` opens a real Web Host for the default profile. Recording
-   * it as that profile's Host keeps one instance per profile and lets the
-   * profile APIs attach to it instead of starting a duplicate.
+   * Runs one server-owned operation and re-arms the idle disconnect after the
+   * slot is released: the suppression that keeps the channel open during the
+   * operation must not leave it open forever once the operation is done.
    */
-  /** Default Web runtime for a saved host (legacy single-profile view). */
+  async runOperation(hostId, kind, task) {
+    try {
+      return await this.operations.run(hostId, kind, task);
+    } finally {
+      this.scheduleIdleDisconnect(hostId);
+    }
+  }
+
+  /**
+   * The per-host view state: phase, error, sync results, the port manager and
+   * the connect mutex. The transport itself (channel, controller) lives on
+   * the HostSession alone; the getters expose it here without a second copy
+   * that can drift out of sync with the session that owns it.
+   */
   runtime(hostId) {
     if (!this.runtimes.has(hostId)) {
+      const service = this;
       this.runtimes.set(hostId, {
         hostId,
         phase: 'idle',
         host: null,
-        channel: null,
-        controller: null,
-        installed: null,
-        artifact: null,
+        get channel() { return service.sessions.get(hostId)?.channel ?? null; },
+        get controller() { return service.sessions.get(hostId)?.controller ?? null; },
         operation: null,
         abort: null,
         reconnectTimer: null,
@@ -475,16 +483,7 @@ export class SshRemoteService extends EventEmitter {
         latestDshVersion: null,
       });
     }
-    const runtime = this.runtimes.get(hostId);
-    const session = this.sessions.get(hostId);
-    if (session) {
-      runtime.channel = session.channel;
-      runtime.controller = session.controller;
-      runtime.installed = session.installed;
-      runtime.artifact = session.artifact;
-      runtime.target = session.target;
-    }
-    return runtime;
+    return this.runtimes.get(hostId);
   }
 
   /** All opened Web profiles of a host, keyed by instanceId. */
@@ -523,7 +522,7 @@ export class SshRemoteService extends EventEmitter {
     if (this.closed || !runtime.savedForwards) return;
     const attempt = runtime.reconnectAttempts + 1;
     runtime.reconnectAttempts = attempt;
-    const delay = Math.min(30_000, 1_000 * 2 ** (attempt - 1));
+    const delay = this.reconnectDelay(attempt);
     runtime.reconnectTimer = setTimeout(async () => {
       runtime.reconnectTimer = null;
       if (this.closed) return;
@@ -570,10 +569,13 @@ export class SshRemoteService extends EventEmitter {
     clearTimeout(runtime.idleTimer);
     runtime.idleTimer = null;
     if (this.closed || runtime.operation) return;
+    // An in-flight sync, restart or stop holds the channel open by design.
+    if (this.operations.runningOperation(hostId)) return;
     if (this.listPorts(hostId).some((forward) => forward.state === 'active')) return;
     runtime.idleTimer = setTimeout(() => {
       runtime.idleTimer = null;
       if (this.closed || this.runtime(hostId).operation) return;
+      if (this.operations.runningOperation(hostId)) return;
       if (this.listPorts(hostId).some((forward) => forward.state === 'active')) return;
       const session = this.session(hostId);
       if (!session.connected) return;
@@ -679,10 +681,9 @@ export class SshRemoteService extends EventEmitter {
     // A version we cannot vouch for is refused here; the controller fallback
     // can still pin its own runtime for hosts that need one.
     if (typeof local === 'string' && local && interpreter.version !== local) return null;
-    const workspace = (() => {
-      try { return runtime.session?.installed?.home ?? null; } catch { return null; }
-    })();
-    await startGuestHost(runtime.channel, { interpreter, profileId, workspace: workspace ?? '/tmp' }, { signal });
+    // The started Host only needs a valid absolute cwd; DSH keeps all profile
+    // state under its own DSH_HOME, so /tmp is a safe neutral choice.
+    await startGuestHost(runtime.channel, { interpreter, profileId, workspace: '/tmp' }, { signal });
     const card = await waitForProfileCard(runtime.channel, { profileId }, { signal });
     if (!card) throw error('REMOTE_HOST_START_FAILED', 'The Host did not report itself after starting.');
     return this.adoptGuestHost(hostId, card, { signal });
@@ -761,7 +762,11 @@ export class SshRemoteService extends EventEmitter {
   }
 
   /** Stops a reported Host by signalling its process after the card check. */
-  async stopDiscovered(hostId, { instanceId, signal } = {}) {
+  async stopDiscovered(hostId, { instanceId } = {}) {
+    return this.runOperation(hostId, 'stop', (signal) => this.stopDiscoveredOnce(hostId, { instanceId, signal }));
+  }
+
+  async stopDiscoveredOnce(hostId, { instanceId, signal } = {}) {
     await this.ensureConnected(hostId);
     this.store.require(hostId);
     const { runtime, card } = await this.requireDiscoveredCard(hostId, instanceId, signal);
@@ -775,7 +780,11 @@ export class SshRemoteService extends EventEmitter {
    * and cwd, so the replacement is exactly what the user started — no guessed
    * runtime, no controller involvement.
    */
-  async restartDiscovered(hostId, { instanceId, signal } = {}) {
+  async restartDiscovered(hostId, { instanceId } = {}) {
+    return this.runOperation(hostId, 'restart', (signal) => this.restartDiscoveredOnce(hostId, { instanceId, signal }));
+  }
+
+  async restartDiscoveredOnce(hostId, { instanceId, signal } = {}) {
     await this.ensureConnected(hostId);
     this.store.require(hostId);
     const { runtime, card } = await this.requireDiscoveredCard(hostId, instanceId, signal);
@@ -786,7 +795,7 @@ export class SshRemoteService extends EventEmitter {
   async restartDiscoveredCard(runtime, card, { signal } = {}) {
     const stopped = await terminateRemoteProcess(runtime.channel, card.pid, { signal });
     if (!stopped) throw error('REMOTE_OPERATION_FAILED', 'The discovered Host did not stop.');
-    const spawned = await respawnRemoteProcess(runtime.channel, { argv: card.argv, cwd: card.cwd }, { signal });
+    const spawned = await respawnRemoteProcess(runtime.channel, { argv: card.argv, cwd: card.cwd, port: card.port }, { signal });
     if (!spawned) throw error('REMOTE_OPERATION_FAILED', 'The discovered Host command could not be started.');
     const replacement = await waitForReplacementCard(runtime.channel, {
       hostKey: card.hostKey, profileId: card.profileId, previousInstanceId: card.instanceId,
@@ -829,8 +838,9 @@ export class SshRemoteService extends EventEmitter {
     }
   }
 
-  async syncDiscovered(hostId, { instanceId, signal } = {}) {
-    return this.withTransportRetry(hostId, () => this.syncDiscoveredOnce(hostId, { instanceId, signal }));
+  async syncDiscovered(hostId, { instanceId } = {}) {
+    return this.runOperation(hostId, 'sync', (signal) =>
+      this.withTransportRetry(hostId, () => this.syncDiscoveredOnce(hostId, { instanceId, signal })));
   }
 
   async syncDiscoveredOnce(hostId, { instanceId, signal } = {}) {
@@ -879,17 +889,28 @@ export class SshRemoteService extends EventEmitter {
       config = { appended: [], backup: null, error: safeMessage(cause) };
     }
     // Plugin preferences (entry visibility, feature switches) live next to the
-    // profile, not in the patch; copy the Desktop's files over.
-    let preferences = { synced: [], failed: [] };
+    // profile, not in the patch; copy the Desktop's files over. A file that
+    // already matches is not rewritten, so an aligned Host stays untouched.
+    let preferences = { synced: [], unchanged: [], failed: [] };
     try {
       const planned = await planPreferenceSync({ home, profileId: 'desktop', targetProfileId: card.profileId });
       preferences = await applyPreferenceSync(runtime.channel, { files: planned.files, signal });
     } catch (cause) {
-      preferences = { synced: [], failed: [], error: safeMessage(cause) };
+      preferences = { synced: [], unchanged: [], failed: [], error: safeMessage(cause) };
     }
     const changed = items.some((item) => item.ok) || config.appended.length > 0 || preferences.synced.length > 0;
     let restarted = null;
-    if (changed) restarted = await this.restartDiscoveredCard(runtime, card, { signal }).catch(() => null);
+    let restartFailed = false;
+    let restartError = null;
+    if (changed) {
+      restarted = await this.restartDiscoveredCard(runtime, card, { signal }).catch((cause) => {
+        // The Host was stopped before the replacement failed to start: report
+        // that instead of letting the UI claim the Host came back.
+        restartFailed = true;
+        restartError = publicError(cause);
+        return null;
+      });
+    }
     return {
       ok: true,
       profileId: card.profileId,
@@ -898,6 +919,7 @@ export class SshRemoteService extends EventEmitter {
       config,
       preferences,
       restarted: restarted ? { instanceId: restarted.instanceId, pid: restarted.pid, port: restarted.port } : null,
+      ...restartFailed ? { restartFailed: true, restartError } : {},
       changed,
     };
   }
@@ -1106,7 +1128,7 @@ export class SshRemoteService extends EventEmitter {
     const record = this.store.require(hostId);
     const runtime = this.runtime(hostId);
     const session = this.sessions.get(hostId);
-    const channel = session?.channel ?? runtime.channel;
+    const channel = session?.channel ?? null;
     const config = channel && !channel.closed && channel.config?.alias === record.hostAlias ? channel.config : null;
     return {
       ...record,
@@ -1124,6 +1146,9 @@ export class SshRemoteService extends EventEmitter {
       upgrade: null,
       pluginAlignment: null,
       connected: Boolean(session?.connected),
+      // The multi-step operation currently holding this host, if any; the
+      // client uses it to explain why a row is busy.
+      operation: this.operations.runningOperation(hostId),
       error: runtime.error ?? null,
       sync: runtime.sync,
       reconnectAttempts: runtime.reconnectAttempts,
@@ -1257,13 +1282,12 @@ export class SshRemoteService extends EventEmitter {
     runtime.reconnectTimer = null;
   }
 
-  connect(hostId, { background = false, reconnectInstanceId, profileId = DEFAULT_PROFILE_ID } = {}) {
+  connect(hostId, { background = false, profileId = DEFAULT_PROFILE_ID } = {}) {
     const runtime = this.runtime(hostId);
     if (runtime.operation) return runtime.operation;
     this.clearReconnect(runtime);
     const promise = bounded((signal) => this.performConnect(runtime, {
       background,
-      reconnectInstanceId,
       profileId: normalizeProfileId(profileId),
       signal,
     }), {
@@ -1296,7 +1320,11 @@ export class SshRemoteService extends EventEmitter {
    * bundled runtimes, instance records, leases and logs. Refuses while a
    * controller-managed Host is still running — its supervisor owns that.
    */
-  async cleanupRemoteRuntime(hostId, { signal } = {}) {
+  async cleanupRemoteRuntime(hostId) {
+    return this.runOperation(hostId, 'cleanup', (signal) => this.cleanupRemoteRuntimeOnce(hostId, { signal }));
+  }
+
+  async cleanupRemoteRuntimeOnce(hostId, { signal } = {}) {
     await this.ensureConnected(hostId);
     this.store.require(hostId);
     const runtime = this.runtime(hostId);
@@ -1331,7 +1359,9 @@ export class SshRemoteService extends EventEmitter {
 
   async performGuestConnect(runtime, { signal, background = false } = {}) {
     this.debugLog(`guest-connect: start ${runtime.hostId}`);
-    this.transition(runtime, 'installing');
+    // Guest transport only opens the SSH channel; "installing" belonged to the
+    // removed bundled-runtime era and misdescribed this step to the user.
+    this.transition(runtime, 'connecting');
     try {
       const session = await this.ensureProfileTransport(runtime.hostId, { background });
       this.debugLog(`guest-connect: transport ready ${runtime.hostId}`);
@@ -1433,30 +1463,6 @@ export class SshRemoteService extends EventEmitter {
     }));
   }
 
-  scheduleReconnect(runtime, instanceId) {
-    this.clearReconnect(runtime);
-    runtime.reconnectAttempts = 0;
-    this.transition(runtime, 'reconnecting');
-    const attempt = () => {
-      runtime.reconnectTimer = null;
-      runtime.reconnectAttempts += 1;
-      this.connect(runtime.hostId, { background: true, reconnectInstanceId: instanceId }).catch(async (cause) => {
-        if (this.closed || !this.runtimes.has(runtime.hostId)) return;
-        // A transient transport failure is retried; after the attempt limit
-        // the connection is reported as failed.
-        if (runtime.reconnectAttempts >= this.maxReconnectAttempts) {
-          this.transition(runtime, 'failed', cause);
-          return;
-        }
-        this.transition(runtime, 'reconnecting', cause);
-        runtime.reconnectTimer = setTimeout(attempt, this.reconnectDelay(runtime.reconnectAttempts));
-        runtime.reconnectTimer.unref?.();
-      });
-    };
-    runtime.reconnectTimer = setTimeout(attempt, this.reconnectDelay(1));
-    runtime.reconnectTimer.unref?.();
-  }
-
   async disconnect(hostId) {
     const runtime = this.runtime(hostId);
     this.store.require(hostId);
@@ -1525,6 +1531,7 @@ export class SshRemoteService extends EventEmitter {
   async close() {
     this.closed = true;
     clearTimeout(this.autoConnectTimer);
+    this.operations.close();
     for (const session of [...this.sessions.values()]) {
       session.clearReconnect();
       session.abort?.abort(operationCancelled());

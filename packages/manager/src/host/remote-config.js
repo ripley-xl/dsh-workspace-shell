@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+import { resolveRemoteHome, shellQuote } from './shell.js';
 import { SshRemoteError } from './ssh/errors.js';
 
 const PROFILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
@@ -117,9 +118,7 @@ export async function readLocalProfileDependencies(home, profileId, { fs: fsImpl
 }
 
 /** Single-quotes a remote path for `sh -c`. */
-function quoteRemote(value) {
-  return `'${String(value).replaceAll("'", "'\\''")}'`;
-}
+const quoteRemote = shellQuote;
 
 /** Reads the remote profile's patch. A missing file reads as empty. */
 export async function readRemoteProfilePatch(channel, profileId, { signal } = {}) {
@@ -134,19 +133,32 @@ export async function readRemoteProfilePatch(channel, profileId, { signal } = {}
   return result.stdout;
 }
 
-/**
- * Appends the missing entries, validating the result with the Host's own
- * loader before it replaces the live file. A failed validation restores the
- * backup and reports the reason instead of leaving a profile that cannot boot.
- *
- * @returns {Promise<{appended: string[], backup: string|null, error: string|null}>}
- */
+/** The ids of patch entries the Host's loader reported as unknown. */
 export function unknownPatchEntries(stderr) {
   const ids = new Set();
   for (const match of String(stderr ?? '').matchAll(/patch: entry "([^"]+)" not found/gu)) ids.add(match[1]);
   return ids;
 }
 
+/** Whether a remote file exists. A failed probe reads as "no". */
+async function remoteFileExists(channel, file, { signal } = {}) {
+  const result = await channel.exec({
+    command: 'sh',
+    args: ['-c', `test -f ${quoteRemote(file)} && printf yes || printf no`],
+    signal,
+  }).catch(() => null);
+  return result?.code === 0 && String(result.stdout).trim() === 'yes';
+}
+
+/**
+ * Appends the missing entries, validating the result with the Host's own
+ * loader after the live file was replaced. A rejected merge, an unknown entry
+ * and every failure in between restore the profile to exactly what it was:
+ * the backup is moved back, or a file that did not exist before is removed.
+ * The restore result is reported, never assumed.
+ *
+ * @returns {Promise<{appended: string[], dropped: string[], backup: string|null, error: string|null, restored?: boolean}>}
+ */
 export async function appendRemotePatch(channel, {
   argv, profileId, remoteText, entries, signal, stamp = randomUUID().replaceAll('-', '').slice(0, 12),
 } = {}) {
@@ -156,62 +168,99 @@ export async function appendRemotePatch(channel, {
     throw new SshRemoteError('INVALID_REQUEST', 'The Host card has no usable interpreter.');
   }
   // SFTP never expands $HOME; resolve it once and use absolute paths.
-  const homeReply = await channel.exec({ command: 'sh', args: ['-c', 'printf %s "$HOME"'], signal });
-  const remoteHome = String(homeReply?.stdout ?? '').trim();
-  if (homeReply?.code !== 0 || !remoteHome.startsWith('/')) {
+  const home = await resolveRemoteHome(channel, { signal });
+  if (!home) {
     throw new SshRemoteError('REMOTE_CONFIG_SYNC_FAILED', 'The remote home directory could not be resolved.');
   }
-  const directory = `${remoteHome}/.dsh/profiles/${profileId}`;
+  const directory = `${home}/.dsh/profiles/${profileId}`;
   const target = `${directory}/cordis.patch.yml`;
   const backup = `${target}.bak-sync-${stamp}`;
   const temporary = `${target}.sync-${stamp}`;
   const base = (remoteText ?? '').replace(/\s+$/u, '');
   const backupName = `~/.dsh/profiles/${profileId}/cordis.patch.yml.bak-sync-${stamp}`;
 
-  const backupResult = await channel.exec({
-    command: 'sh', args: ['-c', `cp ${quoteRemote(target)} ${quoteRemote(backup)} 2>/dev/null || true`], signal,
-  });
-  if (backupResult.code !== 0) throw new SshRemoteError('REMOTE_CONFIG_SYNC_FAILED', 'The remote configuration could not be backed up.');
+  // Whether the profile had a patch file decides what "restore" means: moving
+  // the backup back, or removing a file that did not exist before.
+  const existed = await remoteFileExists(channel, target, { signal });
+  if (existed) {
+    const backupResult = await channel.exec({ command: 'cp', args: [target, backup], signal });
+    if (backupResult.code !== 0) {
+      throw new SshRemoteError('REMOTE_CONFIG_BACKUP_FAILED', 'The remote configuration could not be backed up.');
+    }
+  }
+  // The restore runs without the caller's signal: an aborted sync is exactly
+  // the case that must not leave an unvalidated file behind.
+  const restore = async () => {
+    const restored = existed
+      ? await channel.exec({ command: 'sh', args: ['-c', `mv -f ${quoteRemote(backup)} ${quoteRemote(target)} 2>/dev/null`], signal: undefined }).catch(() => null)
+      : await channel.exec({ command: 'sh', args: ['-c', `rm -f ${quoteRemote(target)}`], signal: undefined }).catch(() => null);
+    return restored?.code === 0;
+  };
 
-  // A `disabled: true` entry only means something where the plugin exists. The
-  // Host says so itself ("patch: entry ... not found"), so drop those entries
-  // and validate again instead of leaving a pile of warnings behind.
   let kept = entries.slice();
   const dropped = [];
-  for (let attempt = 0; attempt < 3 && kept.length > 0; attempt += 1) {
-    const merged = `${base ? `${base}\n` : ''}\n# appended by workspace sync ${new Date().toISOString()}\n${kept.map((entry) => entry.block).join('')}`;
-    const local = path.join(os.tmpdir(), `cordis-patch-${stamp}.yml`);
-    await fs.writeFile(local, merged, { mode: 0o600 });
-    try {
-      await channel.upload(local, temporary, { signal });
-    } finally {
-      await fs.unlink(local).catch(() => {});
+  const restoredOutcome = (ok) => ({
+    appended: [], dropped, backup: backupName, error: ok
+      ? 'the Host rejected the merged configuration'
+      : 'the Host rejected the merged configuration and the previous file could not be restored',
+    restored: ok,
+  });
+  let replaced = false;
+  try {
+    // A `disabled: true` entry only means something where the plugin exists.
+    // The Host says so itself ("patch: entry ... not found"), so those entries
+    // are dropped and the remainder is written and validated again. `kept`
+    // shrinks by at least one entry per round, so the loop converges; the cap
+    // is a safety net, not an expected exit.
+    for (let attempt = 0; attempt < 8 && kept.length > 0; attempt += 1) {
+      const merged = `${base ? `${base}\n` : ''}\n# appended by workspace sync ${new Date().toISOString()}\n${kept.map((entry) => entry.block).join('')}`;
+      const local = path.join(os.tmpdir(), `cordis-patch-${stamp}.yml`);
+      await fs.writeFile(local, merged, { mode: 0o600 });
+      try {
+        await channel.upload(local, temporary, { signal });
+      } finally {
+        await fs.unlink(local).catch(() => {});
+      }
+      const move = await channel.exec({
+        command: 'sh', args: ['-c', `mv -f ${quoteRemote(temporary)} ${quoteRemote(target)}`], signal,
+      });
+      if (move.code !== 0) throw new SshRemoteError('REMOTE_CONFIG_SYNC_FAILED', 'The remote configuration could not be replaced.');
+      replaced = true;
+      const check = await channel.exec({
+        command: argv[0],
+        args: [argv[1], '--profile', profileId, '--dump-config'],
+        signal,
+        timeoutMs: 120_000,
+        // The resolved config of a real profile is well past 64 KB.
+        maxStdoutBytes: 4 * 1024 * 1024,
+      });
+      if (check.code !== 0) {
+        return restoredOutcome(await restore());
+      }
+      const unknown = unknownPatchEntries(check.stderr);
+      const next = kept.filter((entry) => !unknown.has(entry.id));
+      if (next.length === kept.length) {
+        return { appended: kept.map((entry) => entry.id), dropped, backup: backupName, error: null };
+      }
+      dropped.push(...kept.filter((entry) => unknown.has(entry.id)).map((entry) => entry.id));
+      kept = next;
     }
-    const move = await channel.exec({ command: 'sh', args: ['-c', `mv -f ${quoteRemote(temporary)} ${quoteRemote(target)}`], signal });
-    if (move.code !== 0) throw new SshRemoteError('REMOTE_CONFIG_SYNC_FAILED', 'The remote configuration could not be replaced.');
-    const check = await channel.exec({
-      command: argv[0],
-      args: [argv[1], '--profile', profileId, '--dump-config'],
-      signal,
-      timeoutMs: 120_000,
-      // The resolved config of a real profile is well past 64 KB.
-      maxStdoutBytes: 4 * 1024 * 1024,
-    });
-    if (check.code !== 0) {
-      await channel.exec({ command: 'sh', args: ['-c', `cp ${quoteRemote(backup)} ${quoteRemote(target)} 2>/dev/null || true`], signal }).catch(() => {});
-      return { appended: [], dropped, backup: backupName, error: 'the Host rejected the merged configuration' };
-    }
-    const unknown = unknownPatchEntries(check.stderr);
-    const next = kept.filter((entry) => !unknown.has(entry.id));
-    if (next.length === kept.length) {
-      return { appended: kept.map((entry) => entry.id), dropped, backup: backupName, error: null };
-    }
-    dropped.push(...kept.filter((entry) => unknown.has(entry.id)).map((entry) => entry.id));
-    kept = next;
+    // Every entry was dropped, or the safety cap was hit: the profile goes back
+    // to exactly what it had before, and the result never claims an append the
+    // file does not contain.
+    const restored = await restore();
+    if (kept.length === 0) return { appended: [], dropped, backup: backupName, error: null, restored };
+    return {
+      appended: [], dropped, backup: backupName, restored,
+      error: restored
+        ? 'the Host kept rejecting the merged configuration'
+        : 'the Host kept rejecting the merged configuration and the previous file could not be restored',
+    };
+  } catch (cause) {
+    // The merged file may already be live: whatever went wrong, the profile
+    // is put back before the failure surfaces.
+    if (replaced) await restore().catch(() => {});
+    throw cause instanceof SshRemoteError ? cause
+      : new SshRemoteError('REMOTE_CONFIG_SYNC_FAILED', 'The remote configuration could not be replaced.', { cause });
   }
-  if (kept.length === 0) {
-    await channel.exec({ command: 'sh', args: ['-c', `cp ${backup} ${target} 2>/dev/null || true`], signal }).catch(() => {});
-    return { appended: [], dropped, backup: backupName, error: null };
-  }
-  return { appended: kept.map((entry) => entry.id), dropped, backup: backupName, error: null };
 }

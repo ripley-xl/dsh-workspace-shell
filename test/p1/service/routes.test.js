@@ -76,17 +76,25 @@ test('manager routes reject oversized bodies before changing stored hosts', asyn
   assert.equal(status.connections.length, 0);
 });
 
-test('event stream publishes authenticated status without browser URLs or local tokens', async (t) => {
+test('event channel answers a cursor read without holding the request open', async (t) => {
   const { routes } = await routeFixture(t);
-  const response = await routes.get('/api/ssh-remote/events').fetch(new Request('http://localhost/api/ssh-remote/events'));
-  assert.match(response.headers.get('content-type'), /text\/event-stream/u);
-  const reader = response.body.getReader();
-  const first = await reader.read();
-  const text = new TextDecoder().decode(first.value);
-  assert.match(text, /^event: status\ndata: /u);
-  assert.equal(text.includes('local-secret'), false);
-  assert.equal(text.includes('browserUrl'), false);
-  await reader.cancel();
+  // No stream: DSH Desktop drains in-flight /api requests before an update, so
+  // the channel is a buffered read that returns at once.
+  const opening = await post(routes.get('/api/ssh-remote/events'), {});
+  assert.match(opening.headers.get('content-type'), /application\/json/u);
+  const opened = await opening.json();
+  assert.equal(opened.ok, true);
+  assert.equal(opened.reset, true);
+  assert.equal(opened.events[0].event, 'status');
+  assert.equal(typeof opened.events[0].data.dshVersion, 'string');
+  assert.deepEqual(opened.events[0].data.browserUrl, undefined);
+  assert.equal(JSON.stringify(opened).includes('local-secret'), false);
+
+  const idle = await (await post(routes.get('/api/ssh-remote/events'), { cursor: opened.cursor })).json();
+  assert.equal(idle.ok, true);
+  assert.equal(idle.reset, false);
+  assert.deepEqual(idle.events, []);
+  assert.equal(idle.cursor, opened.cursor);
 });
 
 test('P2 routes expose ports and structured interaction failures', async (t) => {

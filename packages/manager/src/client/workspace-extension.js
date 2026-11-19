@@ -1,10 +1,14 @@
+// The event channel is polled, never held open: DSH Desktop drains every
+// in-flight /api request before an update, and an open stream never drains.
+const EVENT_POLL_MS = 500;
+
 export function createSshRequest(fetcher, lifetime) {
   const getPaths = new Set(['/status', '/ssh-hosts']);
   const postPaths = new Set([
     '/hosts', '/connect', '/disconnect', '/stop', '/interaction', '/ports',
     '/web/list', '/web/open', '/web/attach', '/web/stop', '/web/discovered', '/web/discovered/attach',
     '/web/discovered/stop', '/web/discovered/restart', '/web/discovered/sync', '/cleanup-runtime',
-    '/job/get', '/job/cancel',
+    '/job/get', '/job/cancel', '/events',
   ]);
   const error = (code) => Object.assign(new Error(code), { code });
   const JOB_POLL_MS = 150;
@@ -69,13 +73,16 @@ export function createSshRequest(fetcher, lifetime) {
   };
 }
 
-export function createSshWorkspaceExtension(React, { window, document, createSshLauncher }) {
+export function createSshWorkspaceExtension(React, { window, document, createSshLauncher, eventPollMs = EVENT_POLL_MS }) {
   const h = React.createElement;
   const lifetime = new AbortController();
   const rawRequest = createSshRequest(window.fetch.bind(window), lifetime.signal);
   const listeners = new Set();
   let state = Object.freeze({ connections: [], prompts: [] });
-  let stopped = false, source, read = 0, sequence = 0;
+  let stopped = false, read = 0, sequence = 0;
+  // Events arrive by polling a cursor: DSH Desktop drains in-flight /api requests
+  // before an update, so the channel may never hold a request open.
+  let cursor = null, poller, polling = false;
   const connections = (value) => Object.freeze((Array.isArray(value) ? value : []).slice(0, 256)
     .filter((entry) => entry && typeof entry.id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(entry.id))
     .map((entry) => Object.freeze({ id: entry.id, name: [entry.name, entry.hostAlias, entry.id].find((name) => typeof name === 'string' && name.trim() && name.length <= 128),
@@ -186,9 +193,8 @@ export function createSshWorkspaceExtension(React, { window, document, createSsh
     React.useEffect(() => { onModalChange?.(Boolean(prompt)); return () => onModalChange?.(false); }, [Boolean(prompt), onModalChange]);
     return prompt ? h('div', { className: 'wsh-ssh', style: { position: 'absolute', inset: 0, zIndex: 70 } }, h(Prompt, { key: prompt.id, prompt, t })) : null;
   }
-  const interaction = (event) => {
+  const interaction = (raw) => {
     try {
-      const raw = JSON.parse(event.data);
       if (!raw || typeof raw.requestId !== 'string' || !['host-key', 'password', 'passphrase', 'keyboardInteractive', 'keyboard-interactive'].includes(raw.kind)) return;
       const request = {
         requestId: raw.requestId, kind: raw.kind,
@@ -205,19 +211,32 @@ export function createSshWorkspaceExtension(React, { window, document, createSsh
   return Object.freeze({
     request, getSnapshot, subscribe, SshLauncher: ui.SshLauncher, css: ui.css, Overlay,
     start() {
-      if (stopped || source) return;
-      if (typeof window.EventSource === 'function') {
-        source = new window.EventSource('/api/ssh-remote/events', { withCredentials: true });
-        for (const name of ['status', 'connection', 'removed']) source.addEventListener(name, () => void refresh());
-        source.addEventListener('interaction', interaction);
-        source.addEventListener('interaction-ended', (event) => { try { removePrompt(JSON.parse(event.data).requestId); } catch {} });
-        source.onopen = () => void refresh();
-      }
-      void refresh();
+      if (stopped || poller) return;
+      const tick = async () => {
+        if (stopped || polling) return;
+        polling = true;
+        let value = null;
+        try {
+          value = await rawRequest('/events', { body: cursor === null ? {} : { cursor } });
+        } catch { /* A failed poll keeps the last snapshot; the next tick retries. */ }
+        polling = false;
+        if (stopped || !value || value.ok !== true) return;
+        if (Number.isSafeInteger(value.cursor)) cursor = value.cursor;
+        let reload = value.reset === true;
+        for (const entry of Array.isArray(value.events) ? value.events : []) {
+          const name = entry?.event;
+          if (name === 'interaction') interaction(entry.data);
+          else if (name === 'interaction-ended') { if (typeof entry.data?.requestId === 'string') removePrompt(entry.data.requestId); }
+          else if (name === 'status' || name === 'connection' || name === 'removed') reload = true;
+        }
+        if (reload) void refresh();
+      };
+      poller = setInterval(() => void tick(), eventPollMs);
+      void tick();
     },
     dispose() {
       if (stopped) return;
-      stopped = true; ++read; lifetime.abort(); source?.close();
+      stopped = true; ++read; lifetime.abort(); clearInterval(poller); poller = void 0;
       for (const entry of waiting.values()) entry.resolve(false);
       waiting.clear(); listeners.clear();
       state = Object.freeze({ connections: [], prompts: [] });

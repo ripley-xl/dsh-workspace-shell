@@ -104,10 +104,12 @@ test('manager routes answer within the bound; long ones become jobs', async (t) 
     assert.notEqual(status, 202, `${p} stays a direct route`);
     assert.equal(typeof body.ok, 'boolean', `${p} answers with its direct contract`);
   }
-  // The events stream returns immediately by design.
-  const events = routes.get('/api/ssh-remote/events').fetch(new Request('http://localhost/api/ssh-remote/events'));
-  assert.ok(await withinBound(events), 'the event stream answers immediately');
-  await (await events).body.cancel();
+  // The event channel is a cursor read, never a stream that stays open.
+  const events = await timedSubmit(routes.get('/api/ssh-remote/events'), '/api/ssh-remote/events', {});
+  assert.ok(events.ms < BOUND_MS, `events took ${events.ms}ms`);
+  assert.notEqual(events.status, 202, 'events stays a direct route');
+  assert.equal(events.body.ok, true);
+  assert.equal(Array.isArray(events.body.events), true);
 
   for (const [p, value] of [
     ['/connect', { hostId: id }], ['/stop', { hostId: id, instanceId: 'x' }],
@@ -314,4 +316,43 @@ test('session-host jobs report outcomes and keep the navigation error codes', as
   const failed = await settleJob(withPeerFile.routes.get('/api/workspace-session-hosts/job/get'), (await missing.json()).job.id);
   assert.equal(failed.phase, 'failed');
   assert.equal(failed.error.code, 'SESSION_HOST_DIRECTORY_UNSAFE');
+});
+
+// ------------------------------------------------------- drain completeness
+
+/**
+ * DSH Desktop drains in-flight /api requests before an update by awaiting each
+ * request through response completion. A route that answers 202 but never ends
+ * its response body blocks that drain exactly like a slow handler, so every
+ * registered route must also finish its body inside the bound.
+ */
+test('every registered route finishes its response body inside the bound', async (t) => {
+  const manager = await managerFixture(t);
+  const routes = new Map(manager.routes);
+  const shellRoutes = new Map();
+  const shellDispose = registerShellRoutes({ connection: { fetch: { register(route) { shellRoutes.set(route.path, route); return () => {}; } } } }, {
+    catalog: async () => ({ profiles: [], runtimes: [] }),
+    attachWeb: async () => ({ url: 'http://127.0.0.1:1/' }),
+    attachDiscovered: async () => ({ url: 'http://127.0.0.1:1/' }),
+    readTerminal: async () => ({ chunks: [] }),
+    writeTerminal: async () => ({}),
+    resizeTerminal: async () => ({}),
+    openWeb: never, openTui: never, stop: never, upgrade: never,
+  }, { preferences: null });
+  t.after(async () => { await shellDispose(); });
+  for (const [path, route] of shellRoutes) routes.set(path, route);
+  const session = await sessionFixture(t, { stall: false });
+  for (const [path, route] of session.routes) routes.set(path, route);
+
+  for (const [path, route] of routes) {
+    const get = Array.isArray(route.methods) ? route.methods.includes('GET') : route.methods === 'GET';
+    const request = new Request(`http://localhost${path}`, get
+      ? { method: 'GET' }
+      : { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    const response = await withinBound(Promise.resolve().then(() => route.fetch(request)).catch(() => null));
+    assert.ok(response, `${path} answered within ${BOUND_MS}ms`);
+    const body = await withinBound((response.text?.() ?? Promise.resolve('')).catch(() => ''));
+    assert.ok(body !== null, `${path} finished its response body within ${BOUND_MS}ms`);
+    assert.notEqual(response.headers.get('content-type') ?? '', 'text/event-stream', `${path} streams a response`);
+  }
 });

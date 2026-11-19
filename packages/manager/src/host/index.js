@@ -11,7 +11,6 @@ import { publicError, safeMessage } from './diagnostics.js';
 
 const JSON_HEADERS = { 'cache-control': 'no-store' };
 const MAX_BODY_BYTES = 128 * 1024;
-const MAX_EVENT_CLIENTS = 32;
 
 function json(value, status = 200) {
   return Response.json(value, { status, headers: JSON_HEADERS });
@@ -137,61 +136,62 @@ async function dshVersion(ctx) {
     ?? null;
 }
 
-function sse(service, request, onClose) {
-  let controller;
-  let heartbeat;
-  let closed = false;
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    clearInterval(heartbeat);
-    service.off('connection', onConnection);
-    service.off('removed', onRemoved);
-    service.off('operation', onOperation);
-    service.interactions.off('interaction', onInteraction);
-    service.interactions.off('interaction-ended', onInteractionEnded);
-    request.signal.removeEventListener('abort', abort);
-    onClose();
+/**
+ * Ordered event log polled by clients. Every event reaches a client at most once
+ * through a cursor, so no request stays open: DSH Desktop drains in-flight /api
+ * requests before an update, and an open stream would never let that drain finish.
+ */
+function createEventChannel(service, { maxEvents = 256 } = {}) {
+  const log = [];
+  let seq = 0;
+  let disposed = false;
+  const push = (event, data) => {
+    if (disposed) return;
+    seq += 1;
+    log.push({ seq, event, data });
+    if (log.length > maxEvents) log.splice(0, log.length - maxEvents);
   };
-  const encoder = new TextEncoder();
-  const send = (event, value) => {
-    if (closed || !controller || controller.desiredSize <= 0) return;
-    controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`));
+  const subscriptions = [
+    ['connection', (value) => push('connection', value)],
+    ['removed', (value) => push('removed', value)],
+    ['operation', (value) => push('operation', value)],
+  ];
+  for (const [name, listener] of subscriptions) service.on(name, listener);
+  const interactionListener = (value) => push('interaction', value);
+  const interactionEndedListener = (value) => push('interaction-ended', value);
+  service.interactions.on('interaction', interactionListener);
+  service.interactions.on('interaction-ended', interactionEndedListener);
+  return {
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const [name, listener] of subscriptions) service.off(name, listener);
+      service.interactions.off('interaction', interactionListener);
+      service.interactions.off('interaction-ended', interactionEndedListener);
+      log.length = 0;
+    },
+    /**
+     * Read the events after `cursor`, or the opening status snapshot when the
+     * caller has no cursor yet. Returns at once; never waits for new events.
+     */
+    async poll(input) {
+      const cursor = Number.isSafeInteger(input?.cursor) && input.cursor >= 0 ? input.cursor : null;
+      if (cursor === null) {
+        // The returned cursor marks the log position before the snapshot read, so
+        // events pushed while it resolves are delivered by the next poll instead
+        // of being lost behind the new cursor.
+        const opened = seq;
+        const status = await service.status();
+        return { ok: true, cursor: opened, reset: true, events: [{ seq: opened, event: 'status', data: status }] };
+      }
+      // A cursor behind the retained window means the client missed events that
+      // were already evicted; it gets the retained log and a full refresh.
+      const oldest = log.length === 0 ? seq + 1 : log[0].seq;
+      const reset = cursor < oldest - 1;
+      const events = reset ? log.slice() : log.filter((entry) => entry.seq > cursor);
+      return { ok: true, cursor: seq, reset, events };
+    },
   };
-  const onConnection = (connection) => send('connection', connection);
-  const onRemoved = (value) => send('removed', value);
-  const onOperation = (value) => send('operation', value);
-  const onInteraction = (value) => send('interaction', value);
-  const onInteractionEnded = (value) => send('interaction-ended', value);
-  const abort = () => {
-    cleanup();
-    controller?.close();
-  };
-  const stream = new ReadableStream({
-    start(streamController) {
-      controller = streamController;
-      service.on('connection', onConnection);
-      service.on('removed', onRemoved);
-      service.on('operation', onOperation);
-      service.interactions.on('interaction', onInteraction);
-      service.interactions.on('interaction-ended', onInteractionEnded);
-      request.signal.addEventListener('abort', abort, { once: true });
-      heartbeat = setInterval(() => send('ping', {}), 15_000);
-      heartbeat.unref?.();
-      void service.status().then((value) => send('status', value)).catch(() => abort());
-    },
-    cancel() {
-      cleanup();
-    },
-  });
-  return new Response(stream, {
-    status: 200,
-    headers: {
-      'cache-control': 'no-store, no-cache',
-      'content-type': 'text/event-stream; charset=utf-8',
-      'x-accel-buffering': 'no',
-    },
-  });
 }
 
 export const inject = ['connection', 'pluginManager', 'settings', 'credentials', 'storageDomain', 'profileContext'];
@@ -210,7 +210,8 @@ export async function apply(ctx, config = {}) {
     configEditor: () => ctx.get?.('configEditor') ?? null,
     ...config.service,
   });
-  let eventClients = 0;
+  const events = createEventChannel(service);
+  ctx.effect(() => () => events.dispose(), 'ssh-remote: event channel');
   // SSH dials, remote exec round trips and a full sync can run for minutes.
   // They are jobs: the route answers 202 + { ok: true, job: { id } } at once
   // and the work keeps running here, so DSH Desktop's ten-second drain of
@@ -222,17 +223,12 @@ export async function apply(ctx, config = {}) {
     },
   });
 
-  function route(path, methods, handler, { events = false, job = false } = {}) {
+  function route(path, methods, handler, { job = false } = {}) {
     ctx.effect(() => ctx.connection.fetch.register({
       path,
       methods,
       requestBody: 'buffered',
       async fetch(request) {
-        if (events) {
-          if (eventClients >= MAX_EVENT_CLIENTS) return json({ ok: false, error: { code: 'TOO_MANY_EVENTS', message: 'Too many event streams.' } }, 429);
-          eventClients += 1;
-          return sse(service, request, () => { eventClients -= 1; });
-        }
         try {
           const input = await body(request);
           if (job) {
@@ -249,7 +245,7 @@ export async function apply(ctx, config = {}) {
   }
 
   route('/api/ssh-remote/status', ['GET'], () => service.status());
-  route('/api/ssh-remote/events', ['GET'], null, { events: true });
+  route('/api/ssh-remote/events', ['POST'], (input) => events.poll(input));
   route('/api/ssh-remote/job/get', ['POST'], (input) => {
     const job = jobs.get(input.id);
     if (!job) throw new SshRemoteError('REMOTE_JOB_NOT_FOUND', 'The job is no longer available.');

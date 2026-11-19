@@ -40,15 +40,14 @@ test('status resolves the real installation-provided bundle version', async (t) 
   assert.equal(value.dshVersion, '0.2.1-rc.5');
 });
 
-test('initial SSE status carries the same resolved version', async (t) => {
+test('the opening event-poller status carries the same resolved version', async (t) => {
   const { routes } = await fixture(t);
-  const response = await routes.get('/api/ssh-remote/events').fetch(new Request('http://localhost/api/ssh-remote/events'));
-  const reader = response.body.getReader();
-  const first = await reader.read();
-  const text = new TextDecoder().decode(first.value);
-  const data = JSON.parse(text.match(/^data: (.+)$/mu)[1]);
+  const response = await routes.get('/api/ssh-remote/events').fetch(new Request('http://localhost/api/ssh-remote/events', {
+    method: 'POST', body: JSON.stringify({}),
+  }));
+  const value = await response.json();
+  const data = value.events.find((entry) => entry.event === 'status').data;
   assert.equal(data.dshVersion, '0.2.1-rc.5');
-  await reader.cancel();
 });
 
 test('a disabled web bundle falls back to the enabled base version', async (t) => {

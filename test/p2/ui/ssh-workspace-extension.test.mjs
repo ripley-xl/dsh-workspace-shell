@@ -20,25 +20,38 @@ test('workspace bundle includes SSH by default and SSH is not a separate bundle'
   assert.deepEqual(manager.dsh.client.inject, ['dsh-workspace-shell']);
 });
 function fixture(t, handler = () => ({ ok: true, connections: [] })) {
-  const calls = [], sources = [], inputs = [{ value: '' }];
-  class EventSource {
-    listeners = new Map();
-    constructor() { sources.push(this); }
-    addEventListener(type, listener) { this.listeners.set(type, listener); }
-    emit(type, data) { this.listeners.get(type)?.({ data: JSON.stringify(data) }); }
-    close() { this.closed = true; }
-  }
+  const calls = [], inputs = [{ value: '' }];
+  // The event channel is polled: the fixture keeps a log with cursors instead of
+  // a stream, so a request never stays open.
+  const log = [];
+  let seq = 0, polls = 0;
   const document = { documentElement: { lang: 'en' } };
-  const window = { EventSource, location: { search: '' }, fetch: async (url, options) => {
+  const window = { location: { search: '' }, fetch: async (url, options) => {
     const body = options.body ? JSON.parse(options.body) : {};
     calls.push({ url, options, body });
-    const result = await handler(url.replace('/api/ssh-remote', ''), body, options);
+    const path = url.replace('/api/ssh-remote', '');
+    if (path === '/events') {
+      polls += 1;
+      const cursor = Number.isSafeInteger(body.cursor) ? body.cursor : null;
+      if (cursor === null) return Response.json({ ok: true, cursor: seq, reset: true, events: [{ seq, event: 'status', data: { ok: true } }] });
+      return Response.json({ ok: true, cursor: seq, reset: false, events: log.filter((entry) => entry.seq > cursor) });
+    }
+    const result = await handler(path, body, options);
     return Response.json(result);
   } };
-  const deps = { window, document, createSshLauncher };
+  const deps = { window, document, createSshLauncher, eventPollMs: 5 };
   const extension = createSshWorkspaceExtension(React, deps);
   t.after(() => extension.dispose());
-  return { extension, deps, calls, sources, inputs, desktop: { createNodeMock: (node) => node.type === 'form' ? { querySelectorAll: () => inputs } : {} } };
+  const emit = async (event, data) => {
+    seq += 1;
+    log.push({ seq, event, data });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  };
+  return {
+    extension, deps, calls, inputs, emit,
+    polls: () => polls,
+    desktop: { createNodeMock: (node) => node.type === 'form' ? { querySelectorAll: () => inputs } : {} },
+  };
 }
 
 test('component only registers with the workspace shell and has no old navigation slots', async (t) => {
@@ -49,10 +62,12 @@ test('component only registers with the workspace shell and has no old navigatio
   plugin.apply({ workspaceShell: { registerSshExtension(value) { extension = value; return () => { removed++; }; } }, effect(fn) { cleanup = fn(); } });
   await flush();
   assert.equal(typeof extension.SshLauncher, 'function');
-  assert.equal(f.sources.length, 1);
+  assert.ok(f.polls() >= 1, 'the extension polls the event channel');
   await cleanup();
   assert.equal(removed, 1);
-  assert.equal(f.sources[0].closed, true);
+  const settled = f.polls();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(f.polls(), settled, 'dispose stops polling');
   const source = await readFile(new URL('../../../packages/manager/client.js', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /sidebar\.panellist|sidebar\.footer|ManagerPage|EnvironmentView|selectPanel/);
   let definition;
@@ -79,10 +94,9 @@ test('component status events update sanitized snapshots and dispose drops late 
   f.extension.start(); await flush();
   assert.deepEqual(f.extension.getSnapshot().connections, [{ id: 'c1', name: 'host', connected: true }]);
   connected = false;
-  f.sources[0].emit('connection', {}); await flush();
+  await f.emit('connection', {}); await flush();
   assert.equal(f.extension.getSnapshot().connections[0].connected, false);
   f.extension.dispose();
-  assert.equal(f.sources[0].closed, true);
   assert.deepEqual(f.extension.getSnapshot().connections, []);
   await assert.rejects(f.extension.request('/status'), { code: 'OPERATION_CANCELLED' });
 });
@@ -90,6 +104,9 @@ test('newer foreground status wins over an older background read', async (t) => 
   const pending = deferred(); let count = 0;
   const f = fixture(t, () => ++count === 1 ? pending.promise : { connections: [{ id: 'new', name: 'New' }] });
   f.extension.start();
+  // The opening poll triggers the background read; let it reach the handler.
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(count, 1, 'the background read is the one in flight');
   await f.extension.request('/status');
   pending.resolve({ connections: [{ id: 'old', name: 'Old' }] }); await flush();
   assert.equal(f.extension.getSnapshot().connections[0].id, 'new');
@@ -145,7 +162,8 @@ for (const kind of ['password', 'passphrase', 'keyboardInteractive', 'host-key']
     const f = fixture(t);
     f.extension.start(); await flush();
     const view = await mount(t, f.extension.Overlay, {}, f.desktop);
-    await flushEffects(() => f.sources[0].emit('interaction', { requestId: 'r1', hostId: 'c1', kind, fingerprint: 'SHA256:test', prompts: [{ prompt: 'Secret', echo: false }], value: 'NEVER_KEEP' }));
+    await f.emit('interaction', { requestId: 'r1', hostId: 'c1', kind, fingerprint: 'SHA256:test', prompts: [{ prompt: 'Secret', echo: false }], value: 'NEVER_KEEP' });
+    await flushEffects(() => null);
     f.inputs[0].value = 'PASSWORD';
     assert.doesNotMatch(JSON.stringify(f.extension.getSnapshot()), /PASSWORD|NEVER_KEEP/);
     await flushEffects(() => view.root.findByType('form').props.onSubmit({ preventDefault() {} }));
@@ -158,11 +176,12 @@ for (const kind of ['password', 'passphrase', 'keyboardInteractive', 'host-key']
 test('interaction-ended only removes the matching prompt and unmount clears input', async (t) => {
   const f = fixture(t); f.extension.start(); await flush();
   const view = await mount(t, f.extension.Overlay, {}, f.desktop);
-  await flushEffects(() => f.sources[0].emit('interaction', { requestId: 'r1', kind: 'password' }));
-  await flushEffects(() => f.sources[0].emit('interaction-ended', { requestId: 'other' }));
+  await f.emit('interaction', { requestId: 'r1', kind: 'password' });
+  await f.emit('interaction-ended', { requestId: 'other' });
+  await flushEffects(() => null);
   assert.equal(f.extension.getSnapshot().prompts.length, 1);
   f.inputs[0].value = 'SECRET';
   await view.unmount(); assert.equal(f.inputs[0].value, '');
-  f.sources[0].emit('interaction-ended', { requestId: 'r1' });
+  await f.emit('interaction-ended', { requestId: 'r1' });
   assert.equal(f.extension.getSnapshot().prompts.length, 0);
 });

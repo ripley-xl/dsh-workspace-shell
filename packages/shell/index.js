@@ -10,76 +10,44 @@ import { removeContextAds } from './src/host/context-ads.js';
 import { apply as registerSessionHost, inject as sessionHostInject } from 'dsh-workspace-guest/session-host';
 
 export const inject = [...new Set(['connection', 'profileContext', 'subprocess', 'tools', ...sessionHostInject])];
-
+const lookup = (ctx, key) => { try { return typeof ctx.get === 'function' ? ctx.get(key, false) : undefined; } catch { return undefined; } };
 // Tab preferences are not a lifecycle dependency: the storage service is
 // looked up lazily so a profile without a storage backend still starts the Shell.
-const storageDomainOf = (ctx) => {
-  try {
-    return typeof ctx.get === 'function' ? ctx.get('storageDomain', false) : undefined;
-  } catch {
-    return undefined;
-  }
-};
-
+const storageDomainOf = (ctx) => lookup(ctx, 'storageDomain');
 // The running Web Host version comes from the plugin-manager bundle inventory;
 // an absent or older plugin-manager simply means "unknown", never a failure.
 async function currentDshVersion(ctx) {
-  let manager;
-  try { manager = typeof ctx.get === 'function' ? ctx.get('pluginManager', false) : undefined; } catch { manager = undefined; }
-  if (!manager || typeof manager.listBundles !== 'function') return null;
+  const manager = lookup(ctx, 'pluginManager');
+  if (typeof manager?.listBundles !== 'function') return null;
   const bundles = await manager.listBundles();
   const available = (Array.isArray(bundles) ? bundles : []).filter((bundle) => bundle
-    && bundle.enabled !== false
-    && bundle.availability !== 'missing'
-    && typeof bundle.version === 'string'
-    && bundle.version.length > 0);
-  return available.find((bundle) => bundle.name === '@deepseek-ai/dsh-web-app')?.version
-    ?? available.find((bundle) => bundle.name === '@deepseek-ai/dsh-base')?.version
-    ?? null;
+    && bundle.enabled !== false && bundle.availability !== 'missing'
+    && typeof bundle.version === 'string' && bundle.version.length > 0);
+  return ['@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-base'].map((name) => available.find((bundle) => bundle.name === name)?.version).find(Boolean) ?? null;
 }
-
 export async function apply(ctx) {
   // dsh-context ships sponsor cards inside its own Client bundle. Remove them
   // when that plugin is installed; an absent plugin is an ordinary no-op.
-  removeContextAds({
-    profileContext: ctx.profileContext,
-    logger: ctx.logger,
-    clientModules: (() => {
-      try { return ctx.get('clientModules', false); } catch { return undefined; }
-    })(),
-  });
+  removeContextAds({ profileContext: ctx.profileContext, logger: ctx.logger, clientModules: lookup(ctx, 'clientModules') });
   await registerSessionHost(ctx);
   // The upgrade executor needs the real subprocess service; a Host that only
   // stubs the dependency still gets the runtime catalog and version display.
-  const upgrades = typeof ctx.subprocess?.resolveExecutable === 'function' && typeof ctx.subprocess?.spawn === 'function'
-    ? createProfileUpgradeService({
-      subprocess: ctx.subprocess,
-      profileContext: ctx.profileContext,
-      fetch: typeof fetch === 'function' ? fetch : undefined,
-    })
-    : undefined;
-  const service = createLocalRuntimeService({
-    subprocess: ctx.subprocess,
-    profileContext: ctx.profileContext,
-    currentDshVersion: () => currentDshVersion(ctx),
-    upgrades,
-  });
+  const { subprocess, profileContext } = ctx;
+  const upgrades = typeof subprocess?.resolveExecutable === 'function' && typeof subprocess?.spawn === 'function'
+    ? createProfileUpgradeService({ subprocess, profileContext, fetch: typeof fetch === 'function' ? fetch : undefined }) : undefined;
+  const service = createLocalRuntimeService({ subprocess, profileContext, currentDshVersion: () => currentDshVersion(ctx), upgrades });
   ctx.provide('workspaceLocalRuntimes', service);
-  ctx.effect(() => () => service.dispose(), 'workspace-owned local runtimes');
   const preferences = createWorkspacePreferencesStore({ getStorageDomain: () => storageDomainOf(ctx) });
+  ctx.effect(() => () => service.dispose(), 'workspace-owned local runtimes');
   ctx.effect(() => () => preferences.dispose(), 'workspace tab preferences');
   ctx.effect(() => registerShellRoutes(ctx, service, { preferences }), 'workspace HTTP routes');
   ctx.effect(() => registerWorkspaceRuntimeTool(ctx, service, { defineTool }), 'workspace_runtime');
 }
-
 export default class WorkspaceShell extends Group {
   static inject = inject;
   async update(config) {
     // Older profiles used an empty object for the frame entry.
     return super.update(Array.isArray(config) ? config : [{ id: 'ssh-remote', name: '@local/dsh-ssh-remote', config: {} }]);
   }
-  async *[Service.init]() {
-    await apply(this.ctx);
-    yield* super[Service.init]();
-  }
+  async *[Service.init]() { await apply(this.ctx); yield* super[Service.init](); }
 }

@@ -1,423 +1,189 @@
 // Browser Guest for dsh web. An iframe is the whole isolation boundary: no Native
 // bridge, no Desktop profile, and no Node, download, or popup surface.
 const ERROR_CODES = {
-  container: 'BROWSER_GUEST_CONTAINER_UNAVAILABLE',
-  load: 'BROWSER_GUEST_LOAD_FAILED',
-  open: 'BROWSER_GUEST_OPEN_FAILED',
-  url: 'BROWSER_GUEST_INVALID_URL',
+  container: 'BROWSER_GUEST_CONTAINER_UNAVAILABLE', load: 'BROWSER_GUEST_LOAD_FAILED', open: 'BROWSER_GUEST_OPEN_FAILED', url: 'BROWSER_GUEST_INVALID_URL',
 };
-
-const CWD_REQUEST = 'workspace-shell-cwd-request';
-const CWD_RESPONSE = 'workspace-shell-cwd-response';
-const CWD_VERSION = 1;
-const CWD_TIMEOUT = 1000;
-const CWD_PARENT_ORIGIN = 'workspaceShellParentOrigin';
-const CWD_REQUEST_ID = /^[A-Za-z0-9_-]{16,128}$/;
-const NOTIFY_EVENT = 'workspace-shell-notification';
-const OPEN_SESSION_EVENT = 'workspace-shell-open-session';
-const RESTART_REQUEST = 'workspace-shell-host-restart-request';
-const RESTART_RESPONSE = 'workspace-shell-host-restart-response';
-const RESTART_VERSION = 1;
-const RESTART_TIMEOUT = 4000;
-const RESTART_MODES = new Set(['now', 'wait']);
-const CODE_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
-const NOTIFY_VERSION = 1;
-const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const ORIGIN_PATTERN = /^[a-z][a-z0-9+.-]{1,31}:\/\/[^\s/?#@]{1,255}$/;
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
-const SANDBOX = 'allow-scripts allow-same-origin allow-forms allow-modals';
-const MAX_CWD_LENGTH = 4096;
-
-function loopbackHttpUrl(value) {
+const CWD = { request: 'workspace-shell-cwd-request', response: 'workspace-shell-cwd-response', version: 1, timeout: 1000, parentOrigin: 'workspaceShellParentOrigin', requestId: /^[A-Za-z0-9_-]{16,128}$/, read: (data) => validCwd(data.cwd), timeoutValue: null };
+const RESTART = { request: 'workspace-shell-host-restart-request', response: 'workspace-shell-host-restart-response', version: 1, timeout: 4000, read: restartOutcome, timeoutValue: () => ({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' }) };
+const UNAVAILABLE = { ok: false, code: 'HOST_RESTART_UNAVAILABLE' };
+const NOTIFY = { type: 'workspace-shell-notification', version: 1, open: 'workspace-shell-open-session' };
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/, ORIGIN_PATTERN = /^[a-z][a-z0-9+.-]{1,31}:\/\/[^\s/?#@]{1,255}$/, CODE_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+const safe = (callback, value) => {
+  // Consumer callbacks cannot interrupt guest cleanup.
+  if (typeof callback === 'function') try { const result = callback(value); if (result?.then) Promise.resolve(result).catch(() => {}); return result; } catch {}
+};
+const loopbackHttpUrl = (value) => {
   if (typeof value !== 'string' || !URL.canParse(value)) return null;
-  const parsed = new URL(value);
-  if (parsed.protocol !== 'http:') return null;
-  if (parsed.username !== '' || parsed.password !== '') return null;
-  if (!LOOPBACK_HOSTS.has(parsed.hostname)) return null;
-  if (!parsed.port) return null;
-  return parsed;
-}
-
-function validOrigin(value) {
-  return typeof value === 'string' && ORIGIN_PATTERN.test(value);
-}
-
-function validCwd(value) {
-  if (typeof value !== 'string' || value.length > MAX_CWD_LENGTH || value.includes('\u0000')) return null;
-  return value.trim() ? value : null;
-}
-
+  const p = new URL(value);
+  return p.protocol === 'http:' && !p.username && !p.password && ['127.0.0.1', 'localhost', '[::1]'].includes(p.hostname) && p.port ? p : null;
+};
+const validOrigin = (value) => typeof value === 'string' && ORIGIN_PATTERN.test(value);
+const validCwd = (value) => typeof value === 'string' && value.length <= 4096 && !value.includes('\u0000') && value.trim() ? value : null;
 // The Guest answers with its own outcome. Anything else (an older Guest without
 // the entry point, a torn-down document) reads as "unavailable".
 function restartOutcome(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return { ok: false, code: 'HOST_RESTART_UNAVAILABLE' };
-  if (value.ok === true) return { ok: true };
-  const code = typeof value.code === 'string' && CODE_PATTERN.test(value.code) ? value.code : 'HOST_RESTART_UNAVAILABLE';
-  return { ok: false, code };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return { ...UNAVAILABLE };
+  return value.ok === true ? { ok: true } : { ok: false, code: typeof value.code === 'string' && CODE_PATTERN.test(value.code) ? value.code : 'HOST_RESTART_UNAVAILABLE' };
 }
+const requestId = (window) => {
+  const value = safe(() => window?.crypto?.randomUUID?.());
+  return typeof value === 'string' && CWD.requestId.test(value) ? value : null;
+};
+const ownOriginOf = (parentOrigin, window) => {
+  const origin = validOrigin(parentOrigin) ? parentOrigin : safe(() => window?.location?.origin);
+  return validOrigin(origin) ? origin : null;
+};
 
-function requestId(window) {
-  try {
-    const value = window?.crypto?.randomUUID?.();
-    return typeof value === 'string' && CWD_REQUEST_ID.test(value) ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-function ownOriginOf(parentOrigin, window) {
-  if (validOrigin(parentOrigin)) return parentOrigin;
-  try {
-    return validOrigin(window?.location?.origin) ? window.location.origin : null;
-  } catch {
-    return null;
-  }
-}
-
-export function createBrowserGuest({
-  document,
-  window,
-  container,
-  url,
-  signal,
-  onReady,
-  onError,
-  onGuestEvent,
-  parentOrigin,
-}) {
+export function createBrowserGuest({ document, window, container, url, signal, onReady, onError, onGuestEvent, parentOrigin }) {
   const timers = window ?? globalThis;
   const target = loopbackHttpUrl(url);
   const ownOrigin = ownOriginOf(parentOrigin, window);
-  let closed = false;
-  let invalidated = false;
-  let visible = true;
-  let ready = false;
-  let started = null;
-  let disposed = null;
-  let frame = null;
-  let loadListener = null;
-  let errorListener = null;
-  let messageAttached = false;
-  const requests = { cwd: null, restart: null };
+  const state = { closed: false, ready: false, visible: true, attached: false };
+  let started = null, disposed = null, frame = null;
+  const requests = new Map();
 
-  const callSafely = (callback) => {
-    if (typeof callback !== 'function') return;
-    try {
-      const result = callback();
-      if (result && typeof result.then === 'function') Promise.resolve(result).catch(() => {});
-    } catch {
-      // Consumer callbacks cannot interrupt guest cleanup.
-    }
-  };
-  const clean = (callback) => {
-    try {
-      return callback();
-    } catch {}
-  };
-  const reportError = (code) => callSafely(() => onError?.({ code }));
-
-  const frameUrl = (() => {
-    if (!target || !ownOrigin) return null;
-    const value = new URL(target.href);
-    value.searchParams.set(CWD_PARENT_ORIGIN, ownOrigin);
-    return value.href;
-  })();
-
+  const frameUrl = target && ownOrigin ? new URL(target.href) : null;
+  if (frameUrl) frameUrl.searchParams.set(CWD.parentOrigin, ownOrigin);
+  const frameSrc = frameUrl?.href ?? null;
+  const frameMatches = () => safe(() => frame?.src === frameSrc) === true;
+  const sameOrigin = () => !state.closed && state.ready && Boolean(frame?.isConnected) && frameMatches();
   const settleReq = (key, value) => {
-    const current = requests[key];
+    const current = requests.get(key);
     if (!current) return;
-    requests[key] = null;
-    try {
-      timers.clearTimeout(current.timer);
-    } catch {
-      // A dead timer must still settle the pending request.
-    }
+    requests.delete(key);
+    // A dead timer must still settle the pending request.
+    safe(() => timers.clearTimeout(current.timer));
     current.resolve(value);
   };
-
-  const currentFrameUrl = () => {
-    try {
-      const value = frame?.src;
-      if (typeof value !== 'string' || !URL.canParse(value)) return null;
-      return value;
-    } catch {
-      return null;
-    }
-  };
-
-  const sameOrigin = () => {
-    if (!frame || !frame.isConnected || closed || invalidated || !ready) return false;
-    if (currentFrameUrl() !== frameUrl) return false;
-    return true;
+  const attachChannel = () => {
+    if (state.attached) return;
+    try { window?.addEventListener?.('message', onChannelMessage); state.attached = true; } catch { state.attached = false; }
   };
 
   // One channel carries cwd replies and unsolicited guest events. The framed document
   // must still be the assigned URL; a later navigation is caught by the origin gate.
-  const onChannelMessage = (event) => {
-    try {
-      if (!sameOrigin()) return;
-      const source = frame?.contentWindow;
-      if (!source || event.source !== source) return;
-      if (event.origin !== target.origin) return;
-      const data = event?.data;
-      if (!data || typeof data !== 'object' || Array.isArray(data)) return;
-      if (data.type === NOTIFY_EVENT) {
-        if (data.version !== NOTIFY_VERSION) return;
-        callSafely(() => onGuestEvent?.(data));
-        return;
-      }
-      const restart = requests.restart;
-      if (restart) {
-        if (data.type !== RESTART_RESPONSE || data.version !== RESTART_VERSION) return;
-        if (data.requestId !== restart.requestId) return;
-        settleReq('restart', restartOutcome(data));
-        return;
-      }
-      const current = requests.cwd;
-      if (!current) return;
-      if (data.type !== CWD_RESPONSE || data.version !== CWD_VERSION) return;
-      if (data.requestId !== current.requestId) return;
-      settleReq('cwd', validCwd(data.cwd));
-    } catch {
-      // Cross-origin access revocation and malformed events both mean "no value".
-    }
-  };
+  // Cross-origin access revocation and malformed events both mean "no value".
+  const onChannelMessage = (event) => safe(() => {
+    if (!sameOrigin()) return;
+    const source = frame?.contentWindow;
+    if (!source || event.source !== source || event.origin !== target.origin) return;
+    const data = event?.data;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+    if (data.type === NOTIFY.type) return data.version === NOTIFY.version && safe(onGuestEvent, data);
+    const key = requests.has('restart') ? 'restart' : 'cwd', protocol = key === 'restart' ? RESTART : CWD;
+    const current = requests.get(key);
+    if (current && data.type === protocol.response && data.version === protocol.version && data.requestId === current.requestId) settleReq(key, protocol.read(data));
+  });
 
-  const attachChannel = () => {
-    if (messageAttached) return;
-    try {
-      window?.addEventListener?.('message', onChannelMessage);
-      messageAttached = true;
-    } catch {
-      messageAttached = false;
-    }
-  };
-
-  const detachChannel = () => {
-    settleReq('cwd', null);
-    settleReq('restart', { ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-    if (!messageAttached) return;
-    messageAttached = false;
-    // Cleanup continues with the iframe.
-    clean(() => window?.removeEventListener?.('message', onChannelMessage));
-  };
-
-  const removeFrame = () => {
-    detachChannel();
-    // Abort removal is best effort.
-    clean(() => signal?.removeEventListener?.('abort', onAbort));
-    const current = frame;
-    const attachedLoad = loadListener;
-    const attachedError = errorListener;
-    if (current && attachedLoad) {
-      // Removal continues regardless of a stale listener.
-      clean(() => current.removeEventListener('load', attachedLoad));
-    }
-    if (current && attachedError) {
-      // Removal continues regardless of a stale listener.
-      clean(() => current.removeEventListener('error', attachedError));
-    }
-    frame = null;
-    loadListener = null;
-    errorListener = null;
-    ready = false;
-    if (!current) return;
-    // The detached document is already gone.
-    clean(() => {
-      if (typeof current.remove === 'function') current.remove();
-      else current.parentNode?.removeChild(current);
-    });
-  };
-
-  const dispose = () => {
+  const dispose = (code) => {
     if (disposed) return disposed;
-    closed = true;
-    invalidated = true;
-    ready = false;
-    // Nothing depends on a successful DOM removal here.
-    clean(removeFrame);
+    if (code !== undefined) { if (state.closed) return; state.closed = true; safe(onError, { code }); if (disposed) return disposed; }
+    state.closed = true, state.ready = false;
+    settleReq('cwd', null);
+    settleReq('restart', { ...UNAVAILABLE });
+    // Cleanup continues with the iframe.
+    if (state.attached) { state.attached = false; safe(() => window?.removeEventListener?.('message', onChannelMessage)); }
+    // Abort removal is best effort.
+    safe(() => signal?.removeEventListener?.('abort', onAbort));
+    const current = frame;
+    frame = null;
+    state.ready = false;
+    if (current) {
+      // Nothing depends on a successful DOM removal here.
+      // Removal continues regardless of a stale listener.
+      safe(() => current.removeEventListener('load', onLoad));
+      // Removal continues regardless of a stale listener.
+      safe(() => current.removeEventListener('error', onFrameError));
+      // The detached document is already gone.
+      safe(() => typeof current.remove === 'function' ? current.remove() : current.parentNode?.removeChild(current));
+    }
     disposed = Promise.resolve();
     return disposed;
   };
 
-  const fail = (code) => {
-    if (closed) return;
-    invalidated = true;
-    reportError(code);
-    void dispose();
-  };
-
   // Ready only when the framed document is still the workspace URL we assigned. A later
   // navigation cannot be inspected, so replies are instead gated on event.origin.
-  const onLoad = () => {
-    if (closed || invalidated || !frame || ready) return;
-    if (currentFrameUrl() !== frameUrl) return;
-    ready = true;
-    callSafely(() => onReady?.());
-  };
-
-  const onAbort = () => {
-    void dispose();
-  };
-
+  const onLoad = () => { if (!state.closed && frame && !state.ready && frameMatches()) { state.ready = true; safe(onReady); } };
+  const onFrameError = () => dispose(ERROR_CODES.load);
+  const onAbort = () => { void dispose(); };
   const create = () => {
-    if (closed) return;
-    if (signal?.aborted) {
-      void dispose();
-      return;
-    }
-    if (!frameUrl) {
-      fail(ERROR_CODES.url);
-      return;
-    }
-    if (!container || typeof container.appendChild !== 'function') {
-      fail(ERROR_CODES.container);
-      return;
-    }
+    if (state.closed) return;
+    if (signal?.aborted) { void dispose(); return; }
+    if (!frameSrc || !container || typeof container.appendChild !== 'function') return dispose(!frameSrc ? ERROR_CODES.url : ERROR_CODES.container);
     try {
       const current = document.createElement('iframe');
-      current.setAttribute('sandbox', SANDBOX);
+      current.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-modals');
       // Cross-origin frames need an explicit Permissions Policy delegation for
       // the Clipboard API; without it every copy action in the Guest fails.
       current.setAttribute('allow', 'clipboard-write; clipboard-read');
       current.setAttribute('referrerpolicy', 'no-referrer');
       Object.assign(current.style, {
-        border: '0',
-        display: 'block',
-        height: '100%',
-        minHeight: '0',
-        minWidth: '0',
-        pointerEvents: visible ? 'auto' : 'none',
-        visibility: visible ? 'visible' : 'hidden',
-        width: '100%',
+        border: '0', display: 'block', height: '100%', minHeight: '0', minWidth: '0',
+        pointerEvents: state.visible ? 'auto' : 'none', visibility: state.visible ? 'visible' : 'hidden', width: '100%',
       });
-      loadListener = () => onLoad();
-      errorListener = () => fail(ERROR_CODES.load);
-      current.addEventListener('load', loadListener);
-      current.addEventListener('error', errorListener);
       frame = current;
+      current.addEventListener('load', onLoad);
+      current.addEventListener('error', onFrameError);
       container.appendChild(current);
       attachChannel();
-      current.src = frameUrl;
+      current.src = frameSrc;
       signal?.addEventListener?.('abort', onAbort, { once: true });
-    } catch {
-      fail(ERROR_CODES.open);
-    }
+    } catch { dispose(ERROR_CODES.open); }
   };
-
-  const start = () => {
-    if (started) return started;
-    started = Promise.resolve().then(create);
-    return started;
-  };
-
+  const start = () => started ??= Promise.resolve().then(create);
   const setVisible = (value) => {
-    visible = value === true;
-    if (!frame) return;
-    frame.style.visibility = visible ? 'visible' : 'hidden';
-    frame.style.pointerEvents = visible ? 'auto' : 'none';
+    state.visible = value === true;
+    if (frame) Object.assign(frame.style, { visibility: state.visible ? 'visible' : 'hidden', pointerEvents: state.visible ? 'auto' : 'none' });
   };
-
   const focus = () => {
-    if (!visible || closed || invalidated || !ready || !frame?.isConnected) return;
+    if (!state.visible || state.closed || !state.ready || !frame?.isConnected) return;
     // Focus is best effort; a cross-origin document refuses it.
-    clean(() => frame.focus?.());
+    safe(() => frame.focus?.());
   };
 
   // CSS sizing owns the frame; there is no separate resize channel.
   const resize = () => {};
-
-  const ask = (key, requestIdValue, timeout, timeoutValue, send) => new Promise((resolve) => {
-    requests[key] = { requestId: requestIdValue, resolve, timer: undefined };
+  const post = (source, message) => { try { source.postMessage(message, target.origin); return true; } catch { return false; } };
+  const guestWindow = (current = frame) => safe(() => {
+    const source = current?.contentWindow;
+    return source && typeof source.postMessage === 'function' ? source : null;
+  }) ?? null;
+  const ask = (key, requestIdValue, source, message) => new Promise((resolve) => {
+    const spec = key === 'restart' ? RESTART : CWD;
+    const timeout = typeof spec.timeoutValue === 'function' ? spec.timeoutValue() : spec.timeoutValue;
+    const entry = { requestId: requestIdValue, resolve, timer: null };
+    requests.set(key, entry);
     try {
-      requests[key].timer = timers.setTimeout(() => settleReq(key, timeoutValue), timeout);
-    } catch {
-      settleReq(key, timeoutValue);
-      return;
-    }
-    attachChannel();
-    try {
-      send();
-    } catch {
-      settleReq(key, timeoutValue);
-    }
+      entry.timer = timers.setTimeout(() => settleReq(key, timeout), spec.timeout);
+      attachChannel();
+      if (!post(source, message)) settleReq(key, timeout);
+    } catch { settleReq(key, timeout); }
   });
-
   const getWorkingDirectory = async () => {
     const current = frame;
-    if (!sameOrigin() || !target) return null;
-    if (requests.cwd) return null;
-    const id = requestId(window);
-    if (!id) return null;
-    let source;
-    try {
-      source = current.contentWindow;
-    } catch {
-      return null;
-    }
-    if (!source || typeof source.postMessage !== 'function') return null;
-    const value = await ask('cwd', id, CWD_TIMEOUT, null, () => {
-      source.postMessage({
-        type: CWD_REQUEST,
-        version: CWD_VERSION,
-        requestId: id,
-      }, target.origin);
-    });
-    if (closed || invalidated || frame !== current) return null;
-    if (!sameOrigin()) return null;
+    if (!sameOrigin() || requests.has('cwd')) return null;
+    const id = requestId(window), source = id && guestWindow(current);
+    const value = source ? await ask('cwd', id, source, { type: CWD.request, version: CWD.version, requestId: id }) : null;
+    if (state.closed || frame !== current || !sameOrigin()) return null;
     return validCwd(value);
   };
 
   // Ask the guest to show one Session; the receiving page verifies the parent origin.
   const openSession = (sessionId) => {
-    const current = frame;
-    if (!sameOrigin() || !target) return false;
-    if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return false;
-    const id = requestId(window);
-    if (!id) return false;
-    let source;
-    try {
-      source = current.contentWindow;
-    } catch {
-      return false;
-    }
-    if (!source || typeof source.postMessage !== 'function') return false;
-    try {
-      source.postMessage({
-        type: OPEN_SESSION_EVENT,
-        version: NOTIFY_VERSION,
-        requestId: id,
-        sessionId,
-      }, target.origin);
-      return true;
-    } catch {
-      return false;
-    }
+    if (!sameOrigin() || typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return false;
+    const id = requestId(window), source = id && guestWindow();
+    return Boolean(source) && post(source, { type: NOTIFY.open, version: NOTIFY.version, requestId: id, sessionId });
   };
 
   // Restart runs inside the framed Guest: only that document can call the
   // Host's own restart route, and it reloads itself once the Host is back.
-  const restartHost = (mode) => {
-    if (!sameOrigin() || !target) return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-    if (!RESTART_MODES.has(mode)) return Promise.resolve({ ok: false, code: 'HOST_RESTART_INVALID_MODE' });
-    if (requests.restart) return Promise.resolve({ ok: false, code: 'HOST_RESTART_IN_PROGRESS' });
-    const id = requestId(window);
-    if (!id) return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-    let source;
-    try {
-      source = frame.contentWindow;
-    } catch {
-      return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-    }
-    if (!source || typeof source.postMessage !== 'function') return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-    return ask('restart', id, RESTART_TIMEOUT, { ok: false, code: 'HOST_RESTART_UNAVAILABLE' }, () => {
-      source.postMessage({
-        type: RESTART_REQUEST,
-        version: RESTART_VERSION,
-        requestId: id,
-        mode,
-      }, target.origin);
-    });
+  const restartHost = async (mode) => {
+    if (!sameOrigin()) return { ...UNAVAILABLE };
+    if (!new Set(['now', 'wait']).has(mode)) return { ok: false, code: 'HOST_RESTART_INVALID_MODE' };
+    if (requests.has('restart')) return { ok: false, code: 'HOST_RESTART_IN_PROGRESS' };
+    const id = requestId(window), source = id && guestWindow();
+    if (!source) return { ...UNAVAILABLE };
+    return ask('restart', id, source, { type: RESTART.request, version: RESTART.version, requestId: id, mode });
   };
 
   return { start, setVisible, focus, resize, getWorkingDirectory, openSession, restartHost, dispose };

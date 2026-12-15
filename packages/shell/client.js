@@ -5,121 +5,46 @@ const primitives=require('@deepseek-ai/dsh-client-ui-primitives');
 // ---- module: adapter ----
 const m0 = (() => {
 // Private, version-gated view adapter. Never disposes or redeclares host Slots.
+
 const frameSeats = Object.freeze({ sidebar: 'single', main: 'keyed', rightbar: 'single', 'shell.bottom': 'single', 'shell.overlay': 'list', 'shell.leading': 'single' });
 
 function matchesFrameEntry(entry) {
-  return typeof entry?.component === 'function'
-    && typeof entry.store?.create === 'function'
+  return typeof entry?.component === 'function' && typeof entry.store?.create === 'function'
     && Object.entries(frameSeats).every(([key, kind]) => entry.children?.[key]?.kind === kind && entry.children[key].scope === 'root')
-    && Object.getOwnPropertyDescriptor(entry, 'component')?.writable === true;
-}
+    && Object.getOwnPropertyDescriptor(entry, 'component')?.writable === true; }
 
 function installFrameAdapter(slots, makeView, validate = () => true) {
-  const core = slots?._core;
-  let stopped = false;
-  let enabled = true;
-  let binding;
-  const contested = new WeakMap();
-  let revision = 0;
+  const core = slots?._core, contested = new WeakMap(), listeners = new Set(); let stopped = false, enabled = true, binding, revision = 0;
   let snapshot = Object.freeze({ phase: 'waiting', revision });
-  const listeners = new Set();
-  const publish = (phase) => {
-    if (snapshot.phase === phase) return;
-    snapshot = Object.freeze({ ...snapshot, phase, revision: ++revision });
-    for (const listener of [...listeners]) listener();
-  };
-  const poke = () => {
-    const record = core.records.get('root');
-    if (record?.spec) core.markDirty('root', record);
-  };
-  const release = () => {
-    if (!binding) return;
-    const current = binding;
-    binding = undefined;
+  const refresh = (changes) => { snapshot = Object.freeze({ ...snapshot, ...changes, revision: ++revision }); for (const listener of [...listeners]) listener(); };
+  const publish = (phase) => { if (snapshot.phase !== phase) refresh({ phase }); };
+  const poke = () => { const record = core.records.get('root'); if (record?.spec) core.markDirty('root', record); }; const detach = () => {
+    const current = binding; binding = undefined; if (!current) return null;
     // Retained wrappers become pass-through even when another plugin wrapped us.
-    current.cell.active = false;
-    if (current.entry.component === current.view) current.entry.component = current.original;
-    if (core.isLive(current.entry)) poke();
-  };
-  const fail = () => {
-    enabled = false;
-    release();
-    publish('fallback');
-  };
-  const compatibleCore = typeof core?.records?.get === 'function'
-    && typeof core?.markDirty === 'function' && typeof core?.isLive === 'function'
-    && typeof slots?.subscribe === 'function' && typeof slots?.entries === 'function';
-  const reconcile = () => {
-    if (stopped || !enabled || !compatibleCore) return;
-    const entries = slots.entries('root');
-    if (entries.length !== 1) {
-      release();
-      publish(entries.length ? 'conflict' : 'waiting');
-      return;
-    }
-    const entry = entries[0];
-    if (slots.entriesOfSlot && slots.entriesOfSlot('root')[0] !== entry) { release(); publish('unsupported'); return; }
-    if (binding?.entry === entry) {
-      if (entry.component === binding.view) return;
-      contested.set(entry, binding.original);
-      release();
-      publish('conflict');
-      return;
-    }
-    release();
-    if (contested.has(entry)) {
-      if (entry.component !== contested.get(entry)) { publish('conflict'); return; }
-      contested.delete(entry);
-    }
-    try {
-      if (!matchesFrameEntry(entry) || !validate(entry)) { publish('unsupported'); return; }
-    } catch { publish('unsupported'); return; }
+    current.cell.active = false; if (current.entry.component === current.view) current.entry.component = current.original; return current; };
+  const release = () => { const current = detach(); if (current && core.isLive(current.entry)) poke(); };
+  const stop = (phase) => { release(); publish(phase); }, fail = () => { enabled = false; release(); publish('fallback'); };
+  const compatible = [core?.records?.get, core?.markDirty, core?.isLive, slots?.subscribe, slots?.entries].every((value) => typeof value === 'function');
+  const rootIs = (entry) => !slots.entriesOfSlot || slots.entriesOfSlot('root')[0] === entry; const reconcile = () => {
+    if (stopped || !enabled || !compatible) return; const entries = slots.entries('root');
+    if (entries.length !== 1) return stop(entries.length ? 'conflict' : 'waiting'); const entry = entries[0];
+    if (!rootIs(entry)) return stop('unsupported'); if (binding?.entry === entry) {
+      if (entry.component === binding.view) return; contested.set(entry, binding.original); return stop('conflict'); }
+    release(); if (contested.has(entry)) { if (entry.component !== contested.get(entry)) return stop('conflict'); contested.delete(entry); }
+    try { if (!matchesFrameEntry(entry) || !validate(entry)) return stop('unsupported'); } catch { return stop('unsupported'); }
     // An abdicated root must stay abdicated; do not bypass renderer error policy.
-    if (slots.entriesOfSlot && slots.entriesOfSlot('root')[0] !== entry) { publish('unsupported'); return; }
-    const original = entry.component;
-    const cell = { active: true };
-    let view;
-    try { view = makeView(original, cell, () => { if (!stopped && cell.active && binding?.cell === cell) fail(); }); } catch { cell.active = false; publish('unsupported'); return; }
-    if (typeof view !== 'function') { cell.active = false; publish('unsupported'); return; }
-    binding = { entry, original, view, cell };
-    try {
-      entry.component = view;
-      poke();
-      publish('active');
-    } catch {
-      release();
-      publish('unsupported');
-    }
-  };
-  const unsubscribe = compatibleCore ? slots.subscribe('root', reconcile) : () => {};
-  try { if (compatibleCore) reconcile(); else publish('unsupported'); } catch {
-    unsubscribe();
-    if (binding) { const current = binding; binding = undefined; current.cell.active = false; if (current.entry.component === current.view) current.entry.component = current.original; }
-    stopped = true; publish('unsupported');
-  }
+    if (!rootIs(entry)) return stop('unsupported');
+    const original = entry.component, cell = { active: true }, abortCell = () => { cell.active = false; publish('unsupported'); }; let view;
+    try { view = makeView(original, cell, () => { if (!stopped && cell.active && binding?.cell === cell) fail(); }); } catch {}
+    if (typeof view !== 'function') return abortCell(); binding = { entry, original, view, cell };
+    try { entry.component = view; poke(); publish('active'); } catch { stop('unsupported'); } };
+  const unsubscribe = compatible ? slots.subscribe('root', reconcile) : () => {};
+  try { if (compatible) reconcile(); else publish('unsupported'); } catch { unsubscribe(); detach(); stopped = true; publish('unsupported'); }
   return {
-    reportFrame(frame) {
-      if (stopped) return;
-      snapshot = Object.freeze({ ...snapshot, frame: frame ? Object.freeze(frame) : null, revision: ++revision });
-      for (const listener of [...listeners]) listener();
-    },
-    getSnapshot: () => snapshot,
+    reportFrame(frame) { if (!stopped) refresh({ frame: frame ? Object.freeze(frame) : null }); }, getSnapshot: () => snapshot,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    setEnabled(value) {
-      if (stopped) return;
-      enabled = Boolean(value);
-      if (enabled) reconcile(); else { release(); publish('original'); }
-    },
-    dispose() {
-      if (stopped) return;
-      stopped = true;
-      unsubscribe();
-      release();
-      publish('disposed');
-      listeners.clear();
-    },
-  };
-}
+    setEnabled(value) { if (stopped) return; enabled = Boolean(value); if (enabled) reconcile(); else { release(); publish('original'); } },
+    dispose() { if (stopped) return; stopped = true; unsubscribe(); release(); publish('disposed'); listeners.clear(); }, }; }
 
 // The right column's occupant is a DSH Slot entry. The slot core catches one
 // render crash and "abdicates" that entry: it is removed from the cell for the
@@ -133,175 +58,71 @@ function installFrameAdapter(slots, makeView, validate = () => true) {
 // column is collapsed so the header control comes back.
 const RIGHTBAR_RECOVERY_SLOTS = Object.freeze(['rightbar', 'rightbar.session']);
 const RIGHTBAR_RECOVERY_DELAYS = Object.freeze([120, 400, 1200]);
-const DEFAULT_TIMERS = Object.freeze({
-  setTimeout: (callback, delay) => setTimeout(callback, delay),
-  clearTimeout: (handle) => clearTimeout(handle),
-});
+const DEFAULT_TIMERS = Object.freeze({ setTimeout: (callback, delay) => setTimeout(callback, delay), clearTimeout: (handle) => clearTimeout(handle) });
 
 function installRightbarSlotRecovery(slots, options = {}) {
-  const input = options && typeof options === 'object' ? options : {};
-  const core = slots?._core;
-  const timers = input.timers ?? DEFAULT_TIMERS;
+  const input = options && typeof options === 'object' ? options : {}, core = slots?._core, timers = input.timers ?? DEFAULT_TIMERS;
   const delays = Array.isArray(input.delays) && input.delays.length ? input.delays : RIGHTBAR_RECOVERY_DELAYS;
   const maxAttempts = Number.isInteger(input.maxAttempts) && input.maxAttempts > 0 ? input.maxAttempts : 3;
   const quietMs = Number.isFinite(input.quietMs) && input.quietMs >= 0 ? input.quietMs : 2000;
-  const onFailure = typeof input.onFailure === 'function' ? input.onFailure : null;
-  const getService = typeof input.getService === 'function' ? input.getService : () => undefined;
-  const supported = typeof slots?.subscribe === 'function' && typeof slots.entries === 'function'
-    && typeof slots.entriesOfSlot === 'function' && core instanceof Object
-    && typeof core.records?.get === 'function' && typeof core.markDirty === 'function'
-    && core.abdicated instanceof WeakSet;
-  if (!supported) return null;
-
-  let stopped = false;
-  let attempts = 0;
-  let retryTimer = null;
-  let quietTimer = null;
-  let lastError = null;
-  let exhausted = false;
-
-  const raw = (key) => {
-    try { return Array.isArray(slots.entries(key)) ? slots.entries(key) : []; } catch { return []; }
-  };
-  const active = (key) => {
-    try { return Array.isArray(slots.entriesOfSlot(key)) ? slots.entriesOfSlot(key) : []; } catch { return []; }
-  };
+  const onFailure = typeof input.onFailure === 'function' ? input.onFailure : null, getService = typeof input.getService === 'function' ? input.getService : () => undefined;
+  const supported = typeof slots?.subscribe === 'function' && typeof slots.entries === 'function' && typeof slots.entriesOfSlot === 'function'
+    && core instanceof Object && typeof core.records?.get === 'function' && typeof core.markDirty === 'function' && core.abdicated instanceof WeakSet;
+  if (!supported) return null; let stopped = false, attempts = 0, retryTimer = null, quietTimer = null, lastError = null, exhausted = false;
+  const read = (method, key) => { try { const value = slots[method](key); return Array.isArray(value) ? value : []; } catch { return []; } };
+  const raw = (key) => read('entries', key), active = (key) => read('entriesOfSlot', key);
   // A cell is broken when it still has registrations but none of them render,
   // and the core remembers abdicating at least one of them.
-  function broken() {
-    for (const key of RIGHTBAR_RECOVERY_SLOTS) {
-      const entries = raw(key);
-      if (!entries.length || active(key).length) continue;
-      const dead = entries.filter((entry) => core.abdicated.has(entry));
-      if (dead.length) return { key, entries: dead };
-    }
-    return null;
-  }
-  function clearQuiet() {
-    if (quietTimer === null) return;
-    timers.clearTimeout(quietTimer);
-    quietTimer = null;
-  }
-  function scheduleQuiet() {
-    if (stopped || quietTimer !== null) return;
-    quietTimer = timers.setTimeout(() => {
-      quietTimer = null;
-      if (stopped) return;
+  const broken = () => RIGHTBAR_RECOVERY_SLOTS.map((key) => {
+    const entries = raw(key), dead = entries.filter((entry) => core.abdicated.has(entry));
+    return entries.length && !active(key).length && dead.length ? { key, entries: dead } : null;
+  }).find(Boolean) ?? null; const clearQuiet = () => { if (quietTimer !== null) { timers.clearTimeout(quietTimer); quietTimer = null; } };
+  const scheduleQuiet = () => {
+    if (stopped || quietTimer !== null) return; quietTimer = timers.setTimeout(() => {
+      quietTimer = null; if (stopped) return;
       // Only a column that stayed healthy earns a fresh attempt budget.
-      if (broken() === null) {
-        attempts = 0;
-        exhausted = false;
-      }
-    }, quietMs);
-  }
-  function revive(target) {
-    const record = core.records?.get?.(target.key);
-    let changed = false;
-    for (const entry of target.entries) {
-      if (core.abdicated.delete(entry)) changed = true;
-    }
-    if (changed && record !== undefined) core.markDirty(target.key, record);
-    return changed;
-  }
+      if (broken() === null) { attempts = 0; exhausted = false; }
+    }, quietMs); };
+  const revive = (target) => {
+    const record = core.records?.get?.(target.key); const changed = target.entries.filter((entry) => core.abdicated.delete(entry)).length > 0;
+    if (changed && record !== undefined) core.markDirty(target.key, record); return changed; };
   // Collapse the expanded right column so the header's expand control (which
   // renders only on a collapsed layout) becomes reachable again.
-  function releaseControl() {
-    let sidebarRight;
-    try { sidebarRight = getService('sidebarRight'); } catch { sidebarRight = null; }
+  const releaseControl = () => {
+    let sidebarRight; try { sidebarRight = getService('sidebarRight'); } catch { sidebarRight = null; }
     if (!sidebarRight || typeof sidebarRight.isExpanded !== 'function' || typeof sidebarRight.toggleExpanded !== 'function') return false;
-    try {
-      if (sidebarRight.isExpanded() !== true) return false;
-      sidebarRight.toggleExpanded();
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  function fail() {
-    if (exhausted) return;
-    exhausted = true;
-    releaseControl();
+    try { if (sidebarRight.isExpanded() !== true) return false; sidebarRight.toggleExpanded(); return true; } catch { return false; } };
+  const fail = () => {
+    if (exhausted) return; exhausted = true; releaseControl();
     try { onFailure?.(lastError); } catch { /* A diagnostic hook never breaks recovery. */ }
     // A later, unrelated crash may deserve its own attempts.
-    retryTimer = timers.setTimeout(() => {
-      retryTimer = null;
-      attempts = 0;
-      exhausted = false;
-    }, 30000);
-  }
-  function examine() {
-    if (stopped) return;
-    if (retryTimer !== null) return;
-    const target = broken();
-    if (target === null) {
-      scheduleQuiet();
-      return;
-    }
-    clearQuiet();
-    if (attempts >= maxAttempts) {
-      fail();
-      return;
-    }
-    const delay = delays[Math.min(attempts, delays.length - 1)];
-    attempts += 1;
-    retryTimer = timers.setTimeout(() => {
-      retryTimer = null;
-      if (stopped) return;
-      const next = broken();
-      if (next === null) {
-        scheduleQuiet();
-        return;
-      }
+    retryTimer = timers.setTimeout(() => { retryTimer = null; attempts = 0; exhausted = false; }, 30000); };
+  const examine = () => {
+    if (stopped || retryTimer !== null) return; const target = broken(); if (target === null) { scheduleQuiet(); return; }
+    clearQuiet(); if (attempts >= maxAttempts) { fail(); return; }
+    const delay = delays[Math.min(attempts, delays.length - 1)]; attempts += 1; retryTimer = timers.setTimeout(() => {
+      retryTimer = null; if (stopped) return; const next = broken(); if (next === null) { scheduleQuiet(); return; }
       // markDirty notifies this installer on its next microtask flush; a crash
       // during the retry lands here as a fresh, already-abdicated cell.
       revive(next);
-    }, delay);
+    }, delay); };
+  const unsubscribers = []; for (const key of RIGHTBAR_RECOVERY_SLOTS) {
+    try { const off = slots.subscribe(key, examine); if (typeof off === 'function') unsubscribers.push(off); } catch { /* A slot without a live record still needs the other watcher. */ }
   }
-  const unsubscribers = [];
-  for (const key of RIGHTBAR_RECOVERY_SLOTS) {
-    try {
-      const off = slots.subscribe(key, examine);
-      if (typeof off === 'function') unsubscribers.push(off);
-    } catch { /* A slot without a live record still needs the other watcher. */ }
-  }
-  const unsubscribe = () => { for (const off of unsubscribers.splice(0)) off(); };
-  const offEntryError = typeof core.onEntryError === 'function'
-    ? core.onEntryError((key, _entry, error) => {
-      if (!RIGHTBAR_RECOVERY_SLOTS.includes(key)) return;
-      lastError = Object.freeze({ code: key, message: safeMessage(error) });
-    })
+  const unsubscribe = () => { for (const off of unsubscribers.splice(0)) off(); }; const offEntryError = typeof core.onEntryError === 'function'
+    ? core.onEntryError((key, _entry, error) => { if (RIGHTBAR_RECOVERY_SLOTS.includes(key)) lastError = Object.freeze({ code: key, message: safeMessage(error) }); })
     : () => {};
   // Repair an already-broken column when this installer attaches (plugin reload
   // and frame re-attachment happen after a crash as well).
-  examine();
-  return Object.freeze({
+  examine(); return Object.freeze({
     getSnapshot: () => Object.freeze({ attempts, maxAttempts, exhausted, error: lastError }),
-    reviveNow: () => {
-      const target = broken();
-      return target === null ? false : revive(target);
-    },
-    dispose() {
-      if (stopped) return;
-      stopped = true;
-      try { unsubscribe?.(); } catch { /* Subscription teardown is best effort. */ }
+    reviveNow: () => { const target = broken(); return target === null ? false : revive(target); }, dispose() {
+      if (stopped) return; stopped = true; try { unsubscribe?.(); } catch { /* Subscription teardown is best effort. */ }
       try { offEntryError?.(); } catch { /* Listener teardown is best effort. */ }
-      clearQuiet();
-      if (retryTimer !== null) {
-        timers.clearTimeout(retryTimer);
-        retryTimer = null;
-      }
-    },
-  });
-}
-
+      clearQuiet(); if (retryTimer !== null) { timers.clearTimeout(retryTimer); retryTimer = null; } }, }); }
 function safeMessage(error) {
-  try {
-    const message = typeof error === 'string' ? error : error?.message;
-    return typeof message === 'string' && message.length <= 240 ? message : 'Right Sidebar slot crashed';
-  } catch {
-    return 'Right Sidebar slot crashed';
-  }
-}
+  try { const message = typeof error === 'string' ? error : error?.message; return typeof message === 'string' && message.length <= 240 ? message : 'Right Sidebar slot crashed'; }
+  catch { return 'Right Sidebar slot crashed'; } }
 
 return { frameSeats, matchesFrameEntry, installFrameAdapter, RIGHTBAR_RECOVERY_SLOTS, RIGHTBAR_RECOVERY_DELAYS, installRightbarSlotRecovery };
 })();
@@ -310,56 +131,31 @@ const { frameSeats, matchesFrameEntry, installFrameAdapter, RIGHTBAR_RECOVERY_SL
 const m1 = (() => {
 // Geometry only; the original DSH Store remains authoritative.
 function solveFrame(info, rail = 56) {
-  const width = Math.max(0, Number(info.viewportWidth) || 0);
-  const narrow = width < 1024;
+  const width = Math.max(0, Number(info.viewportWidth) || 0), narrow = width < 1024;
   const collapsed = narrow ? !info.narrowExpanded : info.sidebar === 0;
-  const preference = collapsed ? 0 : (info.sidebar || 280);
-  const requested = info.rightbar ?? width * 0.45;
-  const left = (value) => value ? Math.min(420, Math.max(264, Math.round(value))) : rail;
-  const right = (sidebar, value) => {
-    const room = width - sidebar - 400;
-    return !value || room < 300 ? 0 : Math.min(room, width * 0.7, Math.max(300, Math.round(value)));
-  };
-  const sidebar = left(preference);
-  const normalRight = right(left(narrow && !info.rightbarShown ? 0 : preference), requested);
-  const track = right(sidebar, info.rightbarTrack ? requested : 0);
-  return { width, collapsed, sidebar, right: track, normalRight, center: Math.max(0, width - sidebar - track) };
-}
+  const preference = collapsed ? 0 : (info.sidebar || 280), requested = info.rightbar ?? width * 0.45;
+  const left = (value) => value ? Math.min(420, Math.max(264, Math.round(value))) : rail; const right = (sidebar, value) => {
+    const room = width - sidebar - 400; return !value || room < 300 ? 0 : Math.min(room, width * 0.7, Math.max(300, Math.round(value))); };
+  const sidebar = left(preference), normalRight = right(left(narrow && !info.rightbarShown ? 0 : preference), requested);
+  const rightbar = right(sidebar, info.rightbarTrack ? requested : 0);
+  return { width, collapsed, sidebar, right: rightbar, normalRight, center: Math.max(0, width - sidebar - rightbar) }; }
 function createPointerResize({ request, cancel, write, end }) {
-  let drag;
-  let pending;
-  const flush = () => {
-    pending = undefined;
-    if (drag) write(drag.base + drag.direction * (drag.latest - drag.start));
-  };
+  let drag, pending; const flush = () => { pending = undefined; if (drag) write(drag.base + drag.direction * (drag.latest - drag.start)); };
   const finish = (event, commit) => {
-    if (!drag || (event && event.pointerId !== drag.id)) return;
-    if (pending !== undefined) cancel(pending);
-    pending = undefined;
+    if (!drag || (event && event.pointerId !== drag.id)) return; if (pending !== undefined) cancel(pending); pending = undefined;
     if (commit) { drag.latest = event.clientX; flush(); }
-    const previous = drag;
-    drag = undefined;
+    const previous = drag; drag = undefined;
     try { if (previous.target.hasPointerCapture?.(previous.id)) previous.target.releasePointerCapture(previous.id); } catch {}
-    end();
-  };
+    end(); };
   return {
     start(event, base, direction = 1) {
-      if (event.button !== 0 || drag) return false;
-      event.preventDefault();
+      if (event.button !== 0 || drag) return false; event.preventDefault();
       drag = { target: event.currentTarget, id: event.pointerId, base, direction, start: event.clientX, latest: event.clientX };
       try { drag.target.setPointerCapture(drag.id); } catch { drag = undefined; return false; }
-      return true;
-    },
+      return true; },
     move(event) {
-      if (!drag || event.pointerId !== drag.id) return;
-      drag.latest = event.clientX;
-      if (pending === undefined) pending = request(flush);
-    },
-    finish: (event) => finish(event, true),
-    cancel: (event) => finish(event, false),
-    dispose: () => finish(undefined, false),
-  };
-}
+      if (!drag || event.pointerId !== drag.id) return; drag.latest = event.clientX; if (pending === undefined) pending = request(flush); },
+    finish: (event) => finish(event, true), cancel: (event) => finish(event, false), dispose: () => finish(undefined, false), }; }
 
 return { solveFrame, createPointerResize };
 })();
@@ -374,170 +170,79 @@ const m2 = (() => {
 // that still holds the previous object can therefore never address the newer record.
 function createTabState({ localProfileId, localTitle = '本地', makeId } = {}) {
   const text = (value, name, limit) => {
-    if (typeof value !== 'string' || !value.trim() || value.length > limit) {
-      throw new TypeError(`${name} must be a non-empty string of at most ${limit} characters`);
-    }
-    return value;
-  };
-  const profile = (value) => value === undefined ? undefined : text(value, 'profileId', 256);
-  profile(localProfileId);
-  text(localTitle, 'localTitle', 256);
-  if (makeId !== undefined && typeof makeId !== 'function') throw new TypeError('makeId must be a function');
-
-  const kinds = ['profile-ui', 'terminal', 'browser', 'launcher'];
-  const identityOf = () => Object.freeze({});
+    if (typeof value !== 'string' || !value.trim() || value.length > limit) throw new TypeError(`${name} must be a non-empty string of at most ${limit} characters`);
+    return value; };
+  const profile = (value) => value === undefined ? undefined : text(value, 'profileId', 256); profile(localProfileId);
+  text(localTitle, 'localTitle', 256); if (makeId !== undefined && typeof makeId !== 'function') throw new TypeError('makeId must be a function');
+  const kinds = ['profile-ui', 'terminal', 'browser', 'launcher'], identityOf = () => Object.freeze({}); const failure = (error) => {
+    // Never publish arbitrary Error objects, messages, URLs, tokens, or handles.
+    let code; try { code = typeof error === 'string' ? error : error?.code; } catch {}
+    return Object.freeze({ code: typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'TAB_FAILED' }); };
   const local = Object.freeze({
-    id: 'local', kind: 'profile-ui', key: 'local', title: localTitle,
-    ...(localProfileId === undefined ? {} : { profileId: localProfileId }),
-    phase: 'ready', identity: identityOf(), closable: false,
-  });
-  let snapshot = Object.freeze({ activeId: local.id, tabs: Object.freeze([local]) });
-  let disposed = false;
+    id: 'local', kind: 'profile-ui', key: 'local', title: localTitle, ...(localProfileId === undefined ? {} : { profileId: localProfileId }),
+    phase: 'ready', identity: identityOf(), closable: false, });
+  let snapshot = Object.freeze({ activeId: local.id, tabs: Object.freeze([local]) }), disposed = false, serial = 0;
   // Internal only: numbers survive as opaque ID uniqueness material, never as tab metadata.
-  let serial = 0;
-  const listeners = new Set();
-  const find = (id) => snapshot.tabs.find((tab) => tab.id === id);
-  const nextSerial = () => {
-    if (serial === Number.MAX_SAFE_INTEGER) throw new RangeError('Tab identifiers exhausted');
-    return ++serial;
-  };
-  const ticket = (tab, created) => Object.freeze({
-    id: tab.id, identity: tab.identity, created, local: tab.id === local.id,
-  });
+  const listeners = new Set(), find = (id) => snapshot.tabs.find((tab) => tab.id === id);
+  const ticket = (tab, created) => Object.freeze({ id: tab.id, identity: tab.identity, created, local: tab.id === local.id });
   const publish = (tabs, activeId) => {
     snapshot = Object.freeze({ activeId, tabs: Object.freeze(tabs) });
     // Copy subscriptions so additions wait for the next publication and removals take effect immediately.
     for (const subscription of [...listeners]) {
       if (disposed) break;
-      if (!listeners.has(subscription)) continue;
-      try { subscription.listener(); } catch { /* One subscriber must not block the others. */ }
-    }
-  };
-  const activate = (id) => {
-    if (disposed || !find(id)) return false;
-    if (snapshot.activeId !== id) publish(snapshot.tabs, id);
-    return true;
-  };
-  const isCurrent = (id, value) => {
-    if (disposed) return false;
-    const tab = find(id);
-    return !!tab && tab.identity === value;
-  };
-  const failure = (error) => {
-    // Never publish arbitrary Error objects, messages, URLs, tokens, or handles.
-    let code;
-    try { code = typeof error === 'string' ? error : error?.code; } catch {}
-    return Object.freeze({ code: typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'TAB_FAILED' });
-  };
+      if (listeners.has(subscription)) try { subscription.listener(); } catch { /* One subscriber must not block the others. */ } } };
+  const update = (id, build) => publish(snapshot.tabs.map((tab) => tab.id === id ? build(tab) : tab), snapshot.activeId); const activate = (id) => {
+    if (disposed || !find(id)) return false; if (snapshot.activeId !== id) publish(snapshot.tabs, id); return true; };
+  const isCurrent = (id, value) => !disposed && (() => { const tab = find(id); return !!tab && tab.identity === value; })();
   const validate = (input) => {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Tab specification must be an object');
-    const { kind, key, title, profileId } = input;
-    if (!kinds.includes(kind)) throw new TypeError('Unsupported tab kind');
-    text(key, 'key', 1024);
-    text(title, 'title', 256);
-    profile(profileId);
-    return { kind, key, title, profileId };
-  };
-  // A launcher starts no Host and has no surface to open, so it is ready immediately.
-  const phaseFor = (kind) => kind === 'launcher' ? 'ready' : 'opening';
-  const record = (id, values, identity) => Object.freeze({
-    id, kind: values.kind, key: values.key, title: values.title,
-    ...(values.profileId === undefined ? {} : { profileId: values.profileId }),
-    phase: phaseFor(values.kind), identity, closable: true,
-  });
+    const { kind, key, title, profileId } = input; if (!kinds.includes(kind)) throw new TypeError('Unsupported tab kind');
+    text(key, 'key', 1024); text(title, 'title', 256); profile(profileId); return { kind, key, title, profileId }; };
 
+  // A launcher starts no Host and has no surface to open, so it is ready immediately.
+  const phaseFor = (kind) => kind === 'launcher' ? 'ready' : 'opening'; const record = (id, values, identity) => Object.freeze({
+    id, kind: values.kind, key: values.key, title: values.title, ...(values.profileId === undefined ? {} : { profileId: values.profileId }),
+    phase: phaseFor(values.kind), identity, closable: true, });
   return Object.freeze({
-    getSnapshot: () => snapshot,
-    subscribe(listener) {
-      if (disposed) return () => {};
-      if (typeof listener !== 'function') throw new TypeError('listener must be a function');
-      const subscription = { listener };
-      listeners.add(subscription);
-      return () => { listeners.delete(subscription); };
-    },
+    getSnapshot: () => snapshot, subscribe(listener) {
+      if (disposed) return () => {}; if (typeof listener !== 'function') throw new TypeError('listener must be a function');
+      const subscription = { listener }; listeners.add(subscription); return () => { listeners.delete(subscription); }; },
     reserve(input) {
-      if (disposed) return null;
-      const values = validate(input);
+      if (disposed) return null; const values = validate(input);
       const existing = values.kind === 'profile-ui' && localProfileId !== undefined && values.profileId === localProfileId
-        ? local
-        : snapshot.tabs.find((tab) => tab.kind === values.kind && tab.key === values.key);
-      if (existing) {
-        const result = ticket(existing, false);
-        activate(existing.id);
-        return result;
-      }
-      const value = nextSerial();
-      const candidate = makeId === undefined ? `tab-${value}` : text(makeId(), 'id', 256);
-      if (disposed) return null;
-      let id = candidate;
-      let suffix = 0;
+        ? local : snapshot.tabs.find((tab) => tab.kind === values.kind && tab.key === values.key);
+      if (existing) { const result = ticket(existing, false); activate(existing.id); return result; }
+      if (serial === Number.MAX_SAFE_INTEGER) throw new RangeError('Tab identifiers exhausted');
+      const value = ++serial, candidate = makeId === undefined ? `tab-${value}` : text(makeId(), 'id', 256); if (disposed) return null;
+      let id = candidate, suffix = 0;
       // Deterministic generators may repeat or return the permanent Local ID.
       while (find(id)) id = `${candidate}:${value}:${++suffix}`;
-      const recordValue = record(id, values, identityOf());
-      const result = ticket(recordValue, true);
-      publish([...snapshot.tabs, recordValue], id);
-      return result;
-    },
+      const recordValue = record(id, values, identityOf()), result = ticket(recordValue, true); publish([...snapshot.tabs, recordValue], id);
+      return result; },
     replace(id, input) {
-      if (disposed) return null;
-      const tab = find(id);
-      if (!tab || tab.kind !== 'launcher' || !tab.closable) return null;
+      if (disposed) return null; const tab = find(id); if (!tab || tab.kind !== 'launcher' || !tab.closable) return null;
       const values = validate(input);
       // A hostile getter could have closed or replaced the record during validation.
-      if (!isCurrent(id, tab.identity)) return null;
-      const recordValue = record(id, values, identityOf());
-      publish(snapshot.tabs.map((item) => item.id === id ? recordValue : item), snapshot.activeId);
-      return ticket(recordValue, true);
-    },
+      if (!isCurrent(id, tab.identity)) return null; const recordValue = record(id, values, identityOf()); update(id, () => recordValue);
+      return ticket(recordValue, true); },
     move(id, targetIndex) {
-      if (disposed) return false;
-      const tabs = snapshot.tabs;
+      if (disposed) return false; const tabs = snapshot.tabs;
       if (!find(id) || !Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= tabs.length) return false;
-      const from = tabs.findIndex((item) => item.id === id);
-      if (from === targetIndex) return true;
-      const next = [...tabs];
-      const [moved] = next.splice(from, 1);
-      next.splice(targetIndex, 0, moved);
-      publish(next, snapshot.activeId);
-      return true;
-    },
-    activate,
-    setPhase(id, value, phase, error) {
-      if (!isCurrent(id, value) || id === local.id) return false;
-      const tab = find(id);
-      const allowed = tab.phase === 'opening' && (phase === 'ready' || phase === 'error')
-        || tab.phase === 'ready' && phase === 'error';
-      if (!allowed) return false;
-      const next = Object.freeze({ ...tab, phase, ...(phase === 'error' ? { error: failure(error) } : {}) });
-      if (!isCurrent(id, value) || find(id) !== tab) return false;
-      publish(snapshot.tabs.map((item) => item.id === id ? next : item), snapshot.activeId);
-      return true;
-    },
+      const from = tabs.findIndex((item) => item.id === id); if (from === targetIndex) return true; const next = [...tabs];
+      next.splice(targetIndex, 0, ...next.splice(from, 1)); publish(next, snapshot.activeId); return true; },
+    activate, setPhase(id, value, phase, error) {
+      if (!isCurrent(id, value) || id === local.id) return false; const tab = find(id);
+      const allowed = tab.phase === 'opening' && (phase === 'ready' || phase === 'error') || tab.phase === 'ready' && phase === 'error';
+      if (!allowed) return false; const next = Object.freeze({ ...tab, phase, ...(phase === 'error' ? { error: failure(error) } : {}) });
+      if (!isCurrent(id, value) || find(id) !== tab) return false; update(id, () => next); return true; },
     retry(id) {
-      if (disposed) return null;
-      const tab = find(id);
-      if (!tab || !tab.closable) return null;
-      const identity = identityOf();
-      const { error, ...metadata } = tab;
-      const next = Object.freeze({ ...metadata, phase: phaseFor(tab.kind), identity });
-      publish(snapshot.tabs.map((item) => item.id === id ? next : item), snapshot.activeId);
-      return identity;
-    },
+      if (disposed) return null; const tab = find(id); if (!tab || !tab.closable) return null;
+      const identity = identityOf(), { error, ...metadata } = tab; const next = Object.freeze({ ...metadata, phase: phaseFor(tab.kind), identity });
+      update(id, () => next); return identity; },
     close(id) {
-      if (disposed) return false;
-      const tab = find(id);
-      if (!tab || !tab.closable) return false;
-      publish(snapshot.tabs.filter((item) => item.id !== id), snapshot.activeId === id ? local.id : snapshot.activeId);
-      return true;
-    },
-    isCurrent,
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      listeners.clear();
-    },
-  });
-}
+      if (disposed) return false; const tab = find(id); if (!tab || !tab.closable) return false;
+      publish(snapshot.tabs.filter((item) => item.id !== id), snapshot.activeId === id ? local.id : snapshot.activeId); return true; },
+    isCurrent, dispose() { if (!disposed) { disposed = true; listeners.clear(); } }, }); }
 
 return { createTabState };
 })();
@@ -551,379 +256,162 @@ const m3 = (() => {
 // launcher replacement invalidate every earlier open, mount, or exit callback.
 function createTabController(state, lifecycle = {}) {
   const kinds = ['profile-ui', 'terminal', 'browser', 'launcher'];
-  const providers = new Map();
-  const entries = new Map();
-  const pendingMounts = new Map();
-  const closing = new Set();
-  const pending = new Set();
-  let disposed = false;
-  let disposal;
-  const noop = () => {};
-  const find = (id) => state.getSnapshot().tabs.find((tab) => tab.id === id);
-  const error = (code) => Object.assign(new Error(code), { code });
-  const safeCode = (value) => {
-    let code;
-    try { code = typeof value === 'string' ? value : value?.code; } catch {}
-    return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'TAB_FAILED';
-  };
-  const track = (promise) => {
-    const settled = Promise.resolve(promise).catch(noop);
-    pending.add(settled);
-    settled.then(() => pending.delete(settled));
-    return settled;
-  };
-  const call = (handle, method, ...args) => {
-    try {
-      if (typeof handle?.[method] !== 'function') return false;
-      Promise.resolve(handle[method](...args)).catch(noop);
-      return true;
-    } catch { return false; }
-  };
-  const current = (run) => !disposed && !run.invalid
-    && entries.get(run.entry.id) === run.entry && run.entry.current === run
-    && run.entry.registration.active && providers.get(run.entry.kind) === run.entry.registration
-    && state.isCurrent(run.entry.id, run.identity);
-  const makeRun = (entry, identity) => ({
-    entry, identity, abort: new AbortController(), invalid: false,
-    started: false, blocked: false, handle: null, release: null, exitNotified: false,
-  });
-  const abort = (run) => {
-    try { run.abort.abort(); } catch { /* Cleanup must continue even if cancellation throws. */ }
-  };
+  const providers = new Map(), entries = new Map(), pendingMounts = new Map(), closing = new Set(), pending = new Set();
+  let disposed = false, disposal; const noop = () => {}, find = (id) => state.getSnapshot().tabs.find((tab) => tab.id === id);
+  const error = (code) => Object.assign(new Error(code), { code }); const safeCode = (value) => {
+    let code; try { code = typeof value === 'string' ? value : value?.code; } catch {}
+    return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'TAB_FAILED'; };
+  const track = (promise) => { const settled = Promise.resolve(promise).catch(noop); pending.add(settled); settled.then(() => pending.delete(settled)); return settled; };
+  const call = (handle, method, ...args) => { try { if (typeof handle?.[method] !== 'function') return false; Promise.resolve(handle[method](...args)).catch(noop); return true; } catch { return false; } };
+
+  const current = (run) => !disposed && !run.invalid && entries.get(run.entry.id) === run.entry && run.entry.current === run
+    && run.entry.registration.active && providers.get(run.entry.kind) === run.entry.registration && state.isCurrent(run.entry.id, run.identity);
+  const activeRun = (id) => { const run = entries.get(id)?.current; return run && current(run) && run.handle ? run : null; };
+  const makeRun = (entry, identity) => ({ entry, identity, abort: new AbortController(), invalid: false, started: false, blocked: false, handle: null, release: null, exitNotified: false });
+  const newEntry = (id, spec, registration) => ({ id, kind: spec.kind, spec, registration, container: null, current: null, cleanup: Promise.resolve() });
+  const abort = (run) => { try { run.abort.abort(); } catch { /* Cleanup must continue even if cancellation throws. */ } };
+
   const release = (run, handle) => {
-    if (run.release) return run.release;
-    if (handle == null) return Promise.resolve();
-    run.handle = null;
+    if (run.release || handle == null) return run.release ?? Promise.resolve(); run.handle = null;
     // Schedule disposal after the caller has committed its synchronous state change.
-    run.release = track(Promise.resolve().then(() => handle.dispose()));
-    run.entry.cleanup = Promise.all([run.entry.cleanup, run.release]).then(noop);
-    return run.release;
-  };
-  const cleanup = (run) => {
-    release(run, run.handle);
-    return run.entry.cleanup;
-  };
-  const retire = (run) => {
-    run.invalid = true;
-    const cleaned = cleanup(run);
-    abort(run);
-    return cleaned;
-  };
-  const waitForReopen = (run, cleaned) => {
-    const reopen = async () => {
-      let waiting = cleaned;
-      for (;;) {
-        await waiting;
-        if (!current(run)) return false;
-        // A retired acquisition can arrive while an earlier cleanup is still running.
-        if (waiting !== run.entry.cleanup) { waiting = run.entry.cleanup; continue; }
-        run.blocked = false;
-        start(run);
-        return current(run);
-      }
-    };
-    return reopen();
-  };
-  const visibility = () => {
-    for (const entry of [...entries.values()]) {
-      const run = entry.current;
-      if (current(run) && run.handle) call(run.handle, 'setVisible', state.getSnapshot().activeId === entry.id);
-    }
-  };
+    run.release = track(Promise.resolve().then(() => handle.dispose())); run.entry.cleanup = Promise.all([run.entry.cleanup, run.release]).then(noop);
+    return run.release; };
+  const cleanup = (run) => { release(run, run.handle); return run.entry.cleanup; };
+  const retire = (run) => { run.invalid = true; const cleaned = cleanup(run); abort(run); return cleaned; };
+  const beginRun = (entry, identity, blocked = false) => { const run = makeRun(entry, identity); run.blocked = blocked; entry.current = run; return run; };
+  const waitForReopen = async (run, cleaned) => {
+    let waiting = cleaned; for (;;) {
+      await waiting; if (!current(run)) return false;
+      // A retired acquisition can arrive while an earlier cleanup is still running.
+      if (waiting !== run.entry.cleanup) { waiting = run.entry.cleanup; continue; }
+      run.blocked = false; start(run); return current(run); } };
+  const visibility = () => { for (const entry of [...entries.values()]) { const run = entry.current; if (current(run) && run.handle) call(run.handle, 'setVisible', state.getSnapshot().activeId === entry.id); } };
   const fail = (run, reason) => {
-    if (!current(run)) return false;
-    const code = safeCode(reason);
-    if (!current(run)) return false;
-    run.invalid = true;
-    cleanup(run);
-    abort(run);
-    return state.setPhase(run.entry.id, run.identity, 'error', code);
-  };
+    if (!current(run)) return false; const code = safeCode(reason); if (!current(run)) return false;
+    retire(run); return state.setPhase(run.entry.id, run.identity, 'error', code); };
   const acquire = (run, handle) => {
-    if (!current(run)) return release(run, handle);
-    let validHandle = false;
-    try { validHandle = !!handle && typeof handle.dispose === 'function'; } catch {}
-    if (!validHandle) {
-      fail(run, 'TAB_INVALID_HANDLE');
-      return release(run, handle);
-    }
+    if (!current(run)) return release(run, handle); let valid = false; try { valid = !!handle && typeof handle.dispose === 'function'; } catch {}
+    if (!valid) { fail(run, 'TAB_INVALID_HANDLE'); return release(run, handle); }
     // A getter on a foreign handle can invoke application code, so check again.
-    if (!current(run)) return release(run, handle);
-    run.handle = handle;
-    call(handle, 'setVisible', state.getSnapshot().activeId === run.entry.id);
-  };
+    if (!current(run)) return release(run, handle); run.handle = handle; call(handle, 'setVisible', state.getSnapshot().activeId === run.entry.id); };
   const start = (run) => {
-    if (!current(run) || run.started || run.blocked || run.entry.container == null) return;
-    run.started = true;
+    if (!current(run) || run.started || run.blocked || run.entry.container == null) return; run.started = true;
     // Track acquisition before invoking provider code: onReady/onError can run synchronously.
-    let done;
-    track(new Promise((resolve) => { done = resolve; }));
-    const accept = (handle) => acquire(run, handle);
-    const reject = (reason) => { fail(run, reason); };
-    try {
+    let done; track(new Promise((resolve) => { done = resolve; })); const reject = (reason) => { fail(run, reason); }; try {
       const result = run.entry.registration.provider.open(run.entry.spec, {
-        container: run.entry.container,
-        signal: run.abort.signal,
-        onReady: () => current(run) && state.setPhase(run.entry.id, run.identity, 'ready'),
+        container: run.entry.container, signal: run.abort.signal, onReady: () => current(run) && state.setPhase(run.entry.id, run.identity, 'ready'),
         onExit: () => {
-          if (!current(run) || run.exitNotified) return false;
-          run.exitNotified = true;
+          if (!current(run) || run.exitNotified) return false; run.exitNotified = true;
           try { Promise.resolve(lifecycle.onExit?.(run.entry.id, run.identity)).catch(noop); } catch { /* Exit cleanup remains provider-owned. */ }
-          return true;
-        },
-        onError: (reason) => fail(run, reason),
-      });
-      if (result != null && typeof result.then === 'function') {
-        Promise.resolve(result).then(accept, reject).then(done, (reason) => { reject(reason); done(); });
-      } else {
-        Promise.resolve(accept(result)).then(done, done);
-      }
-    } catch (reason) {
-      reject(reason);
-      done();
-    }
-  };
+          return true; },
+        onError: (reason) => fail(run, reason), });
+      if (result != null && typeof result.then === 'function') Promise.resolve(result).then((handle) => acquire(run, handle), reject).then(done, (reason) => { reject(reason); done(); });
+      else Promise.resolve(acquire(run, result)).then(done, done);
+    } catch (reason) { reject(reason); done(); } };
+
   // Ordinary close/retry/revocation await acquired resources, not unresolved opens.
   // dispose() additionally drains every already-started acquisition and its late cleanup.
   const close = (id) => {
-    const tab = find(id);
-    if (disposed || closing.has(id) || !tab?.closable) return Promise.resolve(false);
-    closing.add(id);
-    pendingMounts.delete(id);
-    const entry = entries.get(id);
-    let cleaned = Promise.resolve();
-    if (entry) {
-      entry.current.invalid = true;
-      entries.delete(id);
-      cleaned = cleanup(entry.current);
-      abort(entry.current);
-    }
-    const closed = state.close(id);
-    if (pendingMounts.get(id)?.identity === tab.identity) pendingMounts.delete(id);
-    closing.delete(id);
-    visibility();
-    return cleaned.then(() => closed);
-  };
-
+    const tab = find(id); if (disposed || closing.has(id) || !tab?.closable) return Promise.resolve(false); closing.add(id); pendingMounts.delete(id);
+    const entry = entries.get(id); if (entry) entries.delete(id); const cleaned = entry ? retire(entry.current) : Promise.resolve();
+    const closed = state.close(id); if (pendingMounts.get(id)?.identity === tab.identity) pendingMounts.delete(id); closing.delete(id); visibility();
+    return cleaned.then(() => closed); };
+  const revoke = (registration, kind) => {
+    if (registration.revoked) return registration.revoked; let done; registration.revoked = new Promise((resolve) => { done = resolve; });
+    registration.active = false; if (providers.get(kind) === registration) providers.delete(kind);
+    const owned = [...entries.values()].filter((entry) => entry.registration === registration);
+    const waiting = [...pendingMounts.values()].filter((mount) => mount.registration === registration);
+    for (const entry of owned) entry.current.invalid = true;
+    Promise.all([...new Set([...owned, ...waiting].map((item) => item.id))].map(close)).then(done, done); return registration.revoked; };
   return Object.freeze({
-    getSnapshot: state.getSnapshot,
-    subscribe: state.subscribe,
-    registerProvider(kind, provider) {
-      if (disposed) throw error('TAB_CONTROLLER_DISPOSED');
-      if (!kinds.includes(kind)) throw new TypeError('Unsupported tab kind');
+    getSnapshot: state.getSnapshot, subscribe: state.subscribe, registerProvider(kind, provider) {
+      if (disposed) throw error('TAB_CONTROLLER_DISPOSED'); if (!kinds.includes(kind)) throw new TypeError('Unsupported tab kind');
       if (!provider || typeof provider.open !== 'function') throw new TypeError('Provider must implement open');
       if (providers.has(kind)) throw error('TAB_PROVIDER_REGISTERED');
-      const registration = { provider, active: true, revoked: null };
-      providers.set(kind, registration);
-      return () => {
-        if (registration.revoked) return registration.revoked;
-        let done;
-        registration.revoked = new Promise((resolve) => { done = resolve; });
-        registration.active = false;
-        if (providers.get(kind) === registration) providers.delete(kind);
-        const owned = [...entries.values()].filter((entry) => entry.registration === registration);
-        const waiting = [...pendingMounts.values()].filter((mount) => mount.registration === registration);
-        for (const entry of owned) entry.current.invalid = true;
-        const ids = new Set([...owned, ...waiting].map((item) => item.id));
-        Promise.all([...ids].map(close)).then(done, done);
-        return registration.revoked;
-      };
-    },
+      const registration = { provider, active: true, revoked: null }; providers.set(kind, registration); return () => revoke(registration, kind); },
     open(spec) {
-      if (disposed) return null;
-      const snapshot = state.getSnapshot();
-      const local = snapshot.tabs.find((tab) => !tab.closable);
+      if (disposed) return null; const snapshot = state.getSnapshot(), local = snapshot.tabs.find((tab) => !tab.closable);
       const existing = spec?.kind === 'profile-ui' && local?.profileId !== undefined && spec.profileId === local.profileId
         ? local : snapshot.tabs.find((tab) => tab.kind === spec?.kind && tab.key === spec?.key);
       const registration = providers.get(spec?.kind);
-      if (!existing && !registration && spec?.kind !== 'launcher') throw error('TAB_PROVIDER_UNAVAILABLE');
-      const ticket = state.reserve(spec);
+      if (!existing && !registration && spec?.kind !== 'launcher') throw error('TAB_PROVIDER_UNAVAILABLE'); const ticket = state.reserve(spec);
       if (!ticket) return null;
       // A launcher renders itself and starts no Host, so it needs no provider registration.
+      const dropTicket = () => {
+        if (pendingMounts.get(ticket.id)?.identity === ticket.identity) pendingMounts.delete(ticket.id);
+        if (state.isCurrent(ticket.id, ticket.identity)) close(ticket.id); return null; };
       if (ticket.created && !ticket.local && registration) {
         // reserve publishes before the private entry exists; effects can mount or cancel here.
-        if (disposed || !state.isCurrent(ticket.id, ticket.identity) || !registration.active || providers.get(spec.kind) !== registration) {
-          if (pendingMounts.get(ticket.id)?.identity === ticket.identity) pendingMounts.delete(ticket.id);
-          if (state.isCurrent(ticket.id, ticket.identity)) close(ticket.id);
-          return null;
-        }
-        const entry = {
-          id: ticket.id, kind: spec.kind, spec, registration,
-          container: null, current: null, cleanup: Promise.resolve(),
-        };
-        entry.current = makeRun(entry, ticket.identity);
-        entries.set(entry.id, entry);
-        const waiting = pendingMounts.get(entry.id);
-        pendingMounts.delete(entry.id);
-        if (waiting?.identity === ticket.identity) {
-          waiting.entry = entry;
-          entry.container = waiting.container;
-          start(entry.current);
-        }
-      } else if (ticket.created && !ticket.local && (disposed || !state.isCurrent(ticket.id, ticket.identity))) {
-        if (pendingMounts.get(ticket.id)?.identity === ticket.identity) pendingMounts.delete(ticket.id);
-        if (state.isCurrent(ticket.id, ticket.identity)) close(ticket.id);
-        return null;
-      }
-      visibility();
-      return ticket.id;
-    },
+        if (disposed || !state.isCurrent(ticket.id, ticket.identity) || !registration.active || providers.get(spec.kind) !== registration) return dropTicket();
+        const entry = newEntry(ticket.id, spec, registration); beginRun(entry, ticket.identity); entries.set(entry.id, entry);
+        const waiting = pendingMounts.get(entry.id); pendingMounts.delete(entry.id);
+        if (waiting?.identity === ticket.identity) { waiting.entry = entry; entry.container = waiting.container; start(entry.current); }
+      } else if (ticket.created && !ticket.local && (disposed || !state.isCurrent(ticket.id, ticket.identity))) return dropTicket();
+      visibility(); return ticket.id; },
     mount(id, container) {
-      const tab = find(id);
-      if (disposed || !tab?.closable || container == null) return () => Promise.resolve(false);
-      const entry = entries.get(id);
-      const registration = entry?.registration || providers.get(tab.kind);
+      const tab = find(id); if (disposed || !tab?.closable || container == null) return () => Promise.resolve(false);
+      const entry = entries.get(id), registration = entry?.registration || providers.get(tab.kind);
       // A launcher without a provider still exposes its container to an in-place replacement.
       if (!registration?.active && tab.kind !== 'launcher') return () => Promise.resolve(false);
       // During retry publication the state identity is newer than entry.current.
-      const identity = tab.identity;
-      let attachment = { id, identity, container, entry, registration };
-      if (entry) {
-        entry.container = container;
-        start(entry.current);
-      } else {
-        const waiting = pendingMounts.get(id);
-        if (waiting?.identity === identity && waiting.container === container) attachment = waiting;
-        else pendingMounts.set(id, attachment);
-      }
-      let detached;
-      return () => {
+      const identity = tab.identity; let attachment = { id, identity, container, entry, registration };
+      if (entry) { entry.container = container; start(entry.current); }
+      else { const waiting = pendingMounts.get(id); if (waiting?.identity === identity && waiting.container === container) attachment = waiting; else pendingMounts.set(id, attachment); }
+      let detached; return () => {
         if (!detached) {
           const bound = attachment.entry;
-          const mounted = bound ? entries.get(id) === bound && bound.container === container
-            : pendingMounts.get(id) === attachment;
-          detached = mounted && state.isCurrent(id, identity) ? close(id) : Promise.resolve(false);
-        }
-        return detached;
-      };
-    },
+          const mounted = bound ? entries.get(id) === bound && bound.container === container : pendingMounts.get(id) === attachment;
+          detached = mounted && state.isCurrent(id, identity) ? close(id) : Promise.resolve(false); }
+        return detached; }; },
     activate(id, { focus = false } = {}) {
-      if (disposed || !state.activate(id)) return false;
-      visibility();
-      const run = entries.get(id)?.current;
-      if (focus && state.getSnapshot().activeId === id && run && current(run) && run.handle) {
-        call(run.handle, 'focus');
-      }
-      return true;
-    },
-    close,
-    suspend(id, code = 'TAB_PROVIDER_UNAVAILABLE') {
-      const run = entries.get(id)?.current;
-      if (!run || !find(id)?.closable) return Promise.resolve(false);
+      if (disposed || !state.activate(id)) return false; visibility(); const run = activeRun(id);
+      if (focus && state.getSnapshot().activeId === id && run) call(run.handle, 'focus'); return true; },
+    close, suspend(id, code = 'TAB_PROVIDER_UNAVAILABLE') {
+      const run = entries.get(id)?.current; if (!run || !find(id)?.closable) return Promise.resolve(false);
       // Keep the record/spec for retry, but invalidate callbacks and release its Guest.
-      if (run.invalid) {
-        state.setPhase(id, run.identity, 'error', safeCode(code));
-      } else fail(run, code);
-      return cleanup(run).then(() => true);
-    },
+      if (run.invalid) state.setPhase(id, run.identity, 'error', safeCode(code)); else fail(run, code); return cleanup(run).then(() => true); },
     retry(id) {
-      const entry = entries.get(id);
-      const tab = find(id);
+      const entry = entries.get(id), tab = find(id);
       if (disposed || !entry || !entry.registration.active || !tab?.closable || tab.kind !== entry.kind) return Promise.resolve(false);
-      const previous = entry.current;
-      previous.invalid = true;
-      const cleaned = cleanup(previous);
-      const identity = state.retry(id);
-      abort(previous);
-      if (identity == null || disposed || entries.get(id) !== entry || !state.isCurrent(id, identity)) {
-        return cleaned.then(() => false);
-      }
-      const run = makeRun(entry, identity);
-      run.blocked = true;
-      entry.current = run;
-      return waitForReopen(run, cleaned);
-    },
+      const previous = entry.current; previous.invalid = true; const cleaned = cleanup(previous), identity = state.retry(id); abort(previous);
+      if (identity == null || disposed || entries.get(id) !== entry || !state.isCurrent(id, identity)) return cleaned.then(() => false);
+      return waitForReopen(beginRun(entry, identity, true), cleaned); },
     // In-place conversion of the current launcher record. The tab keeps its ID, position,
     // and active state; everything else (identity, kind, title, private spec, run) is new.
     replace(id, spec) {
-      const tab = find(id);
-      if (disposed || !tab || !tab.closable || tab.kind !== 'launcher') return Promise.resolve(false);
-      const registration = providers.get(spec?.kind);
-      if (!registration?.active) return Promise.resolve(false);
-      const entry = entries.get(id);
-      const previous = entry?.current || null;
-      const ticket = state.replace(id, spec);
-      if (!ticket) return Promise.resolve(false);
+      const tab = find(id); if (disposed || !tab || !tab.closable || tab.kind !== 'launcher') return Promise.resolve(false);
+      const registration = providers.get(spec?.kind); if (!registration?.active) return Promise.resolve(false);
+      const entry = entries.get(id), previous = entry?.current || null, ticket = state.replace(id, spec); if (!ticket) return Promise.resolve(false);
       const identity = ticket.identity;
-      const bail = () => {
-        if (previous) retire(previous);
-        if (pendingMounts.get(id)?.identity === identity) pendingMounts.delete(id);
-        return false;
-      };
+      const bail = () => { if (previous) retire(previous); if (pendingMounts.get(id)?.identity === identity) pendingMounts.delete(id); return false; };
       if (disposed || !state.isCurrent(id, identity) || entries.get(id) !== entry) return Promise.resolve(bail());
       if (!registration.active || providers.get(spec.kind) !== registration) {
         // The target provider was revoked during publication; mirror unregister and close.
-        const closed = close(id);
-        return closed.then(() => { if (previous) retire(previous); return false; });
-      }
-      let cleaned = Promise.resolve();
-      if (previous) {
-        previous.invalid = true;
-        cleaned = cleanup(previous);
-        abort(previous);
-      }
-      const waiting = pendingMounts.get(id);
-      pendingMounts.delete(id);
-      const container = entry?.container ?? waiting?.container ?? null;
-      const target = entry || { id, kind: spec.kind, spec, registration, container: null, current: null, cleanup: Promise.resolve() };
-      target.kind = spec.kind;
-      target.spec = spec;
-      target.registration = registration;
-      target.container = container;
-      entries.set(id, target);
-      const run = makeRun(target, identity);
-      run.blocked = true;
-      target.current = run;
-      if (waiting) waiting.entry = target;
-      return waitForReopen(run, cleaned);
-    },
+        return close(id).then(() => { if (previous) retire(previous); return false; }); }
+      const cleaned = previous ? retire(previous) : Promise.resolve(), waiting = pendingMounts.get(id); pendingMounts.delete(id);
+      const container = entry?.container ?? waiting?.container ?? null, target = entry || newEntry(id, spec, registration);
+      Object.assign(target, { kind: spec.kind, spec, registration, container }); entries.set(id, target); if (waiting) waiting.entry = target;
+      return waitForReopen(beginRun(target, identity, true), cleaned); },
     // Reordering only permutes the published array; records, runs, and selection stay put.
-    move(id, targetIndex) {
-      if (disposed) return false;
-      return state.move(id, targetIndex);
-    },
-    resize(id) {
-      const run = entries.get(id)?.current;
-      return !!run && current(run) && !!run.handle && call(run.handle, 'resize');
-    },
+    move(id, targetIndex) { return !disposed && state.move(id, targetIndex); },
+    resize(id) { const run = activeRun(id); return !!run && call(run.handle, 'resize'); },
     // One Host-scoped command on the mounted view. The provider handle owns the
     // transport; this only proves the same run is still installed, so a caller
     // that outlived a retry or a close cannot reach the replacement Guest.
     async invoke(id, method, ...args) {
-      const run = entries.get(id)?.current;
-      if (disposed || !run || !current(run) || !run.handle) throw error('TAB_NOT_READY');
-      let target;
-      try { target = typeof method === 'string' ? run.handle[method] : undefined; } catch { target = undefined; }
-      if (typeof target !== 'function') throw error('TAB_UNSUPPORTED');
-      const value = await target.call(run.handle, ...args);
-      if (!current(run)) throw error('TAB_NOT_READY');
-      return value;
-    },
+      const run = activeRun(id); if (!run) throw error('TAB_NOT_READY');
+      let target; try { target = typeof method === 'string' ? run.handle[method] : undefined; } catch { target = undefined; }
+      if (typeof target !== 'function') throw error('TAB_UNSUPPORTED'); const value = await target.call(run.handle, ...args);
+      if (!current(run)) throw error('TAB_NOT_READY'); return value; },
     dispose() {
-      if (disposal) return disposal;
-      let done;
-      disposal = new Promise((resolve) => { done = resolve; });
-      disposed = true;
-      const owned = [...entries.values()];
+      if (disposal) return disposal; let done; disposal = new Promise((resolve) => { done = resolve; });
+      disposed = true; const owned = [...entries.values()];
       // Invalidate every run before invoking any cancellation or cleanup code.
-      for (const entry of owned) entry.current.invalid = true;
-      entries.clear();
-      pendingMounts.clear();
-      for (const registration of providers.values()) registration.active = false;
-      providers.clear();
-      for (const entry of owned) {
-        abort(entry.current);
-        cleanup(entry.current);
-      }
+      for (const entry of owned) entry.current.invalid = true; entries.clear(); pendingMounts.clear();
+      for (const registration of providers.values()) registration.active = false; providers.clear();
+      for (const entry of owned) { abort(entry.current); cleanup(entry.current); }
       try { state.dispose(); } catch { /* Resource cleanup is independent of state observers. */ }
-      const drain = async () => {
-        while (pending.size) await Promise.all([...pending]);
-      };
-      drain().then(done, done);
-      return disposal;
-    },
-  });
-}
+      (async () => { while (pending.size) await Promise.all([...pending]); })().then(done, done); return disposal; }, }); }
 
 return { createTabController };
 })();
@@ -936,126 +424,46 @@ const m4 = (() => {
 // The Host validator in src/host/workspace-preferences-store.js uses the same
 // limits; keep both copies in sync. This module stays import-free because the
 // Shell build concatenates it with the rest of the Client.
-const DEFAULT_LIMIT = 64;
-const DEFAULT_TOKEN_LENGTH = 160;
-const TOKEN = /^[A-Za-z0-9:._-]{1,160}$/u;
-
-function sameOrder(left, right) {
-  if (left.length !== right.length) return false;
-  for (let index = 0; index < left.length; index += 1) {
-    if (left[index] !== right[index]) return false;
-  }
-  return true;
-}
+const DEFAULT_LIMIT = 64, DEFAULT_TOKEN_LENGTH = 160, TOKEN = /^[A-Za-z0-9:._-]{1,160}$/u;
+const bounded = (value, max, fallback) => Number.isInteger(value) && value > 0 && value <= max ? value : fallback;
+const sameOrder = (left, right) => left.length === right.length && left.every((item, index) => item === right[index]);
 
 // Accept both the bare array and the Host envelope, then drop invalid or repeated
 // tokens. A corrupted preference degrades to "append", never to an error.
 function normalized(value, limit, tokenLength) {
-  const source = Array.isArray(value)
-    ? value
-    : value && typeof value === 'object' && Array.isArray(value.order) ? value.order : null;
-  if (!source) return [];
-  const seen = new Set();
-  const order = [];
-  for (const item of source) {
-    if (order.length >= limit) break;
-    if (typeof item !== 'string' || item.length > tokenLength || !TOKEN.test(item)) continue;
-    if (seen.has(item)) continue;
-    seen.add(item);
-    order.push(item);
-  }
-  return order;
-}
+  const source = Array.isArray(value) ? value : value && typeof value === 'object' && Array.isArray(value.order) ? value.order : null;
+  if (!source) return []; return source.filter((item) => typeof item === 'string' && item.length <= tokenLength && TOKEN.test(item))
+    .filter((item, index, list) => list.indexOf(item) === index).slice(0, limit); }
 
 function createTabOrderMemory(options = {}) {
   const input = options && typeof options === 'object' ? options : {};
-  const limit = Number.isInteger(input.limit) && input.limit > 0 && input.limit <= 512 ? input.limit : DEFAULT_LIMIT;
-  const tokenLength = Number.isInteger(input.maxToken) && input.maxToken > 0 && input.maxToken <= 1024
-    ? input.maxToken
-    : DEFAULT_TOKEN_LENGTH;
-  let order = Object.freeze([]);
-  let disposed = false;
+  const limit = bounded(input.limit, 512, DEFAULT_LIMIT), tokenLength = bounded(input.maxToken, 1024, DEFAULT_TOKEN_LENGTH);
+  let order = Object.freeze([]), disposed = false;
 
-  function valid(identity) {
-    return typeof identity === 'string' && identity.length <= tokenLength && TOKEN.test(identity);
-  }
-
-  function apply(next) {
-    if (sameOrder(order, next)) return false;
-    order = Object.freeze(next);
-    return true;
-  }
+  const valid = (identity) => typeof identity === 'string' && identity.length <= tokenLength && TOKEN.test(identity); const apply = (next) => {
+    if (sameOrder(order, next)) return false; order = Object.freeze(next); return true; };
 
   return Object.freeze({
     // Load a persisted order. The newest snapshot replaces the previous one.
-    hydrate(value) {
-      if (disposed) return false;
-      return apply(normalized(value, limit, tokenLength));
-    },
-    rankOf(identity) {
-      if (disposed || !valid(identity)) return -1;
-      return order.indexOf(identity);
-    },
+    hydrate(value) { return !disposed && apply(normalized(value, limit, tokenLength)); },
+    rankOf(identity) { return disposed || !valid(identity) ? -1 : order.indexOf(identity); },
     // Index the tab should occupy among `slots`, which are the identities of the
     // tabs already on screen in display order (null for unremembered tabs).
     insertionIndex(identity, slots) {
-      const list = Array.isArray(slots) ? slots : [];
-      if (disposed || !valid(identity)) return list.length;
-      const rank = order.indexOf(identity);
-      if (rank < 0) return list.length;
-      let index = 0;
-      for (let position = 0; position < list.length; position += 1) {
-        const slot = list[position];
-        if (slot === identity) {
-          // Multiple tabs of one family stay adjacent, in arrival order.
-          index = position + 1;
-          continue;
-        }
-        if (!valid(slot)) continue;
-        const other = order.indexOf(slot);
-        if (other >= 0 && other < rank) index = position + 1;
-      }
-      return Math.min(Math.max(index, 0), list.length);
-    },
+      const list = Array.isArray(slots) ? slots : []; const rank = disposed || !valid(identity) ? -1 : order.indexOf(identity);
+      if (rank < 0) return list.length; let index = 0;
+      // Multiple tabs of one family stay adjacent, in arrival order.
+      for (const [position, slot] of list.entries()) {
+        const other = slot === identity ? rank : valid(slot) ? order.indexOf(slot) : -1; if (other >= 0 && other <= rank) index = position + 1; }
+      return index; },
     // Fold the displayed identities into the remembered order. Closed identities keep
     // their slots so reopening a tab returns it to the familiar place; new identities
     // append. Overflow evicts closed identities from the left first.
     sync(slots) {
-      if (disposed) return false;
-      const list = Array.isArray(slots) ? slots : [];
-      const open = [];
-      const present = new Set();
-      for (const item of list) {
-        if (!valid(item) || present.has(item)) continue;
-        present.add(item);
-        open.push(item);
-      }
-      const next = [...order];
-      const positions = [];
-      for (let index = 0; index < next.length; index += 1) {
-        if (present.has(next[index])) positions.push(index);
-      }
-      for (let index = 0; index < positions.length && index < open.length; index += 1) {
-        next[positions[index]] = open[index];
-      }
-      for (let index = positions.length; index < open.length; index += 1) {
-        next.push(open[index]);
-      }
-      while (next.length > limit) {
-        const closed = next.findIndex((identity) => !present.has(identity));
-        next.splice(closed >= 0 ? closed : 0, 1);
-      }
-      return apply(next);
-    },
-    snapshot() {
-      return order;
-    },
-    dispose() {
-      disposed = true;
-      order = Object.freeze([]);
-    },
-  });
-}
+      if (disposed) return false; const open = [...new Set((Array.isArray(slots) ? slots : []).filter(valid))], present = new Set(open);
+      const next = order.map((identity) => present.has(identity) ? open.shift() : identity); next.push(...open);
+      while (next.length > limit) next.splice(Math.max(0, next.findIndex((identity) => !present.has(identity))), 1); return apply(next); },
+    snapshot: () => order, dispose: () => { disposed = true; order = Object.freeze([]); }, }); }
 
 return { createTabOrderMemory };
 })();
@@ -1075,138 +483,59 @@ const TAB_APPEARANCE_COLORS = Object.freeze(['blue', 'green', 'amber', 'red', 'g
 const TAB_APPEARANCE_LIMIT = 64;
 const TAB_APPEARANCE_NAME_MAX = 64;
 
-const TOKEN = /^[A-Za-z0-9:._-]{1,160}$/u;
-const TOKEN_LENGTH = 160;
-const COLOR_IDS = new Set(TAB_APPEARANCE_COLORS);
-const EMPTY = Object.freeze([]);
-
-function validIdentity(identity) {
-  return typeof identity === 'string' && identity.length <= TOKEN_LENGTH && TOKEN.test(identity);
-}
+const TOKEN = /^[A-Za-z0-9:._-]{1,160}$/u, TOKEN_LENGTH = 160; const COLOR_IDS = new Set(TAB_APPEARANCE_COLORS), EMPTY = Object.freeze([]);
+const validIdentity = (identity) => typeof identity === 'string' && identity.length <= TOKEN_LENGTH && TOKEN.test(identity);
 
 function normalizeName(value) {
   if (value === undefined || value === null) return undefined;
-  if (typeof value !== 'string') throw new TypeError('Tab appearance name must be a string');
-  const name = value.trim();
-  if (!name) return undefined;
-  if (name.length > TAB_APPEARANCE_NAME_MAX || /[\0\r\n]/u.test(name)) {
-    throw new TypeError(`Tab appearance name must be a single line of at most ${TAB_APPEARANCE_NAME_MAX} characters`);
-  }
-  return name;
-}
+  if (typeof value !== 'string') throw new TypeError('Tab appearance name must be a string'); const name = value.trim(); if (!name) return undefined;
+  if (name.length > TAB_APPEARANCE_NAME_MAX || /[\0\r\n]/u.test(name)) throw new TypeError(`Tab appearance name must be a single line of at most ${TAB_APPEARANCE_NAME_MAX} characters`);
+  return name; }
 
 function normalizeColor(value) {
   if (value === undefined || value === null || value === '') return undefined;
-  if (typeof value !== 'string' || !COLOR_IDS.has(value)) throw new TypeError('Unsupported tab appearance color');
-  return value;
-}
+  if (typeof value !== 'string' || !COLOR_IDS.has(value)) throw new TypeError('Unsupported tab appearance color'); return value; }
 
 // Internal map values omit the identity; entries() re-adds it for the wire.
 function entryOf(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('Tab appearance entry must be an object');
-  const name = normalizeName(value.name);
-  const color = normalizeColor(value.color);
-  if (name === undefined && color === undefined) return null;
-  return Object.freeze({ ...(name === undefined ? {} : { name }), ...(color === undefined ? {} : { color }) });
-}
-
-function sameEntry(left, right) {
-  if (!left || !right) return left === right;
-  return left.name === right.name && left.color === right.color;
-}
-
-function listOf(entries) {
-  return Object.freeze(entries.map(([id, value]) => Object.freeze({ id, ...value })));
-}
+  const name = normalizeName(value.name), color = normalizeColor(value.color); if (name === undefined && color === undefined) return null;
+  return Object.freeze({ ...(name === undefined ? {} : { name }), ...(color === undefined ? {} : { color }) }); }
+const sameEntry = (left, right) => !left || !right ? left === right : left.name === right.name && left.color === right.color;
+const listOf = (entries) => Object.freeze(entries.map(([id, value]) => Object.freeze({ id, ...value })));
 
 // Tolerant read path: malformed records are skipped instead of failing the
 // whole preference. Unknown fields are not copied into the result.
 function normalizedEntries(value, limit = TAB_APPEARANCE_LIMIT) {
-  const source = Array.isArray(value)
-    ? value
-    : value && typeof value === 'object' && Array.isArray(value.entries) ? value.entries : null;
-  if (!source) return [];
-  const records = new Map();
-  for (const item of source) {
-    if (records.size >= limit) break;
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    if (!validIdentity(item.id)) continue;
-    let entry;
-    try { entry = entryOf(item); } catch { continue; }
-    if (!entry) continue;
-    records.set(item.id, entry);
-  }
-  return [...records];
-}
+  const source = Array.isArray(value) ? value : value && typeof value === 'object' && Array.isArray(value.entries) ? value.entries : null;
+  if (!source) return []; const records = new Map(); for (const item of source) {
+    if (records.size >= limit) break; if (!item || typeof item !== 'object' || Array.isArray(item) || !validIdentity(item.id)) continue;
+    try { const entry = entryOf(item); if (entry) records.set(item.id, entry); } catch {} }
+  return [...records]; }
 
 function createTabAppearanceMemory(options = {}) {
   const input = options && typeof options === 'object' ? options : {};
-  const limit = Number.isInteger(input.limit) && input.limit > 0 && input.limit <= 512
-    ? Math.min(input.limit, TAB_APPEARANCE_LIMIT)
-    : TAB_APPEARANCE_LIMIT;
-  let records = new Map();
-  let snapshot = EMPTY;
-  let disposed = false;
-
-  function apply(next) {
-    records = next;
-    snapshot = listOf([...records]);
-    return true;
-  }
-
-  function sameRecords(next) {
-    if (next.size !== records.size) return false;
-    for (const [id, entry] of next) {
-      if (!sameEntry(records.get(id), entry)) return false;
-    }
-    return true;
-  }
-
+  const limit = Number.isInteger(input.limit) && input.limit > 0 && input.limit <= 512 ? Math.min(input.limit, TAB_APPEARANCE_LIMIT) : TAB_APPEARANCE_LIMIT;
+  let records = new Map(), snapshot = EMPTY, disposed = false;
+  const apply = (next) => { records = next; snapshot = listOf([...records]); return true; };
+  const sameRecords = (next) => next.size === records.size && [...next].every(([id, entry]) => sameEntry(records.get(id), entry));
   return Object.freeze({
-    colors: TAB_APPEARANCE_COLORS,
-    limit,
+    colors: TAB_APPEARANCE_COLORS, limit,
     // Load persisted entries. Invalid items are dropped and a malformed
     // envelope reads as empty; this never throws on stored data.
     hydrate(value) {
-      if (disposed) return false;
-      const next = new Map(normalizedEntries(value, limit));
-      if (sameRecords(next)) return false;
-      return apply(next);
-    },
-    get(identity) {
-      if (disposed || !validIdentity(identity)) return null;
-      return records.get(identity) ?? null;
-    },
+      if (disposed) return false; const next = new Map(normalizedEntries(value, limit)); return sameRecords(next) ? false : apply(next); },
+    get: (identity) => disposed || !validIdentity(identity) ? null : records.get(identity) ?? null,
     // Compute the next persisted list without mutating the live memory. The
     // caller writes this list first and commits only after the Host saved it.
     prepare(identity, value) {
-      if (disposed || !validIdentity(identity)) return Object.freeze({ changed: false, entries: snapshot });
+      const unchanged = () => Object.freeze({ changed: false, entries: snapshot }); if (disposed || !validIdentity(identity)) return unchanged();
       if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('Tab appearance must be an object');
-      const entry = entryOf(value);
-      const previous = records.get(identity) ?? null;
-      if (sameEntry(previous, entry)) return Object.freeze({ changed: false, entries: snapshot });
-      const next = new Map(records);
+      const entry = entryOf(value); if (sameEntry(records.get(identity) ?? null, entry)) return unchanged(); const next = new Map(records);
       // Re-insert so the least recently edited identity is evicted first.
-      if (next.has(identity)) next.delete(identity);
-      if (entry) next.set(identity, entry);
-      while (next.size > limit) {
-        const oldest = next.keys().next().value;
-        if (oldest === undefined) break;
-        next.delete(oldest);
-      }
-      return Object.freeze({ changed: true, entries: listOf([...next]) });
-    },
-    entries() {
-      return snapshot;
-    },
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      records = new Map();
-      snapshot = EMPTY;
-    },
-  });
-}
+      next.delete(identity); if (entry) next.set(identity, entry); while (next.size > limit) next.delete(next.keys().next().value);
+      return Object.freeze({ changed: true, entries: listOf([...next]) }); },
+    entries: () => snapshot, dispose() { if (!disposed) { disposed = true; records = new Map(); snapshot = EMPTY; } }, }); }
 
 return { TAB_APPEARANCE_COLORS, TAB_APPEARANCE_LIMIT, TAB_APPEARANCE_NAME_MAX, createTabAppearanceMemory };
 })();
@@ -1216,8 +545,7 @@ const m6 = (() => {
 // Private ShortcutsService adapter; this module owns neither commands nor preferences.
 function installInputGate(service) {
   const unsupported = () => Object.freeze({
-    supported: false, setLocal: () => Promise.resolve(false), dispose: () => Promise.resolve(),
-  });
+    supported: false, setLocal: () => Promise.resolve(false), dispose: () => Promise.resolve(), });
   const object = (value) => value !== null && (typeof value === 'object' || typeof value === 'function');
   const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
   const validSnapshot = (value) => record(value) && typeof value.revision === 'string' && value.revision.length > 0
@@ -1226,189 +554,96 @@ function installInputGate(service) {
     && (value.error === null || typeof value.error === 'string')
     && record(value.document) && record(value.document.profiles) && typeof value.usingDefaults === 'boolean';
   const slot = (target, key) => {
-    const own = Object.getOwnPropertyDescriptor(target, key);
-    let descriptor = own;
-    let prototype = target;
+    const own = Object.getOwnPropertyDescriptor(target, key); let descriptor = own, prototype = target;
     while (!descriptor && (prototype = Object.getPrototypeOf(prototype))) descriptor = Object.getOwnPropertyDescriptor(prototype, key);
     if (!descriptor || !Object.hasOwn(descriptor, 'value') || !descriptor.writable || !own && !Object.isExtensible(target)) {
-      throw new TypeError(`Unsupported writable shortcut field: ${key}`);
-    }
-    return { target, key, own, original: descriptor.value, wrapper: undefined };
-  };
-  let registry, adapter, config, originalGet;
-  let definitions, dispatch, invoke, configure, fixed, adapterSlot;
-  try {
+      throw new TypeError(`Unsupported writable shortcut field: ${key}`); }
+    return { target, key, own, original: descriptor.value, wrapper: undefined }; };
+  let registry, adapter, config, originalGet; let definitions, dispatch, invoke, configure, fixed, adapterSlot; try {
     if (!object(service) || !['desktop', 'web'].includes(service.runtime) || service.active !== true || typeof service.connected !== 'boolean') return unsupported();
-    registry = service.registry;
-    adapter = service.adapter;
-    config = service.config;
-    if (!object(registry) || !object(adapter) || !object(config) || registry.config !== config
+    ({ registry, adapter, config } = service); if (!object(registry) || !object(adapter) || !object(config) || registry.config !== config
       || typeof config.getSnapshot !== 'function' || typeof adapter.get !== 'function' || !validSnapshot(config.getSnapshot())) return unsupported();
-    definitions = slot(registry, 'definitions');
-    dispatch = slot(registry, 'dispatch');
-    invoke = slot(registry, 'invoke');
-    configure = slot(registry, 'configure');
-    fixed = slot(service, 'fixedInput');
-    adapterSlot = slot(service, 'adapter');
-    slot(service, 'connected');
+    [definitions, dispatch, invoke, configure] = ['definitions', 'dispatch', 'invoke', 'configure'].map((key) => slot(registry, key));
+    [fixed, adapterSlot] = ['fixedInput', 'adapter'].map((key) => slot(service, key)); slot(service, 'connected');
     if ([definitions, dispatch, invoke, configure, fixed].some((entry) => typeof entry.original !== 'function')) return unsupported();
-    originalGet = adapter.get;
-    if (!Array.isArray(definitions.original.call(registry))) return unsupported();
+    originalGet = adapter.get; if (!Array.isArray(definitions.original.call(registry))) return unsupported();
   } catch { return unsupported(); }
 
-  let mode = 'live';
-  let desiredLocal = true;
-  let executionOpen = true;
-  let generation = 0;
-  let observerFaults = 0;
-  let lastError = null;
-  let tail = Promise.resolve();
-  let disposal;
-  const patches = [definitions, dispatch, invoke, configure, fixed, adapterSlot];
-  const detached = () => mode === 'disposed';
-  const pass = () => ({ status: 'pass' });
-  definitions.wrapper = function (...args) {
-    return detached() || desiredLocal ? definitions.original.apply(this, args) : [];
-  };
-  dispatch.wrapper = function (...args) {
-    return detached() || executionOpen ? dispatch.original.apply(this, args) : pass();
-  };
-  invoke.wrapper = function (...args) {
-    if (detached() || executionOpen) return invoke.original.apply(this, args);
-  };
-  fixed.wrapper = function (input, ...args) {
-    if (detached() || executionOpen || input?.type === 'reset') return fixed.original.call(this, input, ...args);
-  };
-  configure.wrapper = function (...args) {
-    if (detached()) return configure.original.apply(this, args);
-    try { return configure.original.apply(this, args); } catch {
+  let mode = 'live', desiredLocal = true, executionOpen = true, generation = 0, observerFaults = 0, lastError = null; let tail = Promise.resolve();
+  let disposal; const patches = [definitions, dispatch, invoke, configure, fixed, adapterSlot]; const detached = () => mode === 'disposed';
+  const pass = () => ({ status: 'pass' }); const forward = (entry, allowed, result) => function (...args) {
+    return allowed(this, args) ? entry.original.apply(this, args) : result?.(); };
+  definitions.wrapper = forward(definitions, () => detached() || desiredLocal, () => []);
+  dispatch.wrapper = forward(dispatch, () => detached() || executionOpen, pass); invoke.wrapper = forward(invoke, () => detached() || executionOpen);
+  fixed.wrapper = forward(fixed, (self, [input]) => detached() || executionOpen || input?.type === 'reset'); configure.wrapper = function (...args) {
+    if (detached()) return configure.original.apply(this, args); try { return configure.original.apply(this, args); } catch {
       // Native subscriptions and the original void syncDefinitions must not leak observer failures.
-      observerFaults += 1;
-      executionOpen = false;
-    }
-  };
+      observerFaults += 1; executionOpen = false; } };
   const resetFixed = () => {
-    try { fixed.original.call(service, { type: 'reset' }); } catch { observerFaults += 1; }
-  };
+    try { fixed.original.call(service, { type: 'reset' }); } catch { observerFaults += 1; } };
   const unreadable = () => {
     try {
       if (service.active) registry.configure({ ...config.getSnapshot(), status: 'unreadable', error: 'read' });
-    } catch { /* A failing observer must not reject a discarded continuation. */ }
-  };
+    } catch { /* A failing observer must not reject a discarded continuation. */ } };
   const applySnapshot = (snapshot) => {
     if (!validSnapshot(snapshot) || !service.active) throw new Error('Shortcut configuration acknowledgement unavailable');
-    const current = config.getSnapshot();
-    if (!validSnapshot(current)) throw new Error('Invalid current shortcut configuration');
-    service.connected = true;
-    const faults = observerFaults;
-    if (snapshot.sequence >= current.sequence) registry.configure(snapshot);
-    if (observerFaults !== faults) throw new Error('Shortcut configuration observer failed');
-    const accepted = config.getSnapshot();
-    if (!validSnapshot(accepted) || accepted.sequence < snapshot.sequence) throw new Error('Shortcut configuration was not applied');
-  };
+    const current = config.getSnapshot(); if (!validSnapshot(current)) throw new Error('Invalid current shortcut configuration');
+    service.connected = true; const faults = observerFaults; if (snapshot.sequence >= current.sequence) registry.configure(snapshot);
+    if (observerFaults !== faults) throw new Error('Shortcut configuration observer failed'); const accepted = config.getSnapshot();
+    if (!validSnapshot(accepted) || accepted.sequence < snapshot.sequence) throw new Error('Shortcut configuration was not applied'); };
   const enqueue = () => {
     const operation = tail.then(async () => {
       try {
         if (!service.active) throw new Error('Shortcut configuration acknowledgement unavailable');
         // Ignore supplied catalogs: queued register/unregister calls must use the current projection.
-        const catalog = desiredLocal ? registry.definitions() : [];
-        if (!Array.isArray(catalog)) throw new TypeError('Invalid shortcut definitions');
-        const snapshot = await originalGet.call(adapter, catalog);
-        applySnapshot(snapshot);
-        lastError = null;
-        return snapshot;
+        const catalog = desiredLocal ? registry.definitions() : []; if (!Array.isArray(catalog)) throw new TypeError('Invalid shortcut definitions');
+        const snapshot = await originalGet.call(adapter, catalog); applySnapshot(snapshot); lastError = null; return snapshot;
       } catch (error) {
-        executionOpen = false;
-        lastError = error instanceof Error ? error : new Error('Shortcut native request failed', { cause: error });
-        unreadable();
-        throw lastError;
-      }
-    });
+        executionOpen = false; lastError = error instanceof Error ? error : new Error('Shortcut native request failed', { cause: error });
+        unreadable(); throw lastError; } });
     tail = operation.then(() => {}, () => {});
     // Preserve rejection for callers, but ignored adapter requests must not be unhandled.
-    operation.catch(() => {});
-    return operation;
-  };
-  const facade = Object.create(adapter);
-  const get = function (...args) {
-    if (detached()) return originalGet.apply(adapter, args);
-    return enqueue();
-  };
-  Object.defineProperty(facade, 'get', { value: get, writable: true, configurable: true, enumerable: true });
-  adapterSlot.wrapper = facade;
+    operation.catch(() => {}); return operation; };
+  const facade = Object.create(adapter); const get = function (...args) {
+    if (detached()) return originalGet.apply(adapter, args); return enqueue(); };
+  Object.defineProperty(facade, 'get', { value: get, writable: true, configurable: true, enumerable: true }); adapterSlot.wrapper = facade;
   const restore = () => {
-    let failure;
-    for (const entry of [...patches].reverse()) {
+    let failure; for (const entry of [...patches].reverse()) {
       try {
-        const current = Object.getOwnPropertyDescriptor(entry.target, entry.key);
-        if (!current || current.value !== entry.wrapper) continue;
+        const current = Object.getOwnPropertyDescriptor(entry.target, entry.key); if (!current || current.value !== entry.wrapper) continue;
         // Keep later changes to the adapter facade as well as later property replacements.
         if (entry === adapterSlot && (Reflect.ownKeys(facade).length !== 1 || Object.getOwnPropertyDescriptor(facade, 'get')?.value !== get)) continue;
         const restored = entry.own
           ? Reflect.defineProperty(entry.target, entry.key, entry.own)
           : Reflect.deleteProperty(entry.target, entry.key);
         if (!restored) throw new Error(`Could not restore shortcut field: ${entry.key}`);
-      } catch (error) { failure ??= error; }
-    }
-    return failure;
-  };
-  try {
+      } catch (error) { failure ??= error; } }
+    return failure; };
+  const install = () => {
     for (const entry of patches) {
       const descriptor = entry.own ? { ...entry.own, value: entry.wrapper }
         : { value: entry.wrapper, writable: true, configurable: true, enumerable: false };
       if (!Reflect.defineProperty(entry.target, entry.key, descriptor) || Object.getOwnPropertyDescriptor(entry.target, entry.key)?.value !== entry.wrapper) {
-        throw new Error(`Could not install shortcut field: ${entry.key}`);
-      }
-    }
-  } catch {
-    mode = 'disposed';
-    restore();
-    return unsupported();
-  }
+        throw new Error(`Could not install shortcut field: ${entry.key}`); } } };
+  try { install(); } catch {
+    mode = 'disposed'; restore(); return unsupported(); }
 
   return Object.freeze({
-    supported: true,
-    setLocal(enabled) {
-      if (mode !== 'live' || typeof enabled !== 'boolean' || !service.active) return Promise.resolve(false);
-      executionOpen = false;
-      desiredLocal = enabled;
-      const request = ++generation;
-      const faults = observerFaults;
-      resetFixed();
-      const resetSucceeded = faults === observerFaults;
+    supported: true, setLocal(enabled) {
+      if (mode !== 'live' || typeof enabled !== 'boolean' || !service.active) return Promise.resolve(false); executionOpen = false;
+      desiredLocal = enabled; const request = ++generation, faults = observerFaults; resetFixed(); const resetSucceeded = faults === observerFaults;
       const result = enqueue().then(() => {
         if (mode !== 'live' || request !== generation || !service.active || lastError !== null || !resetSucceeded) return false;
-        executionOpen = enabled;
-        return true;
-      }, () => false);
-      result.catch(() => {});
-      return result;
-    },
+        executionOpen = enabled; return true;
+      }, () => false); result.catch(() => {}); return result; },
     dispose() {
-      if (disposal) return disposal;
-      let resolveDisposal, rejectDisposal;
-      disposal = new Promise((resolve, reject) => { resolveDisposal = resolve; rejectDisposal = reject; });
-      disposal.catch(() => {});
-      mode = 'disposing';
-      generation += 1;
-      desiredLocal = true;
-      executionOpen = false;
-      resetFixed();
-      enqueue();
-      const drain = async () => {
+      if (disposal) return disposal; let resolveDisposal, rejectDisposal;
+      disposal = new Promise((resolve, reject) => { resolveDisposal = resolve; rejectDisposal = reject; }); disposal.catch(() => {});
+      mode = 'disposing'; generation += 1; desiredLocal = true; executionOpen = false; resetFixed(); enqueue(); const drain = async () => {
         // Applying a snapshot can synchronously register another command and append a request.
-        let observed;
-        do { observed = tail; await observed; } while (observed !== tail);
-        const error = lastError;
-        mode = 'disposed';
-        const restoreError = restore();
-        if (error || restoreError) throw error ?? restoreError;
-      };
-      drain().then(resolveDisposal, rejectDisposal);
-      return disposal;
-    },
-  });
-}
+        let observed; do { observed = tail; await observed; } while (observed !== tail); const error = lastError; mode = 'disposed';
+        const restoreError = restore(); if (error || restoreError) throw error ?? restoreError; };
+      drain().then(resolveDisposal, rejectDisposal); return disposal; }, }); }
 
 return { installInputGate };
 })();
@@ -1418,142 +653,61 @@ const m7 = (() => {
 // Safe, numeric-only Web open measurements. No URLs, tokens, host names, or errors
 // beyond an allowlisted code ever enter the public snapshot.
 const TIMING_STAGES = Object.freeze(['input', 'connect', 'instance', 'forward', 'host', 'lease', 'load']);
-const TIMING_STAGE_SET = new Set(TIMING_STAGES);
-const TIMING_MAX_LIMIT = 16;
-const TIMING_MAX_DURATION = 3_600_000;
-const TIMING_SAFE_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
-const TIMING_SAFE_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
-const TIMING_SAFE_PROFILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-
-function defaultClock() {
-  try {
-    if (typeof performance === 'object' && performance && typeof performance.now === 'function') return () => performance.now();
-  } catch { /* Fall through to wall time. */ }
-  return () => Date.now();
-}
-
-function timingDuration(value) {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(TIMING_MAX_DURATION, Math.round(value)));
-}
-
+const TIMING_STAGE_SET = new Set(TIMING_STAGES); const TIMING_MAX_LIMIT = 16, TIMING_MAX_DURATION = 3_600_000;
+const TIMING_SAFE_CODE = /^[A-Z][A-Z0-9_]{0,63}$/, TIMING_SAFE_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/, TIMING_SAFE_PROFILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const defaultClock = () => {
+  try { if (typeof performance === 'object' && performance && typeof performance.now === 'function') return () => performance.now(); } catch { /* Fall through to wall time. */ }
+  return () => Date.now(); };
+const timingDuration = (value) => typeof value !== 'number' || !Number.isFinite(value) ? 0 : Math.max(0, Math.min(TIMING_MAX_DURATION, Math.round(value)));
 function createWebTiming(options = {}) {
   if (!options || typeof options !== 'object') throw new TypeError('Options must be an object');
   const now = typeof options.now === 'function' ? options.now : defaultClock();
   const limit = Number.isSafeInteger(options.limit) ? Math.max(1, Math.min(TIMING_MAX_LIMIT, options.limit)) : 8;
-  const listeners = new Set();
-  const active = new Map();
-  let entries = Object.freeze([]);
-  let snapshot = Object.freeze({ entries });
-  let sequence = 0;
-  let disposed = false;
-  const publish = (next) => {
-    entries = Object.freeze(next);
-    snapshot = Object.freeze({ entries });
-    for (const listener of [...listeners]) {
-      if (disposed) return;
-      if (!listeners.has(listener)) continue;
-      try { listener(); } catch { /* One observer must not block the rest. */ }
-    }
-  };
-  const describe = (token) => {
-    const stages = [];
-    for (const [name, at] of token.marks) stages.push(Object.freeze({ stage: name, at: timingDuration(at - token.started) }));
-    return stages;
-  };
+  const listeners = new Set(), active = new Map();
+  let entries = Object.freeze([]), snapshot = Object.freeze({ entries }), sequence = 0, disposed = false; const publish = (next) => {
+    entries = Object.freeze(next); snapshot = Object.freeze({ entries }); for (const listener of [...listeners]) {
+      if (disposed) return; if (listeners.has(listener)) try { listener(); } catch { /* One observer must not block the rest. */ } } };
+  const describe = (token) => token.marks.map(([stage, at]) => Object.freeze({ stage, at: timingDuration(at - token.started) }));
+
   const commit = (token, status, code) => {
-    if (disposed || token.closed) return false;
-    token.closed = true;
+    if (disposed || token.closed) return false; token.closed = true;
     // A newer measurement owning the same view always wins, even when this one settles later.
-    const owner = active.get(token.key);
-    if (owner && owner !== token) return false;
-    active.delete(token.key);
-    const stages = describe(token);
+    const owner = active.get(token.key); if (owner && owner !== token) return false; active.delete(token.key);
     // The private view key stays inside the manager: it can contain a host id and a
     // random component and is not a safe public measurement field.
     const partial = Object.freeze({
-      id: token.sequence, kind: token.kind, source: token.source,
-      profile: token.profile, reused: token.reused, status,
-      ...(code ? { code } : {}), stages: Object.freeze(stages),
-      totalMs: timingDuration(now() - token.started),
-    });
-    publish([partial, ...entries].slice(0, limit));
-    return true;
-  };
+      id: token.sequence, kind: token.kind, source: token.source, profile: token.profile, reused: token.reused, status,
+      ...(code ? { code } : {}), stages: Object.freeze(describe(token)), totalMs: timingDuration(now() - token.started), });
+    publish([partial, ...entries].slice(0, limit)); return true; };
+
   const begin = (meta = {}) => {
     if (disposed) throw new Error('WEB_TIMING_DISPOSED');
-    if (!meta || typeof meta !== 'object' || Array.isArray(meta) || typeof meta.key !== 'string' || !TIMING_SAFE_KEY.test(meta.key)) {
-      throw new TypeError('A safe measurement key is required');
-    }
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta) || typeof meta.key !== 'string' || !TIMING_SAFE_KEY.test(meta.key)) throw new TypeError('A safe measurement key is required');
     const token = {
-      key: meta.key, sequence: ++sequence, started: now(), marks: [],
-      closed: false, reused: meta.reused === true,
-      kind: meta.kind === 'tui' ? 'tui' : meta.kind === 'launcher' ? 'launcher' : 'web',
-      source: meta.source === 'ssh' ? 'ssh' : 'local',
-      profile: typeof meta.profile === 'string' && TIMING_SAFE_PROFILE.test(meta.profile) ? meta.profile : '',
-    };
-    const previous = active.get(meta.key);
-    if (previous) previous.closed = true;
-    active.set(meta.key, token);
-    const mark = (stage) => {
-      if (token.closed || disposed || !TIMING_STAGE_SET.has(stage)) return false;
-      if (token.marks.some(([name]) => name === stage)) return false;
-      token.marks.push([stage, now()]);
-      return true;
-    };
+      key: meta.key, sequence: ++sequence, started: now(), marks: [], closed: false, reused: meta.reused === true,
+      kind: meta.kind === 'tui' ? 'tui' : meta.kind === 'launcher' ? 'launcher' : 'web', source: meta.source === 'ssh' ? 'ssh' : 'local',
+      profile: typeof meta.profile === 'string' && TIMING_SAFE_PROFILE.test(meta.profile) ? meta.profile : '', };
+    const previous = active.get(meta.key); if (previous) previous.closed = true; active.set(meta.key, token);
+    const available = (plate) => !token.closed && !disposed && TIMING_STAGE_SET.has(plate) && !token.marks.some(([name]) => name === plate);
+    const mark = (stage) => { if (!available(stage)) return false; token.marks.push([stage, now()]); return true; };
     // Externally measured spans (for example SSH connect/instance/forward) are
     // recorded as absolute offsets from this measurement's start.
     const stage = (name, elapsed) => {
-      if (token.closed || disposed || !TIMING_STAGE_SET.has(name)) return false;
-      if (!Number.isFinite(elapsed)) return false;
-      if (token.marks.some(([entry]) => entry === name)) return false;
+      if (!available(name) || !Number.isFinite(elapsed)) return false;
       token.marks.push([name, token.started + timingDuration(elapsed)]);
-      token.marks.sort((left, right) => left[1] - right[1]);
-      return true;
-    };
-    const handle = Object.freeze({
-      mark,
-      stage,
-      finish(extra = {}) {
-        if (extra && extra.reused === true) token.reused = true;
-        return commit(token, 'ready');
-      },
-      fail(cause) {
-        const code = typeof cause === 'string' ? cause : cause?.code;
-        return commit(token, 'failed', TIMING_SAFE_CODE.test(code ?? '') ? code : 'WEB_OPEN_FAILED');
-      },
-    });
-    return handle;
-  };
+      token.marks.sort((left, right) => left[1] - right[1]); return true; };
+    return Object.freeze({
+      mark, stage, finish(extra = {}) { if (extra && extra.reused === true) token.reused = true; return commit(token, 'ready'); },
+      fail(cause) { const code = typeof cause === 'string' ? cause : cause?.code; return commit(token, 'failed', TIMING_SAFE_CODE.test(code ?? '') ? code : 'WEB_OPEN_FAILED'); },
+    }); };
   const invalidate = (key) => {
-    if (typeof key !== 'string') return false;
-    const token = active.get(key);
-    if (!token) return false;
-    token.closed = true;
-    active.delete(key);
-    return true;
-  };
+    const token = typeof key === 'string' ? active.get(key) : null; if (!token) return false; token.closed = true; active.delete(key); return true; };
   return Object.freeze({
-    getSnapshot: () => snapshot,
-    subscribe(listener) {
-      if (disposed) return () => {};
-      if (typeof listener !== 'function') throw new TypeError('listener must be a function');
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    begin,
-    invalidate,
-    clear() { if (!disposed && entries.length) publish([]); },
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      for (const token of active.values()) token.closed = true;
-      active.clear();
-      listeners.clear();
-    },
-  });
-}
-
+    getSnapshot: () => snapshot, subscribe(listener) {
+      if (disposed) return () => {}; if (typeof listener !== 'function') throw new TypeError('listener must be a function');
+      listeners.add(listener); return () => listeners.delete(listener); },
+    begin, invalidate, clear() { if (!disposed && entries.length) publish([]); }, dispose() {
+      if (disposed) return; disposed = true; for (const token of active.values()) token.closed = true; active.clear(); listeners.clear(); }, }); }
 const webTimingStages = TIMING_STAGES;
 
 return { createWebTiming, webTimingStages };
@@ -1563,535 +717,225 @@ const { createWebTiming, webTimingStages } = m7;
 const m8 = (() => {
 // Origin-checked scalar channel shared by the Native and browser Guests. The guest
 // companion answers a random request id; the parent never evaluates guest script.
-const WORKSPACE_SHELL_CWD_REQUEST = 'workspace-shell-cwd-request';
-const WORKSPACE_SHELL_CWD_RESPONSE = 'workspace-shell-cwd-response';
-const WORKSPACE_SHELL_CWD_VERSION = 1;
-const WORKSPACE_SHELL_CWD_TIMEOUT = 1000;
-const WORKSPACE_SHELL_CWD_PARENT_ORIGIN = 'workspaceShellParentOrigin';
-const WORKSPACE_SHELL_CWD_REQUEST_ID = /^[A-Za-z0-9_-]{16,128}$/;
-const WORKSPACE_SHELL_NOTIFICATION_EVENT = 'workspace-shell-notification';
-const WORKSPACE_SHELL_NOTIFICATION_VERSION = 1;
+const WORKSPACE_SHELL_CWD_REQUEST = 'workspace-shell-cwd-request', WORKSPACE_SHELL_CWD_RESPONSE = 'workspace-shell-cwd-response';
+const WORKSPACE_SHELL_CWD_VERSION = 1, WORKSPACE_SHELL_CWD_TIMEOUT = 1000;
+const WORKSPACE_SHELL_CWD_PARENT_ORIGIN = 'workspaceShellParentOrigin', WORKSPACE_SHELL_CWD_REQUEST_ID = /^[A-Za-z0-9_-]{16,128}$/;
+const WORKSPACE_SHELL_NOTIFICATION_EVENT = 'workspace-shell-notification', WORKSPACE_SHELL_NOTIFICATION_VERSION = 1;
 // A Desktop Guest is a <webview> and has no parent frame, so it reports through
 // console output; the embedder pulls navigation commands in with executeJavaScript.
 const WORKSPACE_SHELL_NOTIFICATION_MARKER = '__workspace-shell-notification__';
-const WORKSPACE_SHELL_OPEN_SESSION_GLOBAL = '__workspaceShellOpenSession';
-const WORKSPACE_SHELL_RESTART_GLOBAL = '__workspaceShellRestartHost';
+const WORKSPACE_SHELL_OPEN_SESSION_GLOBAL = '__workspaceShellOpenSession', WORKSPACE_SHELL_RESTART_GLOBAL = '__workspaceShellRestartHost';
 const WORKSPACE_SHELL_RESTART_MODES = new Set(['now', 'wait']);
-const WORKSPACE_SHELL_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const WORKSPACE_SHELL_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
+const WORKSPACE_SHELL_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/, WORKSPACE_SHELL_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 // A serialized origin: scheme://host[:port] with no credentials, path, query or fragment.
 const WORKSPACE_SHELL_ORIGIN = /^[a-z][a-z0-9+.-]{1,31}:\/\/[^\s/?#@]{1,255}$/;
-
 const ERROR_CODES = {
-  acquire: 'DESKTOP_GUEST_ACQUIRE_FAILED',
-  externalUrl: 'DESKTOP_GUEST_EXTERNAL_URL_REJECTED',
-  lease: 'DESKTOP_GUEST_LEASE_INVALID',
-  load: 'DESKTOP_GUEST_LOAD_FAILED',
-  open: 'DESKTOP_GUEST_OPEN_FAILED',
-  release: 'DESKTOP_GUEST_RELEASE_FAILED',
-  render: 'DESKTOP_GUEST_RENDER_GONE',
-  url: 'DESKTOP_GUEST_INVALID_URL',
-  workspace: 'DESKTOP_GUEST_INVALID_WORKSPACE',
+  acquire: 'DESKTOP_GUEST_ACQUIRE_FAILED', externalUrl: 'DESKTOP_GUEST_EXTERNAL_URL_REJECTED', lease: 'DESKTOP_GUEST_LEASE_INVALID', load: 'DESKTOP_GUEST_LOAD_FAILED',
+  open: 'DESKTOP_GUEST_OPEN_FAILED', release: 'DESKTOP_GUEST_RELEASE_FAILED', render: 'DESKTOP_GUEST_RENDER_GONE', url: 'DESKTOP_GUEST_INVALID_URL', workspace: 'DESKTOP_GUEST_INVALID_WORKSPACE',
 };
-
-function validHttpUrl(value) {
+const CWD = { request: WORKSPACE_SHELL_CWD_REQUEST, response: WORKSPACE_SHELL_CWD_RESPONSE, version: WORKSPACE_SHELL_CWD_VERSION, timeout: WORKSPACE_SHELL_CWD_TIMEOUT };
+const validParentOrigin = (value) => typeof value === 'string' && WORKSPACE_SHELL_ORIGIN.test(value);
+const validCwd = (value) => typeof value === 'string' && value.length <= 4096 && !value.includes('\u0000') && value.trim() ? value : null;
+const abortedLoad = (error) => error?.errorCode === -3 || error?.code === -3;
+const unavailable = () => ({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
+const validHttpUrl = (value) => {
   if (typeof value !== 'string' || !URL.canParse(value)) return false;
-  const parsed = new URL(value);
-  return ['http:', 'https:'].includes(parsed.protocol)
-    && parsed.username === ''
-    && parsed.password === '';
-}
-
-function abortedLoad(error) {
-  return error?.errorCode === -3 || error?.code === -3;
-}
-
-function sameNavigationUrl(candidate, target) {
-  return typeof candidate === 'string'
-    && URL.canParse(candidate)
-    && new URL(candidate).href === new URL(target).href;
-}
-
-function validParentOrigin(value) {
-  return typeof value === 'string' && WORKSPACE_SHELL_ORIGIN.test(value);
-}
-
-function guestOriginOf(value) {
-  if (!validHttpUrl(value)) return null;
-  const origin = new URL(value).origin;
-  return validParentOrigin(origin) ? origin : null;
-}
-
-function resolveParentOrigin(window, url) {
-  const explicit = window?.location?.origin;
-  if (validParentOrigin(explicit)) return explicit;
-  return guestOriginOf(url);
-}
-
-function withParentOrigin(url, origin) {
-  try {
-    const target = new URL(url);
-    target.searchParams.set(WORKSPACE_SHELL_CWD_PARENT_ORIGIN, origin);
-    return target.href;
-  } catch {
-    return null;
-  }
-}
-
-function validRequestId(value) {
-  return typeof value === 'string' && WORKSPACE_SHELL_CWD_REQUEST_ID.test(value);
-}
-
-function newRequestId(window) {
-  try {
-    const value = window?.crypto?.randomUUID?.();
-    return validRequestId(value) ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-function validCwd(value) {
-  if (typeof value !== 'string' || value.length > 4096 || value.includes('\u0000')) return null;
-  return value.trim() ? value : null;
-}
-
+  const p = new URL(value);
+  return ['http:', 'https:'].includes(p.protocol) && !p.username && !p.password;
+};
+const guestOriginOf = (value) => validHttpUrl(value) && validParentOrigin(new URL(value).origin) ? new URL(value).origin : null;
 // The Guest answers with its own outcome. Anything else (an older Guest without
 // the entry point, a torn-down document) reads as "unavailable".
 function restartOutcome(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return { ok: false, code: 'HOST_RESTART_UNAVAILABLE' };
-  if (value.ok === true) return { ok: true };
-  const code = typeof value.code === 'string' && WORKSPACE_SHELL_CODE.test(value.code) ? value.code : 'HOST_RESTART_UNAVAILABLE';
-  return { ok: false, code };
-}
-
-function validLease(value) {
-  return value !== null
-    && typeof value === 'object'
-    && !Array.isArray(value)
-    && typeof value.lease === 'string'
-    && value.lease.length > 0
-    && typeof value.partition === 'string'
-    && value.partition.length > 0;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return unavailable();
+  return value.ok === true ? { ok: true } : { ok: false, code: typeof value.code === 'string' && WORKSPACE_SHELL_CODE.test(value.code) ? value.code : 'HOST_RESTART_UNAVAILABLE' };
 }
 
 function createDesktopGuest({
-  document,
-  window,
-  bridge,
-  container,
-  workspaceKey,
-  url,
-  signal,
-  onReady,
-  onError,
-  openExternal,
-  onGuestEvent,
-  parentOrigin,
+  document, window, bridge, container, workspaceKey, url, signal,
+  onReady, onError, openExternal, onGuestEvent, parentOrigin,
 }) {
   const timers = window ?? globalThis;
   // Origin the embedded workspace is expected to keep. The parent origin is advertised to
   // the guest separately, so a guest on another origin is never trusted for cwd.
   const channelOrigin = guestOriginOf(url);
-  const parentTarget = validParentOrigin(parentOrigin)
-    ? parentOrigin
-    : resolveParentOrigin(window, url);
-  let pendingCwd = null;
-  let closed = false;
-  let invalidated = false;
-  let visible = true;
-  let ready = false;
-  let loadStarted = false;
-  let loadAborted = false;
-  let released = false;
-  let webview = null;
-  let listeners = [];
-  let unsubscribeOpen = null;
-  let acquirePromise = null;
-  let startPromise = null;
-  let closePromise = null;
-  let knownLease = null;
-  let channelDetach = null;
-  let loadTarget = null;
+  const parentTarget = validParentOrigin(parentOrigin) ? parentOrigin : validParentOrigin(window?.location?.origin) ? window.location.origin : channelOrigin;
+  let pendingCwd = null, closed = false, invalidated = false, visible = true, ready = false, loadStarted = false, loadAborted = false;
+  let webview = null, listeners = [], acquirePromise = null, startPromise = null, closePromise = null, knownLease = null, channelDetach = null, loadTarget = null, unsubscribeOpen = null;
 
-  const callSafely = (callback, value) => {
-    if (typeof callback !== 'function') return;
-    try {
-      const result = callback(value);
-      if (result && typeof result.then === 'function') {
-        Promise.resolve(result).catch(() => {});
-      }
-    } catch {
-      // Consumer callbacks cannot interrupt guest cleanup.
-    }
-  };
-  const clean = (callback) => {
-    try {
-      return callback();
-    } catch {}
-  };
-  const reportError = (code) => callSafely(onError, { code });
-
+  // Consumer callbacks cannot interrupt guest cleanup.
+  const callSafely = (callback, value) => { if (typeof callback === 'function') try { const result = callback(value); if (result?.then) Promise.resolve(result).catch(() => {}); return result; } catch {} };
   const settleCwd = (value) => {
     const pending = pendingCwd;
     if (!pending) return;
     pendingCwd = null;
-    try {
-      timers.clearTimeout(pending.timer);
-    } catch {
-      // A dead timer must still settle the pending request.
-    }
-    pending.resolve(value);
+    // A dead timer must still settle the pending request.
+    callSafely(() => timers.clearTimeout(pending.timer));
+    return pending.resolve(value);
   };
-  const abandonCwd = () => settleCwd(null);
 
   // The answering origin is the guest document's own origin, and it must still belong to
   // the origin the workspace opened; a third-party navigation ends the channel silently.
-  const guestOriginNow = () => {
-    try {
-      if (typeof webview?.getURL !== 'function') return null;
-      const origin = guestOriginOf(webview.getURL());
-      return origin === channelOrigin ? origin : null;
-    } catch {
-      return null;
-    }
-  };
+  const guestOriginNow = () => callSafely(() => typeof webview?.getURL === 'function' ? guestOriginOf(webview.getURL()) : null) ?? null;
+  const guestCurrent = () => !(closed || invalidated || !ready || !webview?.isConnected);
 
   // One channel carries both replies and unsolicited guest events. A frame counts only
   // while it comes from this guest's contentWindow, from the guest's own origin, and
   // while the guest is still current.
-  const currentGuest = (event) => {
-    if (closed || invalidated || !ready || !webview?.isConnected) return false;
-    if (event.source !== webview.contentWindow) return false;
-    if (event.origin !== channelOrigin) return false;
-    return guestOriginNow() === channelOrigin;
-  };
+  // Malformed events and revoked cross-origin access stay indistinguishable.
+  const onChannelMessage = (event) => callSafely(() => {
+    if (!guestCurrent() || event.source !== webview.contentWindow || event.origin !== channelOrigin || guestOriginNow() !== channelOrigin) return;
+    const data = event?.data;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+    if (data.type === WORKSPACE_SHELL_NOTIFICATION_EVENT) return data.version === WORKSPACE_SHELL_NOTIFICATION_VERSION && callSafely(onGuestEvent, data);
+    const pending = pendingCwd;
+    if (pending && data.type === CWD.response && data.version === CWD.version && data.requestId === pending.requestId) settleCwd(validCwd(data.cwd));
+  });
 
-  const onChannelMessage = (event) => {
-    try {
-      if (!currentGuest(event)) return;
-      const data = event?.data;
-      if (!data || typeof data !== 'object' || Array.isArray(data)) return;
-      if (data.type === WORKSPACE_SHELL_NOTIFICATION_EVENT) {
-        if (data.version !== WORKSPACE_SHELL_NOTIFICATION_VERSION) return;
-        callSafely(onGuestEvent, data);
-        return;
-      }
-      const pending = pendingCwd;
-      if (!pending) return;
-      if (data.type !== WORKSPACE_SHELL_CWD_RESPONSE) return;
-      if (data.version !== WORKSPACE_SHELL_CWD_VERSION) return;
-      if (data.requestId !== pending.requestId) return;
-      settleCwd(validCwd(data.cwd));
-    } catch {
-      // Malformed events and revoked cross-origin access stay indistinguishable.
-    }
-  };
-
-  const attachChannel = () => {
-    if (channelDetach) return;
-    try {
-      window?.addEventListener?.('message', onChannelMessage);
-      channelDetach = () => window?.removeEventListener?.('message', onChannelMessage);
-    } catch {
-      channelDetach = null;
-    }
-  };
-
-  const removeChannel = () => {
-    abandonCwd();
-    const detach = channelDetach;
-    channelDetach = null;
-    if (!detach) return;
-    // Cleanup continues with the guest DOM and native lease.
-    clean(() => detach());
-  };
-
-  const removeContained = () => {
-    removeChannel();
-    if (signal) {
-      // Continue with the remaining owned resources.
-      clean(() => signal.removeEventListener?.('abort', onAbort));
-    }
-    if (unsubscribeOpen) {
-      const unsubscribe = unsubscribeOpen;
-      unsubscribeOpen = null;
-      // Continue with DOM listeners and removal.
-      clean(() => unsubscribe());
-    }
-    const current = webview;
-    webview = null;
-    ready = false;
-    const attachedListeners = listeners;
-    listeners = [];
-    if (current) {
-      for (const [name, listener] of attachedListeners) {
-        // Each listener gets its own removal attempt.
-        clean(() => current.removeEventListener(name, listener));
-      }
-      // Native release still runs after DOM removal failures.
-      clean(() => {
-        if (typeof current.remove === 'function') current.remove();
-        else current.parentNode?.removeChild(current);
-      });
-    }
-  };
-
-  const dispose = () => {
+  const shutdown = (code) => {
     if (closePromise) return closePromise;
-    closed = true;
-    invalidated = true;
-    ready = false;
-    loadStarted = true;
+    if (code !== undefined) {
+      if (closed) return Promise.resolve();
+      invalidated = true, callSafely(onError, { code });
+      if (closePromise) return closePromise;
+    }
+    closed = true, invalidated = true, ready = false, loadStarted = true;
     closePromise = Promise.resolve().then(async () => {
       // Unexpected cleanup failures must not skip the native lease release.
-      clean(removeContained);
-      if (acquirePromise) {
-        try {
-          await acquirePromise;
-        } catch {
-          // A failed acquire has no lease unless one was already recorded.
-        }
+      settleCwd(null);
+      // Cleanup continues with the guest DOM and native lease.
+      callSafely(channelDetach);
+      channelDetach = null;
+      // Continue with the remaining owned resources.
+      callSafely(() => signal?.removeEventListener?.('abort', onAbort));
+      // Continue with DOM listeners and removal.
+      callSafely(unsubscribeOpen);
+      unsubscribeOpen = null;
+      const current = webview;
+      webview = null, ready = false;
+      for (const [name, listener] of listeners.splice(0)) {
+        // Each listener gets its own removal attempt.
+        callSafely(() => current?.removeEventListener(name, listener));
       }
-      if (knownLease !== null && !released) {
-        released = true;
-        try {
-          await bridge.release(knownLease);
-        } catch {
-          reportError(ERROR_CODES.release);
-        }
-      }
+      // Native release still runs after DOM removal failures.
+      callSafely(() => current && (typeof current.remove === 'function' ? current.remove() : current.parentNode?.removeChild(current)));
+      // A failed acquire has no lease unless one was already recorded.
+      await acquirePromise?.catch(() => {});
+      if (knownLease !== null) try { await bridge.release(knownLease); } catch { callSafely(onError, { code: ERROR_CODES.release }); }
     });
     return closePromise;
   };
-
-  const fail = (code) => {
-    if (closed) return closePromise ?? Promise.resolve();
-    invalidated = true;
-    reportError(code);
-    return dispose();
-  };
-
-  const onAbort = () => {
-    void dispose();
-  };
+  const dispose = () => shutdown();
+  const onAbort = () => { void dispose(); };
 
   const onDomReady = () => {
     if (closed || invalidated || loadStarted || !webview) return;
     const current = webview;
     loadStarted = true;
     let loading;
-    try {
-      loading = current.loadURL(loadTarget ?? url);
-    } catch (error) {
-      if (!abortedLoad(error)) fail(ERROR_CODES.load);
-      return;
-    }
+    try { loading = current.loadURL(loadTarget ?? url); } catch (error) { if (!abortedLoad(error)) shutdown(ERROR_CODES.load); return; }
     Promise.resolve(loading).then(() => {
-      if (closed || invalidated || loadAborted || webview !== current) return;
-      ready = true;
-      callSafely(onReady);
-    }).catch((error) => {
-      if (abortedLoad(error) || closed) return;
-      fail(ERROR_CODES.load);
-    });
+      if (!closed && !invalidated && !loadAborted && webview === current) ready = true, callSafely(onReady);
+    }).catch((error) => { if (!abortedLoad(error) && !closed) shutdown(ERROR_CODES.load); });
   };
-
   const onExternalRequest = (requestedUrl) => {
     if (closed || invalidated) return;
-    if (!validHttpUrl(requestedUrl)) {
-      reportError(ERROR_CODES.externalUrl);
-      return;
-    }
-    callSafely(openExternal, requestedUrl);
+    callSafely(validHttpUrl(requestedUrl) ? openExternal : onError, validHttpUrl(requestedUrl) ? requestedUrl : { code: ERROR_CODES.externalUrl });
   };
-
-  const onNavigated = () => {
-    // Navigation makes any in-flight response belong to the previous document.
-    if (!closed && !invalidated) abandonCwd();
-  };
+  // Navigation makes any in-flight response belong to the previous document.
+  const onNavigated = () => { if (!closed && !invalidated) settleCwd(null); };
 
   // Webview DOM events pass one object; older signatures pass the message as a
   // separate argument. Accept both without depending on the Electron version.
-  const onConsoleMessage = (event, _level, argument) => {
-    try {
-      const message = typeof event?.message === 'string' ? event.message : (typeof argument === 'string' ? argument : '');
-      if (!message.startsWith(WORKSPACE_SHELL_NOTIFICATION_MARKER)) return;
-      if (closed || invalidated || !ready || !webview?.isConnected) return;
-      let data;
-      try { data = JSON.parse(message.slice(WORKSPACE_SHELL_NOTIFICATION_MARKER.length)); } catch { return; }
-      if (!data || typeof data !== 'object' || Array.isArray(data)) return;
-      if (data.type !== WORKSPACE_SHELL_NOTIFICATION_EVENT || data.version !== WORKSPACE_SHELL_NOTIFICATION_VERSION) return;
-      callSafely(onGuestEvent, data);
-    } catch {
-      // Malformed console output and a torn-down Guest both mean "no event".
-    }
-  };
+  // Malformed console output and a torn-down Guest both mean "no event".
+  const onConsoleMessage = (event, _level, argument) => callSafely(() => {
+    const message = typeof event?.message === 'string' ? event.message : (typeof argument === 'string' ? argument : '');
+    if (!message.startsWith(WORKSPACE_SHELL_NOTIFICATION_MARKER) || !guestCurrent()) return;
+    const data = JSON.parse(message.slice(WORKSPACE_SHELL_NOTIFICATION_MARKER.length));
+    if (data && typeof data === 'object' && !Array.isArray(data) && data.type === WORKSPACE_SHELL_NOTIFICATION_EVENT && data.version === WORKSPACE_SHELL_NOTIFICATION_VERSION) callSafely(onGuestEvent, data);
+  });
 
-  const attachListeners = (current, lease) => {
+  const createWebview = (raw) => {
+    const current = document.createElement('webview');
+    webview = current;
+    for (const [name, value] of Object.entries({
+      partition: raw.partition, name: raw.lease, src: `about:blank#${raw.lease}`, allowpopups: '', webpreferences: 'sandbox=yes,contextIsolation=yes,nodeIntegration=no,nodeIntegrationInWorker=no,nodeIntegrationInSubFrames=no',
+    })) current.setAttribute(name, value);
+    Object.assign(current.style, {
+      border: '0', display: 'flex', height: '100%', minHeight: '0', minWidth: '0',
+      pointerEvents: visible ? 'auto' : 'none', visibility: visible ? 'visible' : 'hidden', width: '100%',
+    });
     listeners = [
-      ['dom-ready', onDomReady],
-      ['console-message', onConsoleMessage],
+      ['dom-ready', onDomReady], ['console-message', onConsoleMessage],
       ['did-fail-load', (event) => {
         if (event?.isMainFrame !== true) return;
-        if (event.errorCode === -3) {
-          if (sameNavigationUrl(event.validatedURL, url)) loadAborted = true;
-        } else fail(ERROR_CODES.load);
+        if (event.errorCode !== -3) return shutdown(ERROR_CODES.load);
+        if (typeof event.validatedURL === 'string' && URL.canParse(event.validatedURL) && URL.canParse(url) && new URL(event.validatedURL).href === new URL(url).href) loadAborted = true;
       }],
-      ['render-process-gone', () => fail(ERROR_CODES.render)],
-      ['did-navigate', onNavigated],
-      ['did-navigate-in-page', onNavigated],
+      ['render-process-gone', () => shutdown(ERROR_CODES.render)], ['did-navigate', onNavigated], ['did-navigate-in-page', onNavigated],
     ];
     for (const [name, listener] of listeners) current.addEventListener(name, listener);
-    attachChannel();
-    unsubscribeOpen = bridge.onOpenRequested(lease, onExternalRequest) ?? null;
-    if (parentTarget) loadTarget = withParentOrigin(url, parentTarget) ?? url;
+    try { window?.addEventListener?.('message', onChannelMessage); channelDetach = () => window?.removeEventListener?.('message', onChannelMessage); } catch { channelDetach = null; }
+    unsubscribeOpen = bridge.onOpenRequested(raw.lease, onExternalRequest) ?? null;
+    if (parentTarget) loadTarget = callSafely(() => { const target = new URL(url); target.searchParams.set(WORKSPACE_SHELL_CWD_PARENT_ORIGIN, parentTarget); return target.href; }) ?? url;
+    container.appendChild(current);
   };
 
   const runStart = async () => {
     if (closed) return;
-    if (typeof workspaceKey !== 'string' || workspaceKey.length === 0 || workspaceKey.length > 4096) {
-      await fail(ERROR_CODES.workspace);
-      return;
-    }
-    if (!validHttpUrl(url)) {
-      await fail(ERROR_CODES.url);
-      return;
-    }
-    if (signal?.aborted) {
-      await dispose();
-      return;
-    }
+    if (typeof workspaceKey !== 'string' || workspaceKey.length === 0 || workspaceKey.length > 4096) return shutdown(ERROR_CODES.workspace);
+    if (!validHttpUrl(url)) return shutdown(ERROR_CODES.url);
+    if (signal?.aborted) return dispose();
     signal?.addEventListener?.('abort', onAbort, { once: true });
-
     acquirePromise = Promise.resolve().then(() => bridge.acquire(workspaceKey)).then((value) => {
-      if (value !== null && typeof value === 'object' && typeof value.lease === 'string' && value.lease.length > 0) {
-        knownLease = value.lease;
-      }
+      if (typeof value?.lease === 'string' && value.lease.length > 0) knownLease = value.lease;
       return value;
     });
     let raw;
-    try {
-      raw = await acquirePromise;
-    } catch (error) {
-      if (!closed) await fail(ERROR_CODES.acquire);
-      return;
-    }
+    try { raw = await acquirePromise; } catch { if (!closed) await shutdown(ERROR_CODES.acquire); return; }
     if (closed) return;
-    if (!validLease(raw)) {
-      await fail(ERROR_CODES.lease);
-      return;
-    }
-
-    try {
-      const current = document.createElement('webview');
-      webview = current;
-      current.setAttribute('partition', raw.partition);
-      current.setAttribute('name', raw.lease);
-      current.setAttribute('src', `about:blank#${raw.lease}`);
-      current.setAttribute('allowpopups', '');
-      current.setAttribute(
-        'webpreferences',
-        'sandbox=yes,contextIsolation=yes,nodeIntegration=no,nodeIntegrationInWorker=no,nodeIntegrationInSubFrames=no',
-      );
-      Object.assign(current.style, {
-        border: '0',
-        display: 'flex',
-        height: '100%',
-        minHeight: '0',
-        minWidth: '0',
-        pointerEvents: visible ? 'auto' : 'none',
-        visibility: visible ? 'visible' : 'hidden',
-        width: '100%',
-      });
-      attachListeners(current, raw.lease);
-      container.appendChild(current);
-    } catch {
-      await fail(ERROR_CODES.open);
-    }
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw) || typeof raw.lease !== 'string' || raw.lease.length === 0 || typeof raw.partition !== 'string' || raw.partition.length === 0) return shutdown(ERROR_CODES.lease);
+    try { createWebview(raw); } catch { await shutdown(ERROR_CODES.open); }
   };
 
-  const start = () => {
-    if (startPromise) return startPromise;
-    if (closed) return closePromise ?? Promise.resolve();
-    startPromise = Promise.resolve().then(runStart);
-    return startPromise;
-  };
-
+  const start = () => startPromise ?? (closed ? closePromise ?? Promise.resolve() : startPromise = Promise.resolve().then(runStart));
   const setVisible = (value) => {
     visible = value === true;
-    if (!webview) return;
-    webview.style.visibility = visible ? 'visible' : 'hidden';
-    webview.style.pointerEvents = visible ? 'auto' : 'none';
-    if (!visible && typeof webview.blur === 'function') {
-      // Visibility changes do not depend on the guest focus implementation.
-      clean(() => webview.blur());
-    }
+    if (webview) Object.assign(webview.style, { visibility: visible ? 'visible' : 'hidden', pointerEvents: visible ? 'auto' : 'none' });
+    // Visibility changes do not depend on the guest focus implementation.
+    if (!visible && typeof webview?.blur === 'function') callSafely(() => webview.blur());
   };
-
-  const focus = () => {
-    if (!visible || closed || invalidated || !ready || !webview?.isConnected) return;
-    if (typeof webview.focus === 'function') webview.focus();
-  };
-
+  const focus = () => { if (visible && guestCurrent() && typeof webview.focus === 'function') webview.focus(); };
   const resize = () => {};
 
-  // A reply is trusted only when it comes from this guest's contentWindow, from the
-  // guest's own origin, for this request id, while the guest is still current.
-  const requestCwd = (target, requestId) => new Promise((resolve) => {
-    pendingCwd = { requestId, resolve, timer: undefined };
-    try {
-      pendingCwd.timer = timers.setTimeout(() => settleCwd(null), WORKSPACE_SHELL_CWD_TIMEOUT);
-    } catch {
-      abandonCwd();
-      return;
-    }
-    try {
-      target.postMessage({
-        type: WORKSPACE_SHELL_CWD_REQUEST,
-        version: WORKSPACE_SHELL_CWD_VERSION,
-        requestId,
-      }, channelOrigin);
-    } catch {
-      // A guest that cannot receive the request reports no value.
-      abandonCwd();
-    }
-  });
-
   const getWorkingDirectory = async () => {
-    const current = webview;
-    const lease = knownLease;
-    if (closed || invalidated || !ready || !lease || !current?.isConnected) return null;
-    if (pendingCwd) return null;
-    if (!channelOrigin || guestOriginNow() !== channelOrigin) return null;
-    const requestId = newRequestId(window);
-    if (!requestId) return null;
-    let target;
-    try {
-      target = current.contentWindow;
-    } catch {
-      return null;
-    }
+    const current = webview, lease = knownLease;
+    if (!guestCurrent() || !lease || pendingCwd || !channelOrigin || guestOriginNow() !== channelOrigin) return null;
+    const requestId = callSafely(() => window?.crypto?.randomUUID?.());
+    if (typeof requestId !== 'string' || !WORKSPACE_SHELL_CWD_REQUEST_ID.test(requestId)) return null;
+    const target = callSafely(() => current.contentWindow);
     if (!target || typeof target.postMessage !== 'function') return null;
-    const value = await requestCwd(target, requestId);
+    // A reply is trusted only when it comes from this guest's contentWindow, from the
+    // guest's own origin, for this request id, while the guest is still current.
+    const value = await new Promise((resolve) => {
+      pendingCwd = { requestId, resolve, timer: undefined };
+      try {
+        pendingCwd.timer = timers.setTimeout(() => settleCwd(null), CWD.timeout);
+        // A guest that cannot receive the request reports no value.
+        target.postMessage({ type: CWD.request, version: CWD.version, requestId }, channelOrigin);
+      } catch { settleCwd(null); }
+    });
     if (closed || invalidated || !ready || webview !== current || knownLease !== lease) return null;
-    if (guestOriginNow() !== channelOrigin) return null;
-    return validCwd(value);
+    return guestOriginNow() === channelOrigin ? validCwd(value) : null;
   };
 
   // Ask the guest to show one Session. The identifier is checked here and the
   // value is JSON-encoded into the call, so the Guest receives exactly one string.
   // The request is one-way: a stale request after navigation does nothing.
   const openSession = (sessionId) => {
-    const current = webview;
-    if (closed || invalidated || !ready || !current?.isConnected) return false;
-    if (typeof sessionId !== 'string' || !WORKSPACE_SHELL_SESSION_ID.test(sessionId)) return false;
+    if (!guestCurrent() || typeof sessionId !== 'string' || !WORKSPACE_SHELL_SESSION_ID.test(sessionId)) return false;
     let executing;
-    try {
-      executing = current.executeJavaScript(WORKSPACE_SHELL_OPEN_SESSION_GLOBAL + '(' + JSON.stringify(sessionId) + ')', false);
-    } catch {
-      return false;
-    }
+    try { executing = webview.executeJavaScript(WORKSPACE_SHELL_OPEN_SESSION_GLOBAL + '(' + JSON.stringify(sessionId) + ')', false); } catch { return false; }
     if (executing && typeof executing.catch === 'function') executing.catch(() => {});
     return true;
   };
@@ -2101,24 +945,13 @@ function createDesktopGuest({
   // return value is the outcome; an older Guest without the entry point rejects
   // the call, which reads as "unavailable" here.
   const restartHost = async (mode) => {
-    const current = webview;
-    const lease = knownLease;
-    if (closed || invalidated || !ready || !lease || !current?.isConnected) return { ok: false, code: 'HOST_RESTART_UNAVAILABLE' };
+    const current = webview, lease = knownLease;
+    if (!guestCurrent() || !lease) return unavailable();
     if (!WORKSPACE_SHELL_RESTART_MODES.has(mode)) return { ok: false, code: 'HOST_RESTART_INVALID_MODE' };
-    if (!channelOrigin || guestOriginNow() !== channelOrigin) return { ok: false, code: 'HOST_RESTART_UNAVAILABLE' };
-    let executing;
-    try {
-      executing = current.executeJavaScript(WORKSPACE_SHELL_RESTART_GLOBAL + '(' + JSON.stringify(mode) + ')', false);
-    } catch {
-      return { ok: false, code: 'HOST_RESTART_UNAVAILABLE' };
-    }
+    if (!channelOrigin || guestOriginNow() !== channelOrigin) return unavailable();
     let value;
-    try {
-      value = await executing;
-    } catch {
-      return { ok: false, code: 'HOST_RESTART_UNAVAILABLE' };
-    }
-    if (closed || invalidated || webview !== current || knownLease !== lease) return { ok: false, code: 'HOST_RESTART_UNAVAILABLE' };
+    try { value = await current.executeJavaScript(WORKSPACE_SHELL_RESTART_GLOBAL + '(' + JSON.stringify(mode) + ')', false); } catch { return unavailable(); }
+    if (closed || invalidated || webview !== current || knownLease !== lease) return unavailable();
     return restartOutcome(value);
   };
 
@@ -2133,423 +966,189 @@ const m9 = (() => {
 // Browser Guest for dsh web. An iframe is the whole isolation boundary: no Native
 // bridge, no Desktop profile, and no Node, download, or popup surface.
 const ERROR_CODES = {
-  container: 'BROWSER_GUEST_CONTAINER_UNAVAILABLE',
-  load: 'BROWSER_GUEST_LOAD_FAILED',
-  open: 'BROWSER_GUEST_OPEN_FAILED',
-  url: 'BROWSER_GUEST_INVALID_URL',
+  container: 'BROWSER_GUEST_CONTAINER_UNAVAILABLE', load: 'BROWSER_GUEST_LOAD_FAILED', open: 'BROWSER_GUEST_OPEN_FAILED', url: 'BROWSER_GUEST_INVALID_URL',
 };
-
-const CWD_REQUEST = 'workspace-shell-cwd-request';
-const CWD_RESPONSE = 'workspace-shell-cwd-response';
-const CWD_VERSION = 1;
-const CWD_TIMEOUT = 1000;
-const CWD_PARENT_ORIGIN = 'workspaceShellParentOrigin';
-const CWD_REQUEST_ID = /^[A-Za-z0-9_-]{16,128}$/;
-const NOTIFY_EVENT = 'workspace-shell-notification';
-const OPEN_SESSION_EVENT = 'workspace-shell-open-session';
-const RESTART_REQUEST = 'workspace-shell-host-restart-request';
-const RESTART_RESPONSE = 'workspace-shell-host-restart-response';
-const RESTART_VERSION = 1;
-const RESTART_TIMEOUT = 4000;
-const RESTART_MODES = new Set(['now', 'wait']);
-const CODE_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
-const NOTIFY_VERSION = 1;
-const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const ORIGIN_PATTERN = /^[a-z][a-z0-9+.-]{1,31}:\/\/[^\s/?#@]{1,255}$/;
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
-const SANDBOX = 'allow-scripts allow-same-origin allow-forms allow-modals';
-const MAX_CWD_LENGTH = 4096;
-
-function loopbackHttpUrl(value) {
+const CWD = { request: 'workspace-shell-cwd-request', response: 'workspace-shell-cwd-response', version: 1, timeout: 1000, parentOrigin: 'workspaceShellParentOrigin', requestId: /^[A-Za-z0-9_-]{16,128}$/, read: (data) => validCwd(data.cwd), timeoutValue: null };
+const RESTART = { request: 'workspace-shell-host-restart-request', response: 'workspace-shell-host-restart-response', version: 1, timeout: 4000, read: restartOutcome, timeoutValue: () => ({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' }) };
+const UNAVAILABLE = { ok: false, code: 'HOST_RESTART_UNAVAILABLE' };
+const NOTIFY = { type: 'workspace-shell-notification', version: 1, open: 'workspace-shell-open-session' };
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/, ORIGIN_PATTERN = /^[a-z][a-z0-9+.-]{1,31}:\/\/[^\s/?#@]{1,255}$/, CODE_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+const safe = (callback, value) => {
+  // Consumer callbacks cannot interrupt guest cleanup.
+  if (typeof callback === 'function') try { const result = callback(value); if (result?.then) Promise.resolve(result).catch(() => {}); return result; } catch {}
+};
+const loopbackHttpUrl = (value) => {
   if (typeof value !== 'string' || !URL.canParse(value)) return null;
-  const parsed = new URL(value);
-  if (parsed.protocol !== 'http:') return null;
-  if (parsed.username !== '' || parsed.password !== '') return null;
-  if (!LOOPBACK_HOSTS.has(parsed.hostname)) return null;
-  if (!parsed.port) return null;
-  return parsed;
-}
-
-function validOrigin(value) {
-  return typeof value === 'string' && ORIGIN_PATTERN.test(value);
-}
-
-function validCwd(value) {
-  if (typeof value !== 'string' || value.length > MAX_CWD_LENGTH || value.includes('\u0000')) return null;
-  return value.trim() ? value : null;
-}
-
+  const p = new URL(value);
+  return p.protocol === 'http:' && !p.username && !p.password && ['127.0.0.1', 'localhost', '[::1]'].includes(p.hostname) && p.port ? p : null;
+};
+const validOrigin = (value) => typeof value === 'string' && ORIGIN_PATTERN.test(value);
+const validCwd = (value) => typeof value === 'string' && value.length <= 4096 && !value.includes('\u0000') && value.trim() ? value : null;
 // The Guest answers with its own outcome. Anything else (an older Guest without
 // the entry point, a torn-down document) reads as "unavailable".
 function restartOutcome(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return { ok: false, code: 'HOST_RESTART_UNAVAILABLE' };
-  if (value.ok === true) return { ok: true };
-  const code = typeof value.code === 'string' && CODE_PATTERN.test(value.code) ? value.code : 'HOST_RESTART_UNAVAILABLE';
-  return { ok: false, code };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return { ...UNAVAILABLE };
+  return value.ok === true ? { ok: true } : { ok: false, code: typeof value.code === 'string' && CODE_PATTERN.test(value.code) ? value.code : 'HOST_RESTART_UNAVAILABLE' };
 }
+const requestId = (window) => {
+  const value = safe(() => window?.crypto?.randomUUID?.());
+  return typeof value === 'string' && CWD.requestId.test(value) ? value : null;
+};
+const ownOriginOf = (parentOrigin, window) => {
+  const origin = validOrigin(parentOrigin) ? parentOrigin : safe(() => window?.location?.origin);
+  return validOrigin(origin) ? origin : null;
+};
 
-function requestId(window) {
-  try {
-    const value = window?.crypto?.randomUUID?.();
-    return typeof value === 'string' && CWD_REQUEST_ID.test(value) ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-function ownOriginOf(parentOrigin, window) {
-  if (validOrigin(parentOrigin)) return parentOrigin;
-  try {
-    return validOrigin(window?.location?.origin) ? window.location.origin : null;
-  } catch {
-    return null;
-  }
-}
-
-function createBrowserGuest({
-  document,
-  window,
-  container,
-  url,
-  signal,
-  onReady,
-  onError,
-  onGuestEvent,
-  parentOrigin,
-}) {
+function createBrowserGuest({ document, window, container, url, signal, onReady, onError, onGuestEvent, parentOrigin }) {
   const timers = window ?? globalThis;
   const target = loopbackHttpUrl(url);
   const ownOrigin = ownOriginOf(parentOrigin, window);
-  let closed = false;
-  let invalidated = false;
-  let visible = true;
-  let ready = false;
-  let started = null;
-  let disposed = null;
-  let frame = null;
-  let loadListener = null;
-  let errorListener = null;
-  let messageAttached = false;
-  const requests = { cwd: null, restart: null };
+  const state = { closed: false, ready: false, visible: true, attached: false };
+  let started = null, disposed = null, frame = null;
+  const requests = new Map();
 
-  const callSafely = (callback) => {
-    if (typeof callback !== 'function') return;
-    try {
-      const result = callback();
-      if (result && typeof result.then === 'function') Promise.resolve(result).catch(() => {});
-    } catch {
-      // Consumer callbacks cannot interrupt guest cleanup.
-    }
-  };
-  const clean = (callback) => {
-    try {
-      return callback();
-    } catch {}
-  };
-  const reportError = (code) => callSafely(() => onError?.({ code }));
-
-  const frameUrl = (() => {
-    if (!target || !ownOrigin) return null;
-    const value = new URL(target.href);
-    value.searchParams.set(CWD_PARENT_ORIGIN, ownOrigin);
-    return value.href;
-  })();
-
+  const frameUrl = target && ownOrigin ? new URL(target.href) : null;
+  if (frameUrl) frameUrl.searchParams.set(CWD.parentOrigin, ownOrigin);
+  const frameSrc = frameUrl?.href ?? null;
+  const frameMatches = () => safe(() => frame?.src === frameSrc) === true;
+  const sameOrigin = () => !state.closed && state.ready && Boolean(frame?.isConnected) && frameMatches();
   const settleReq = (key, value) => {
-    const current = requests[key];
+    const current = requests.get(key);
     if (!current) return;
-    requests[key] = null;
-    try {
-      timers.clearTimeout(current.timer);
-    } catch {
-      // A dead timer must still settle the pending request.
-    }
+    requests.delete(key);
+    // A dead timer must still settle the pending request.
+    safe(() => timers.clearTimeout(current.timer));
     current.resolve(value);
   };
-
-  const currentFrameUrl = () => {
-    try {
-      const value = frame?.src;
-      if (typeof value !== 'string' || !URL.canParse(value)) return null;
-      return value;
-    } catch {
-      return null;
-    }
-  };
-
-  const sameOrigin = () => {
-    if (!frame || !frame.isConnected || closed || invalidated || !ready) return false;
-    if (currentFrameUrl() !== frameUrl) return false;
-    return true;
+  const attachChannel = () => {
+    if (state.attached) return;
+    try { window?.addEventListener?.('message', onChannelMessage); state.attached = true; } catch { state.attached = false; }
   };
 
   // One channel carries cwd replies and unsolicited guest events. The framed document
   // must still be the assigned URL; a later navigation is caught by the origin gate.
-  const onChannelMessage = (event) => {
-    try {
-      if (!sameOrigin()) return;
-      const source = frame?.contentWindow;
-      if (!source || event.source !== source) return;
-      if (event.origin !== target.origin) return;
-      const data = event?.data;
-      if (!data || typeof data !== 'object' || Array.isArray(data)) return;
-      if (data.type === NOTIFY_EVENT) {
-        if (data.version !== NOTIFY_VERSION) return;
-        callSafely(() => onGuestEvent?.(data));
-        return;
-      }
-      const restart = requests.restart;
-      if (restart) {
-        if (data.type !== RESTART_RESPONSE || data.version !== RESTART_VERSION) return;
-        if (data.requestId !== restart.requestId) return;
-        settleReq('restart', restartOutcome(data));
-        return;
-      }
-      const current = requests.cwd;
-      if (!current) return;
-      if (data.type !== CWD_RESPONSE || data.version !== CWD_VERSION) return;
-      if (data.requestId !== current.requestId) return;
-      settleReq('cwd', validCwd(data.cwd));
-    } catch {
-      // Cross-origin access revocation and malformed events both mean "no value".
-    }
-  };
+  // Cross-origin access revocation and malformed events both mean "no value".
+  const onChannelMessage = (event) => safe(() => {
+    if (!sameOrigin()) return;
+    const source = frame?.contentWindow;
+    if (!source || event.source !== source || event.origin !== target.origin) return;
+    const data = event?.data;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+    if (data.type === NOTIFY.type) return data.version === NOTIFY.version && safe(onGuestEvent, data);
+    const key = requests.has('restart') ? 'restart' : 'cwd', protocol = key === 'restart' ? RESTART : CWD;
+    const current = requests.get(key);
+    if (current && data.type === protocol.response && data.version === protocol.version && data.requestId === current.requestId) settleReq(key, protocol.read(data));
+  });
 
-  const attachChannel = () => {
-    if (messageAttached) return;
-    try {
-      window?.addEventListener?.('message', onChannelMessage);
-      messageAttached = true;
-    } catch {
-      messageAttached = false;
-    }
-  };
-
-  const detachChannel = () => {
-    settleReq('cwd', null);
-    settleReq('restart', { ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-    if (!messageAttached) return;
-    messageAttached = false;
-    // Cleanup continues with the iframe.
-    clean(() => window?.removeEventListener?.('message', onChannelMessage));
-  };
-
-  const removeFrame = () => {
-    detachChannel();
-    // Abort removal is best effort.
-    clean(() => signal?.removeEventListener?.('abort', onAbort));
-    const current = frame;
-    const attachedLoad = loadListener;
-    const attachedError = errorListener;
-    if (current && attachedLoad) {
-      // Removal continues regardless of a stale listener.
-      clean(() => current.removeEventListener('load', attachedLoad));
-    }
-    if (current && attachedError) {
-      // Removal continues regardless of a stale listener.
-      clean(() => current.removeEventListener('error', attachedError));
-    }
-    frame = null;
-    loadListener = null;
-    errorListener = null;
-    ready = false;
-    if (!current) return;
-    // The detached document is already gone.
-    clean(() => {
-      if (typeof current.remove === 'function') current.remove();
-      else current.parentNode?.removeChild(current);
-    });
-  };
-
-  const dispose = () => {
+  const dispose = (code) => {
     if (disposed) return disposed;
-    closed = true;
-    invalidated = true;
-    ready = false;
-    // Nothing depends on a successful DOM removal here.
-    clean(removeFrame);
+    if (code !== undefined) { if (state.closed) return; state.closed = true; safe(onError, { code }); if (disposed) return disposed; }
+    state.closed = true, state.ready = false;
+    settleReq('cwd', null);
+    settleReq('restart', { ...UNAVAILABLE });
+    // Cleanup continues with the iframe.
+    if (state.attached) { state.attached = false; safe(() => window?.removeEventListener?.('message', onChannelMessage)); }
+    // Abort removal is best effort.
+    safe(() => signal?.removeEventListener?.('abort', onAbort));
+    const current = frame;
+    frame = null;
+    state.ready = false;
+    if (current) {
+      // Nothing depends on a successful DOM removal here.
+      // Removal continues regardless of a stale listener.
+      safe(() => current.removeEventListener('load', onLoad));
+      // Removal continues regardless of a stale listener.
+      safe(() => current.removeEventListener('error', onFrameError));
+      // The detached document is already gone.
+      safe(() => typeof current.remove === 'function' ? current.remove() : current.parentNode?.removeChild(current));
+    }
     disposed = Promise.resolve();
     return disposed;
   };
 
-  const fail = (code) => {
-    if (closed) return;
-    invalidated = true;
-    reportError(code);
-    void dispose();
-  };
-
   // Ready only when the framed document is still the workspace URL we assigned. A later
   // navigation cannot be inspected, so replies are instead gated on event.origin.
-  const onLoad = () => {
-    if (closed || invalidated || !frame || ready) return;
-    if (currentFrameUrl() !== frameUrl) return;
-    ready = true;
-    callSafely(() => onReady?.());
-  };
-
-  const onAbort = () => {
-    void dispose();
-  };
-
+  const onLoad = () => { if (!state.closed && frame && !state.ready && frameMatches()) { state.ready = true; safe(onReady); } };
+  const onFrameError = () => dispose(ERROR_CODES.load);
+  const onAbort = () => { void dispose(); };
   const create = () => {
-    if (closed) return;
-    if (signal?.aborted) {
-      void dispose();
-      return;
-    }
-    if (!frameUrl) {
-      fail(ERROR_CODES.url);
-      return;
-    }
-    if (!container || typeof container.appendChild !== 'function') {
-      fail(ERROR_CODES.container);
-      return;
-    }
+    if (state.closed) return;
+    if (signal?.aborted) { void dispose(); return; }
+    if (!frameSrc || !container || typeof container.appendChild !== 'function') return dispose(!frameSrc ? ERROR_CODES.url : ERROR_CODES.container);
     try {
       const current = document.createElement('iframe');
-      current.setAttribute('sandbox', SANDBOX);
+      current.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-modals');
       // Cross-origin frames need an explicit Permissions Policy delegation for
       // the Clipboard API; without it every copy action in the Guest fails.
       current.setAttribute('allow', 'clipboard-write; clipboard-read');
       current.setAttribute('referrerpolicy', 'no-referrer');
       Object.assign(current.style, {
-        border: '0',
-        display: 'block',
-        height: '100%',
-        minHeight: '0',
-        minWidth: '0',
-        pointerEvents: visible ? 'auto' : 'none',
-        visibility: visible ? 'visible' : 'hidden',
-        width: '100%',
+        border: '0', display: 'block', height: '100%', minHeight: '0', minWidth: '0',
+        pointerEvents: state.visible ? 'auto' : 'none', visibility: state.visible ? 'visible' : 'hidden', width: '100%',
       });
-      loadListener = () => onLoad();
-      errorListener = () => fail(ERROR_CODES.load);
-      current.addEventListener('load', loadListener);
-      current.addEventListener('error', errorListener);
       frame = current;
+      current.addEventListener('load', onLoad);
+      current.addEventListener('error', onFrameError);
       container.appendChild(current);
       attachChannel();
-      current.src = frameUrl;
+      current.src = frameSrc;
       signal?.addEventListener?.('abort', onAbort, { once: true });
-    } catch {
-      fail(ERROR_CODES.open);
-    }
+    } catch { dispose(ERROR_CODES.open); }
   };
-
-  const start = () => {
-    if (started) return started;
-    started = Promise.resolve().then(create);
-    return started;
-  };
-
+  const start = () => started ??= Promise.resolve().then(create);
   const setVisible = (value) => {
-    visible = value === true;
-    if (!frame) return;
-    frame.style.visibility = visible ? 'visible' : 'hidden';
-    frame.style.pointerEvents = visible ? 'auto' : 'none';
+    state.visible = value === true;
+    if (frame) Object.assign(frame.style, { visibility: state.visible ? 'visible' : 'hidden', pointerEvents: state.visible ? 'auto' : 'none' });
   };
-
   const focus = () => {
-    if (!visible || closed || invalidated || !ready || !frame?.isConnected) return;
+    if (!state.visible || state.closed || !state.ready || !frame?.isConnected) return;
     // Focus is best effort; a cross-origin document refuses it.
-    clean(() => frame.focus?.());
+    safe(() => frame.focus?.());
   };
 
   // CSS sizing owns the frame; there is no separate resize channel.
   const resize = () => {};
-
-  const ask = (key, requestIdValue, timeout, timeoutValue, send) => new Promise((resolve) => {
-    requests[key] = { requestId: requestIdValue, resolve, timer: undefined };
+  const post = (source, message) => { try { source.postMessage(message, target.origin); return true; } catch { return false; } };
+  const guestWindow = (current = frame) => safe(() => {
+    const source = current?.contentWindow;
+    return source && typeof source.postMessage === 'function' ? source : null;
+  }) ?? null;
+  const ask = (key, requestIdValue, source, message) => new Promise((resolve) => {
+    const spec = key === 'restart' ? RESTART : CWD;
+    const timeout = typeof spec.timeoutValue === 'function' ? spec.timeoutValue() : spec.timeoutValue;
+    const entry = { requestId: requestIdValue, resolve, timer: null };
+    requests.set(key, entry);
     try {
-      requests[key].timer = timers.setTimeout(() => settleReq(key, timeoutValue), timeout);
-    } catch {
-      settleReq(key, timeoutValue);
-      return;
-    }
-    attachChannel();
-    try {
-      send();
-    } catch {
-      settleReq(key, timeoutValue);
-    }
+      entry.timer = timers.setTimeout(() => settleReq(key, timeout), spec.timeout);
+      attachChannel();
+      if (!post(source, message)) settleReq(key, timeout);
+    } catch { settleReq(key, timeout); }
   });
-
   const getWorkingDirectory = async () => {
     const current = frame;
-    if (!sameOrigin() || !target) return null;
-    if (requests.cwd) return null;
-    const id = requestId(window);
-    if (!id) return null;
-    let source;
-    try {
-      source = current.contentWindow;
-    } catch {
-      return null;
-    }
-    if (!source || typeof source.postMessage !== 'function') return null;
-    const value = await ask('cwd', id, CWD_TIMEOUT, null, () => {
-      source.postMessage({
-        type: CWD_REQUEST,
-        version: CWD_VERSION,
-        requestId: id,
-      }, target.origin);
-    });
-    if (closed || invalidated || frame !== current) return null;
-    if (!sameOrigin()) return null;
+    if (!sameOrigin() || requests.has('cwd')) return null;
+    const id = requestId(window), source = id && guestWindow(current);
+    const value = source ? await ask('cwd', id, source, { type: CWD.request, version: CWD.version, requestId: id }) : null;
+    if (state.closed || frame !== current || !sameOrigin()) return null;
     return validCwd(value);
   };
 
   // Ask the guest to show one Session; the receiving page verifies the parent origin.
   const openSession = (sessionId) => {
-    const current = frame;
-    if (!sameOrigin() || !target) return false;
-    if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return false;
-    const id = requestId(window);
-    if (!id) return false;
-    let source;
-    try {
-      source = current.contentWindow;
-    } catch {
-      return false;
-    }
-    if (!source || typeof source.postMessage !== 'function') return false;
-    try {
-      source.postMessage({
-        type: OPEN_SESSION_EVENT,
-        version: NOTIFY_VERSION,
-        requestId: id,
-        sessionId,
-      }, target.origin);
-      return true;
-    } catch {
-      return false;
-    }
+    if (!sameOrigin() || typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return false;
+    const id = requestId(window), source = id && guestWindow();
+    return Boolean(source) && post(source, { type: NOTIFY.open, version: NOTIFY.version, requestId: id, sessionId });
   };
 
   // Restart runs inside the framed Guest: only that document can call the
   // Host's own restart route, and it reloads itself once the Host is back.
-  const restartHost = (mode) => {
-    if (!sameOrigin() || !target) return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-    if (!RESTART_MODES.has(mode)) return Promise.resolve({ ok: false, code: 'HOST_RESTART_INVALID_MODE' });
-    if (requests.restart) return Promise.resolve({ ok: false, code: 'HOST_RESTART_IN_PROGRESS' });
-    const id = requestId(window);
-    if (!id) return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-    let source;
-    try {
-      source = frame.contentWindow;
-    } catch {
-      return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-    }
-    if (!source || typeof source.postMessage !== 'function') return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-    return ask('restart', id, RESTART_TIMEOUT, { ok: false, code: 'HOST_RESTART_UNAVAILABLE' }, () => {
-      source.postMessage({
-        type: RESTART_REQUEST,
-        version: RESTART_VERSION,
-        requestId: id,
-        mode,
-      }, target.origin);
-    });
+  const restartHost = async (mode) => {
+    if (!sameOrigin()) return { ...UNAVAILABLE };
+    if (!new Set(['now', 'wait']).has(mode)) return { ok: false, code: 'HOST_RESTART_INVALID_MODE' };
+    if (requests.has('restart')) return { ok: false, code: 'HOST_RESTART_IN_PROGRESS' };
+    const id = requestId(window), source = id && guestWindow();
+    if (!source) return { ...UNAVAILABLE };
+    return ask('restart', id, source, { type: RESTART.request, version: RESTART.version, requestId: id, mode });
   };
 
   return { start, setVisible, focus, resize, getWorkingDirectory, openSession, restartHost, dispose };
@@ -2563,136 +1162,61 @@ const m10 = (() => {
 // Parent owns Host RPC and runtime identity; the iframe receives only terminal messages.
 function createTuiProvider({ document, window, api, ownerId, locale = 'zh' }) {
   if (typeof api !== 'function' || typeof ownerId !== 'string' || !ownerId) throw new TypeError('Invalid TUI provider options');
-  const origin = window.location.protocol === 'dsh-app:'
-    ? window.location.protocol + '//' + window.location.host : window.location.origin;
+  const origin = window.location.protocol === 'dsh-app:' ? window.location.protocol + '//' + window.location.host : window.location.origin;
   if (!origin || origin === 'null') throw new TypeError('A same-origin terminal document is required');
   const ignore = () => {};
-  const safely = (fn) => {
-    try {
-      const result = fn();
-      if (result && typeof result.then === 'function') Promise.resolve(result).catch(ignore);
-      return result;
-    } catch {}
-  };
-  const dimensions = (value) => value && Number.isInteger(value.cols) && value.cols > 0 && value.cols <= 1000
-    && Number.isInteger(value.rows) && value.rows > 0 && value.rows <= 500
-    ? { cols: value.cols, rows: value.rows } : null;
+  const safely = (fn) => { try { const result = fn(); if (result && typeof result.then === 'function') Promise.resolve(result).catch(ignore); return result; } catch {} };
+  const dimensions = (value) => value && Number.isInteger(value.cols) && value.cols > 0 && value.cols <= 1000 && Number.isInteger(value.rows) && value.rows > 0 && value.rows <= 500 ? { cols: value.cols, rows: value.rows } : null;
   const sameSize = (a, b) => a && b && a.cols === b.cols && a.rows === b.rows;
   const startupCode = (cause) => {
-    const code = typeof cause === 'string' ? cause : cause?.code;
-    return [
-      'TUI_PROFILE_CONFLICT', 'PROFILE_HOST_CONFLICT', 'TUI_NOT_INSTALLED', 'VERSION_MISMATCH',
-      'TUI_CONFIRM_REQUIRED', 'TUI_INVALID_SPEC', 'TUI_OPEN_FAILED', 'OPERATION_CANCELLED',
-    ].includes(code) ? code : 'TUI_OPEN_FAILED';
-  };
+    const code = typeof cause === 'string' ? cause : cause?.code; return ['TUI_PROFILE_CONFLICT', 'PROFILE_HOST_CONFLICT', 'TUI_NOT_INSTALLED', 'VERSION_MISMATCH', 'TUI_CONFIRM_REQUIRED', 'TUI_INVALID_SPEC', 'TUI_OPEN_FAILED', 'OPERATION_CANCELLED'].includes(code) ? code : 'TUI_OPEN_FAILED'; };
   function* splitInput(data) {
-    let part = '';
-    let bytes = 0;
+    let part = '', bytes = 0;
     for (const character of data) {
-      const point = character.codePointAt(0);
-      const size = point <= 127 ? 1 : point <= 2047 ? 2 : point <= 65535 ? 3 : 4;
+      const point = character.codePointAt(0), size = point <= 127 ? 1 : point <= 2047 ? 2 : point <= 65535 ? 3 : 4;
       if (bytes + size > 65536) { yield part; part = ''; bytes = 0; }
-      part += character;
-      bytes += size;
+      part += character; bytes += size;
     }
-    if (part) yield part;
-  }
+    if (part) yield part; }
 
-  return Object.freeze({
-    open(spec, { container, signal, onReady, onError, onExit }) {
+  return Object.freeze({ open(spec, { container, signal, onReady, onError, onExit }) {
       if (spec?.confirmIndependentHost !== true) throw Object.assign(new Error('TUI_CONFIRM_REQUIRED'), { code: 'TUI_CONFIRM_REQUIRED' });
       if (typeof spec.profileId !== 'string' || !spec.profileId || !container) throw Object.assign(new Error('TUI_INVALID_SPEC'), { code: 'TUI_INVALID_SPEC' });
       const cancellation = new (window.AbortController || AbortController)();
       const iframe = document.createElement('iframe');
-      let port;
-      let transferredPort;
-      let connected = false;
-      let closed = false;
-      let visible = true;
-      let started = false;
-      let ready = false;
-      let running = false;
-      let ended = false;
-      let exitNotified = false;
-      let runtimeId;
-      let startup = Promise.resolve();
-      let disposal;
-      let timer;
-      let reading = false;
-      let awaitingAck;
-      let cursor = 0;
-      let outputId = 0;
-      let desiredSize;
-      let appliedSize;
-      let resizing = false;
-      let writing = false;
-      const inputQueue = [];
-      const stops = new Map();
-      const stop = (id) => {
-        if (!stops.has(id)) stops.set(id, Promise.resolve().then(() => api('/runtime/stop', { runtimeId: id, ownerId })).catch(ignore));
-        return stops.get(id);
-      };
-      const clearTimer = () => {
-        if (timer !== undefined) safely(() => window.clearTimeout(timer));
-        timer = undefined;
-      };
+      let port, transferredPort, runtimeId, disposal, timer, awaitingAck, desiredSize, appliedSize;
+      let connected = false, closed = false, visible = true, started = false, ready = false, running = false;
+      let ended = false, exitNotified = false, reading = false, resizing = false, writing = false, cursor = 0, outputId = 0, startup = Promise.resolve();
+      const inputQueue = [], stops = new Map();
+      const stop = (id) => stops.get(id) ?? stops.set(id, Promise.resolve().then(() => api('/runtime/stop', { runtimeId: id, ownerId })).catch(ignore)).get(id);
+      const clearTimer = () => { if (timer !== undefined) safely(() => window.clearTimeout(timer)); timer = undefined; };
+      const release = [
+        () => cancellation.abort(), () => signal?.removeEventListener('abort', dispose), () => iframe.removeEventListener('load', load),
+        () => port?.postMessage({ type: 'dispose' }), () => { if (port) port.onmessage = null; }, () => port?.close(),
+        () => transferredPort?.close(), () => iframe.remove(), () => { if (iframe.parentNode) iframe.parentNode.removeChild(iframe); },
+      ];
       const dispose = () => {
-        if (disposal) return disposal;
-        let done;
-        disposal = new Promise((resolve) => { done = resolve; });
-        closed = true;
-        running = false;
-        inputQueue.length = 0;
-        awaitingAck = undefined;
-        clearTimer();
-        safely(() => cancellation.abort());
-        safely(() => signal?.removeEventListener('abort', dispose));
-        safely(() => iframe.removeEventListener('load', load));
-        safely(() => port?.postMessage({ type: 'dispose' }));
-        safely(() => { if (port) port.onmessage = null; });
-        safely(() => port?.close());
-        safely(() => transferredPort?.close());
-        safely(() => iframe.remove());
-        safely(() => { if (iframe.parentNode) iframe.parentNode.removeChild(iframe); });
+        if (disposal) return disposal; let done; disposal = new Promise((resolve) => { done = resolve; });
+        closed = true; running = false; inputQueue.length = 0; awaitingAck = undefined; clearTimer();
+        release.forEach(safely);
         // Startup may ignore cancellation and return an ID after the surface has gone away.
         Promise.resolve(startup).catch(ignore).then(() => runtimeId ? stop(runtimeId) : undefined).then(done, done);
-        return disposal;
-      };
-      const fail = (code) => {
-        if (closed) return;
-        dispose();
-        safely(() => onError?.(code));
-      };
+        return disposal; };
+      const fail = (code) => { if (closed) return; dispose(); safely(() => onError?.(code)); };
       const send = (message) => {
         if (closed || !port) return false;
-        try { port.postMessage(message); return true; } catch { fail('TUI_CHANNEL_FAILED'); return false; }
-      };
-      const scheduleRead = () => {
-        clearTimer();
-        if (!closed && running && !awaitingAck) timer = window.setTimeout(() => { timer = undefined; read(); }, visible ? 80 : 500);
-      };
+        try { port.postMessage(message); return true; } catch { fail('TUI_CHANNEL_FAILED'); return false; } };
+      const scheduleRead = () => { clearTimer(); if (!closed && running && !awaitingAck) timer = window.setTimeout(() => { timer = undefined; read(); }, visible ? 80 : 500); };
       const finishBatch = (message) => {
         if (closed || !awaitingAck || message.id !== awaitingAck.id) return;
-        const batch = awaitingAck;
-        awaitingAck = undefined;
-        cursor = batch.nextSeq;
+        const batch = awaitingAck; awaitingAck = undefined; cursor = batch.nextSeq;
         if (batch.phase === 'exited' || batch.phase === 'error') {
-          ended = true;
-          running = false;
-          inputQueue.length = 0;
+          ended = true; running = false; inputQueue.length = 0;
           send({ type: 'exit', phase: batch.phase, ...(Number.isInteger(batch.exit?.exitCode) ? { code: batch.exit.exitCode } : {}) });
         }
-        if (!ready) {
-          ready = true;
-          send({ type: 'ready' });
-          if (!closed) safely(() => onReady?.());
-        }
-        if (!closed && !exitNotified && batch.phase === 'exited' && batch.exit?.exitCode === 0) {
-          exitNotified = true;
-          safely(() => onExit?.());
-        }
-        scheduleRead();
-      };
+        if (!ready) { ready = true; send({ type: 'ready' }); if (!closed) safely(() => onReady?.()); }
+        if (!closed && !exitNotified && batch.phase === 'exited' && batch.exit?.exitCode === 0) { exitNotified = true; safely(() => onExit?.()); }
+        scheduleRead(); };
       const read = async () => {
         if (closed || !running || reading || awaitingAck) return;
         reading = true;
@@ -2700,20 +1224,16 @@ function createTuiProvider({ document, window, api, ownerId, locale = 'zh' }) {
           const result = await api('/terminal/read', { runtimeId, ownerId, afterSeq: cursor }, cancellation.signal);
           if (closed) return;
           if (!Array.isArray(result?.chunks) || result.chunks.length > 65536 || !Number.isSafeInteger(result.nextSeq) || result.nextSeq < cursor) throw new Error('Invalid output');
-          let previous = cursor;
-          let data = '';
+          let previous = cursor, data = '';
           for (const chunk of result.chunks) {
             if (!Number.isSafeInteger(chunk.seq) || chunk.seq <= previous || chunk.seq > result.nextSeq || typeof chunk.data !== 'string') throw new Error('Invalid output');
-            previous = chunk.seq;
-            data += chunk.data;
+            previous = chunk.seq; data += chunk.data;
           }
           if (new TextEncoder().encode(data).byteLength > 1048576) throw new Error('Output exceeds ring capacity');
           awaitingAck = { id: ++outputId, nextSeq: result.nextSeq, phase: result.phase, exit: result.exit };
           if (result.loss === true) send({ type: 'loss' });
           send({ type: 'output', id: outputId, data });
-        } catch { if (!closed) fail('TUI_READ_FAILED'); }
-        finally { reading = false; }
-      };
+        } catch { if (!closed) fail('TUI_READ_FAILED'); } finally { reading = false; } };
       const resizeRuntime = async () => {
         if (resizing) return;
         resizing = true;
@@ -2723,9 +1243,7 @@ function createTuiProvider({ document, window, api, ownerId, locale = 'zh' }) {
             await api('/terminal/resize', { runtimeId, ownerId, ...size }, cancellation.signal);
             appliedSize = size;
           }
-        } catch { if (!closed) fail('TUI_RESIZE_FAILED'); }
-        finally { resizing = false; }
-      };
+        } catch { if (!closed) fail('TUI_RESIZE_FAILED'); } finally { resizing = false; } };
       const write = async () => {
         if (writing) return;
         writing = true;
@@ -2734,56 +1252,41 @@ function createTuiProvider({ document, window, api, ownerId, locale = 'zh' }) {
             const data = inputQueue.shift();
             await api('/terminal/write', { runtimeId, ownerId, data }, cancellation.signal);
           }
-        } catch { if (!closed) fail('TUI_WRITE_FAILED'); }
-        finally { writing = false; }
-      };
+        } catch { if (!closed) fail('TUI_WRITE_FAILED'); } finally { writing = false; } };
       const begin = (size) => {
         if (closed || started) return;
-        started = true;
-        desiredSize = size;
-        appliedSize = size;
+        started = true; desiredSize = size; appliedSize = size;
         startup = Promise.resolve().then(async () => {
           if (closed) return;
           // The launcher may supply a parsed, bounded command string. It travels as a
           // single opaque field; the Host parses it into argv and never uses a shell.
-          const command = typeof spec.command === 'string' && spec.command.trim().length > 0 && spec.command.length <= 4096
-            && !/[\0\r\n]/u.test(spec.command) ? spec.command : undefined;
+          const command = typeof spec.command === 'string' && spec.command.trim().length > 0 && spec.command.length <= 4096 && !/[\0\r\n]/u.test(spec.command) ? spec.command : undefined;
           const result = await api('/tui/open', { profileId: spec.profileId, ownerId, cwd: spec.cwd, ...size, confirmIndependentHost: true, ...(command ? { command } : {}) }, cancellation.signal);
           if (typeof result?.runtimeId !== 'string' || !result.runtimeId) throw new Error('Invalid runtime');
           runtimeId = result.runtimeId;
           if (closed) { await stop(runtimeId); return; }
-          running = true;
-          resizeRuntime();
-          read();
-        }).catch((cause) => { if (!closed) fail(startupCode(cause)); });
-      };
+          running = true; resizeRuntime(); read();
+        }).catch((cause) => { if (!closed) fail(startupCode(cause)); }); };
+      const onMessage = {
+        ready(message) { const size = dimensions(message); if (size) begin(size); },
+        ack: finishBatch,
+        input(message) { if (ready && running && visible && typeof message.data === 'string') { for (const part of splitInput(message.data)) inputQueue.push(part); write(); } },
+        resize(message) { if (!visible) return; const size = dimensions(message); if (size) { desiredSize = size; resizeRuntime(); } },
+        error() { fail('TUI_DOCUMENT_FAILED'); } };
       const receive = (event) => {
         if (closed || !event.data || typeof event.data !== 'object') return;
         const message = event.data;
-        if (message.type === 'ready') { const size = dimensions(message); if (size) begin(size); }
-        else if (message.type === 'ack') finishBatch(message);
-        else if (message.type === 'input' && ready && running && visible && typeof message.data === 'string') {
-          for (const part of splitInput(message.data)) inputQueue.push(part);
-          write();
-        } else if (message.type === 'resize' && visible) {
-          const size = dimensions(message);
-          if (size) { desiredSize = size; resizeRuntime(); }
-        } else if (message.type === 'error') fail('TUI_DOCUMENT_FAILED');
-      };
+        if (typeof message.type === 'string' && Object.hasOwn(onMessage, message.type)) onMessage[message.type](message); };
       const load = () => {
         if (closed || connected) return;
         connected = true;
         try {
           const channel = new window.MessageChannel();
-          port = channel.port1;
-          transferredPort = channel.port2;
-          port.onmessage = receive;
-          port.start();
+          port = channel.port1; transferredPort = channel.port2; port.onmessage = receive; port.start();
           iframe.contentWindow.postMessage({ type: 'workspace-shell-terminal-init', version: 1, locale: locale === 'en' ? 'en' : 'zh' }, origin, [transferredPort]);
           transferredPort = undefined; // Ownership moved to the child document.
           send({ type: 'visible', value: visible });
-        } catch { fail('TUI_DOCUMENT_FAILED'); }
-      };
+        } catch { fail('TUI_DOCUMENT_FAILED'); } };
       const handle = Object.freeze({
         dispose,
         setVisible(value) {
@@ -2796,21 +1299,16 @@ function createTuiProvider({ document, window, api, ownerId, locale = 'zh' }) {
           if (ready && !reading && !awaitingAck) scheduleRead();
         },
         focus() { if (!closed && visible && ready && !ended) send({ type: 'focus' }); },
-        resize() { if (!closed && visible) send({ type: 'resize' }); },
-      });
+        resize() { if (!closed && visible) send({ type: 'resize' }); } });
       try {
-        iframe.src = '/api/workspace-shell/terminal';
-        iframe.title = locale === 'en' ? 'Terminal' : '终端';
+        Object.assign(iframe, { src: '/api/workspace-shell/terminal', title: locale === 'en' ? 'Terminal' : '终端' });
         iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');
-        Object.assign(iframe.style, { width: '100%', height: '100%', border: '0', display: 'block' });
-        iframe.addEventListener('load', load);
+        Object.assign(iframe.style, { width: '100%', height: '100%', border: '0', display: 'block' }); iframe.addEventListener('load', load);
         signal?.addEventListener('abort', dispose, { once: true });
-        if (signal?.aborted) dispose();
-        else container.appendChild(iframe);
+        if (signal?.aborted) dispose(); else container.appendChild(iframe);
       } catch { fail('TUI_DOCUMENT_FAILED'); }
       // Return the surface handle immediately, while real readiness remains callback-driven.
-      return handle;
-    },
+      return handle; },
   });
 }
 
@@ -2824,1113 +1322,513 @@ const m11 = (() => {
 // can be concatenated by the Shell build without extra runtime dependencies.
 // All colors come from official --dsw-* tokens or from the component's own
 // --ct-* variables derived from those tokens; theme changes need no rebuild.
-
-const DEFAULT_LABELS = Object.freeze({
-  tablist: '工作区页签',
-  newTab: '新建工作区',
-  close: '关闭页签',
-  edit: '编辑页签名称与彩色标记',
-  tabMenu: '页签菜单',
-  connected: '已连接',
-  disconnected: '未连接',
-  moved: '已移动：',
-  restored: '已恢复页签顺序',
-});
+const DEFAULT_LABELS = { tablist: '工作区页签', newTab: '新建工作区', close: '关闭页签', edit: '编辑页签名称与彩色标记',
+  tabMenu: '页签菜单', connected: '已连接', disconnected: '未连接', moved: '已移动：', restored: '已恢复页签顺序' };
+const isText = (value) => typeof value === 'string' && value !== '';
+const attempt = (run, fallback = null) => { try { return run(); } catch { return fallback; } };
 
 // A press becomes a drag once it travels this far on either axis.
 const DRAG_THRESHOLD = 4;
 // Auto-scroll starts inside this distance from the strip viewport edges.
-const EDGE_ZONE = 32;
-const EDGE_STEP = 16;
+const EDGE_ZONE = 32, EDGE_STEP = 16;
 // Reorder transition: long enough to read as motion, short enough to stay out
 // of the way of the next midpoint crossing.
-const FLIP_DURATION = 140;
-const FLIP_EASING = 'cubic-bezier(.2,0,0,1)';
+const FLIP_DURATION = 140, FLIP_EASING = 'cubic-bezier(.2,0,0,1)';
 // The floating copy tilts with horizontal travel, capped so it stays readable.
-const GHOST_TILT_MAX = 2;
-const GHOST_TILT_DISTANCE = 60;
+const GHOST_TILT_MAX = 2, GHOST_TILT_DISTANCE = 60;
+const CONTROL_TAGS = new Set(['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION']);
+const TAB_MARKERS = ['data-chrome-tab-close', 'data-chrome-tab-add', 'data-chrome-tab-edit'];
+const MENU_KEYS = ['Escape', 'ArrowDown', 'ArrowUp', 'Home', 'End', 'Enter', ' '];
 
 // Animation handles are optional; cancellation is best-effort cleanup.
 function cancelAnimation(animation) {
-  try {
-    animation?.cancel?.();
-  } catch {
-    // Animation cancellation is best effort; cleanup continues.
-  }
+  // Animation cancellation is best effort; cleanup continues.
+  try { animation?.cancel?.(); } catch {}
 }
-
-function markerColor(appearance) {
-  return appearance && typeof appearance.color === 'string' && appearance.color ? appearance.color : null;
-}
-
-function measureRect(node) {
+const markerColor = (appearance) => (isText(appearance?.color) ? appearance.color : null);
+const measureRect = (node) => attempt(() => {
   if (!node || typeof node.getBoundingClientRect !== 'function') return null;
-  try {
-    const rect = node.getBoundingClientRect();
-    if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.width) || rect.width < 0) return null;
-    return rect;
-  } catch {
-    return null;
-  }
-}
-
-function coordinate(value) {
-  const number = Number(value);
-  return Number.isFinite(number) ? number : 0;
-}
+  const rect = node.getBoundingClientRect();
+  return rect && Number.isFinite(rect.left) && Number.isFinite(rect.width) && rect.width >= 0 ? rect : null;
+}, null);
+const coordinate = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
 
 // Direct manipulation stays available when motion is reduced; only the cosmetic
 // tilt and the reorder animation are dropped.
-function prefersReducedMotion(win) {
-  try {
-    return typeof win?.matchMedia === 'function' && win.matchMedia('(prefers-reduced-motion: reduce)')?.matches === true;
-  } catch {
-    return false;
-  }
-}
+const prefersReducedMotion = (win) => attempt(() => typeof win?.matchMedia === 'function'
+  && win.matchMedia('(prefers-reduced-motion: reduce)')?.matches === true, false);
 
 // Interactive descendants (close button, add button, links, form controls) must
 // never start a drag, even if a host forgets to stop propagation.
-function isControlNode(start) {
-  let node = start;
-  for (let depth = 0; node && depth < 8; depth += 1) {
-    const tag = typeof node.tagName === 'string' ? node.tagName.toUpperCase() : '';
-    if (tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'OPTION') return true;
-    if (node.isContentEditable === true) return true;
-    let role = null;
-    let marker = false;
-    try {
-      role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
-    } catch {
-      role = null;
-    }
-    try {
-      marker = typeof node.hasAttribute === 'function'
-        && (node.hasAttribute('data-chrome-tab-close') || node.hasAttribute('data-chrome-tab-add') || node.hasAttribute('data-chrome-tab-edit'));
-    } catch {
-      marker = false;
-    }
-    if (role === 'button' || role === 'menuitem' || role === 'link' || marker) return true;
-    node = node.parentElement ?? node.parentNode ?? null;
+const isControlNode = (start) => {
+  for (let node = start, depth = 0; node && depth < 8; depth += 1, node = node.parentElement ?? node.parentNode ?? null) {
+    const role = attempt(() => (typeof node.getAttribute === 'function' ? node.getAttribute('role') : null)), marker = attempt(() => typeof node.hasAttribute === 'function' && TAB_MARKERS.some((name) => node.hasAttribute(name)), false);
+    const tag = isText(node.tagName) ? node.tagName.toUpperCase() : '';
+    if (CONTROL_TAGS.has(tag) || node.isContentEditable === true || ['button', 'menuitem', 'link'].includes(role) || marker) return true;
   }
   return false;
-}
+};
 
-function encodeId(value) {
-  try {
-    return encodeURIComponent(String(value));
-  } catch {
-    return 'tab';
-  }
-}
-
-function normalizedLabels(value) {
-  const source = value && typeof value === 'object' ? value : {};
-  const labels = {};
-  for (const key of Object.keys(DEFAULT_LABELS)) {
-    labels[key] = typeof source[key] === 'string' && source[key] ? source[key] : DEFAULT_LABELS[key];
-  }
-  return labels;
-}
-
-function tabTitle(tab, appearance) {
-  if (appearance && typeof appearance.name === 'string' && appearance.name) return appearance.name;
-  const title = tab?.title;
-  return typeof title === 'string' && title.trim() ? title : String(tab?.id ?? '');
-}
-
-function appearanceOf(tab, resolver) {
-  if (typeof resolver !== 'function') return null;
-  let value;
-  try { value = resolver(tab); } catch { return null; }
-  return value && typeof value === 'object' ? value : null;
-}
-
-function canEditTab(tab, predicate, handler) {
-  if (typeof handler !== 'function') return false;
-  if (typeof predicate !== 'function') return true;
-  try { return predicate(tab) === true; } catch { return false; }
-}
-
-function isClosable(tab) {
-  if (!tab) return false;
-  if (tab.id === 'local' || tab.kind === 'local') return false;
-  return tab.closable !== false;
-}
+const encodeId = (value) => attempt(() => encodeURIComponent(String(value)), 'tab');
+const normalizedLabels = (value) => Object.fromEntries(Object.keys(DEFAULT_LABELS).map((key) =>
+  [key, value && typeof value === 'object' && isText(value[key]) ? value[key] : DEFAULT_LABELS[key]]));
+const tabTitle = (tab, appearance) => (isText(appearance?.name) ? appearance.name
+  : isText(tab?.title) && tab.title.trim() ? tab.title : String(tab?.id ?? ''));
+const appearanceOf = (tab, resolver) => { const value = typeof resolver === 'function' ? attempt(() => resolver(tab)) : null; return value && typeof value === 'object' ? value : null; };
+const canEditTab = (tab, predicate, handler) => typeof handler === 'function' && (typeof predicate !== 'function' || attempt(() => predicate(tab) === true, false));
+const isClosable = (tab) => Boolean(tab) && tab.id !== 'local' && tab.kind !== 'local' && tab.closable !== false;
+const mapRef = (map, id) => (node) => (node ? map.set(id, node) : map.delete(id));
+// Focus restoration is best effort; it must never break a gesture.
+const focusNode = (node) => { if (node && typeof node.focus === 'function') try { node.focus({ preventScroll: true }); } catch {} };
 
 function createChromeTabs(React, deps = {}) {
-  if (!React || typeof React.createElement !== 'function') {
-    throw new TypeError('createChromeTabs requires React with createElement');
-  }
+  if (!React || typeof React.createElement !== 'function') throw new TypeError('createChromeTabs requires React with createElement');
   const { useRef, useState, useEffect } = React;
-  if (typeof useRef !== 'function' || typeof useState !== 'function' || typeof useEffect !== 'function') {
-    throw new TypeError('createChromeTabs requires React hooks');
-  }
+  if (typeof useRef !== 'function' || typeof useState !== 'function' || typeof useEffect !== 'function') throw new TypeError('createChromeTabs requires React hooks');
   const h = React.createElement;
   // Layout effects are required to measure before paint; the fallback keeps the
   // factory importable in renderers that only expose useEffect.
   const useLayout = typeof React.useLayoutEffect === 'function' ? React.useLayoutEffect : useEffect;
-  const doc = deps.document ?? globalThis.document ?? null;
-  const win = deps.window ?? globalThis.window ?? null;
-  const schedule = typeof win?.requestAnimationFrame === 'function'
-    ? (callback) => win.requestAnimationFrame(callback)
-    : (callback) => (typeof setTimeout === 'function' ? setTimeout(callback, 16) : 0);
-  const unschedule = typeof win?.cancelAnimationFrame === 'function'
-    ? (handle) => win.cancelAnimationFrame(handle)
-    : (handle) => { if (typeof clearTimeout === 'function') clearTimeout(handle); };
+  const doc = deps.document ?? globalThis.document ?? null, win = deps.window ?? globalThis.window ?? null;
+  const schedule = (callback) => typeof win?.requestAnimationFrame === 'function'
+    ? win.requestAnimationFrame(callback) : (typeof setTimeout === 'function' ? setTimeout(callback, 16) : 0);
+  const unschedule = (handle) => {
+    if (typeof win?.cancelAnimationFrame === 'function') win.cancelAnimationFrame(handle); else if (typeof clearTimeout === 'function') clearTimeout(handle);
+  };
 
   function ChromeTabStrip(props) {
-    const options = props ?? {};
-    const {
-      tabs, activeId, onSelect, onClose, onAdd, onMove, getStatus, getAppearance, canEdit, onEdit, ids,
-      idPrefix = 'chrome-tab', labels, dragRegion = true, className, menu: menuConfig,
-    } = options;
-    const copy = normalizedLabels(labels);
-    const list = Array.isArray(tabs) ? tabs : [];
-    const prefix = typeof idPrefix === 'string' && idPrefix ? idPrefix : 'chrome-tab';
-    const activeIndex = list.findIndex((tab) => tab.id === activeId);
-    const tabbableId = activeIndex >= 0 ? activeId : list[0]?.id;
-
-    const [draggingId, setDraggingId] = useState(null);
-    const [announcement, setAnnouncement] = useState('');
-    const [menu, setMenu] = useState(null);
-    const mounted = useRef(false);
-    const scrollerRef = useRef(null);
-    const shells = useRef(new Map());
-    const bodies = useRef(new Map());
-    const dragRef = useRef(null);
-    const suppressClick = useRef(false);
-    const latest = useRef(null);
-    const rootRef = useRef(null);
-    const ghostRef = useRef(null);
-    const positions = useRef(new Map());
-    const order = useRef('');
-    const animations = useRef(new Map());
-    const menuRef = useRef(null);
-    const menuItems = useRef(new Map());
-    const menuFocus = useRef(null);
-    latest.current = { tabs: list, activeId, copy, onSelect, onClose, onAdd, onMove, getStatus, getAppearance, canEdit, onEdit, ids, menu: menuConfig };
+    const { tabs, activeId, onSelect, onClose, onAdd, onMove, getStatus, getAppearance, canEdit, onEdit, ids,
+      idPrefix = 'chrome-tab', labels, dragRegion = true, className, menu: menuConfig } = props ?? {};
+    const copy = normalizedLabels(labels), list = Array.isArray(tabs) ? tabs : [];
+    const prefix = isText(idPrefix) ? idPrefix : 'chrome-tab';
+    const tabbableId = list.some((tab) => tab.id === activeId) ? activeId : list[0]?.id;
+    const [draggingId, setDraggingId] = useState(null), [announcement, setAnnouncement] = useState(''), [menu, setMenu] = useState(null);
+    const refs = useRef(null);
+    refs.current ??= { mounted: false, scroller: null, shells: new Map(), bodies: new Map(), drag: null, suppressClick: false,
+      latest: null, root: null, ghost: null, positions: new Map(), order: '', animations: new Map(), menuNode: null, menuItems: new Map(), menuFocus: null };
+    const store = refs.current;
+    store.latest = { tabs: list, activeId, copy, onSelect, onClose, onAdd, onMove, getStatus, getAppearance, canEdit, onEdit, ids, menu: menuConfig };
+    const halt = (event) => { event?.preventDefault?.(); event?.stopPropagation?.(); };
+    const span = (kind, props, content) => h('span', { key: kind, className: `ct-${kind}`, ...props }, content);
 
     // A reorder is the only layout change that should animate. Comparing the id
     // sequence filters out selection, status refreshes and window resizes, which
     // also change measured rects but must not animate.
     useLayout(() => {
-      const current = latest.current.tabs;
-      const next = new Map();
-      const keys = [];
-      for (const tab of current) {
-        keys.push(String(tab.id));
-        const rect = measureRect(shells.current.get(tab.id));
-        if (rect) next.set(tab.id, rect);
-      }
-      for (const id of [...animations.current.keys()]) {
+      const current = store.latest.tabs;
+      const next = new Map(current.map((tab) => [tab.id, measureRect(store.shells.get(tab.id))]).filter(([, rect]) => rect));
+      for (const [id, animation] of store.animations) {
         if (next.has(id)) continue;
-        const animation = animations.current.get(id);
-        animations.current.delete(id);
+        store.animations.delete(id);
         // A removed tab's animation is already gone.
         cancelAnimation(animation);
       }
-      const currentOrder = keys.join('\u0000');
-      const previousOrder = order.current;
-      if (previousOrder && previousOrder !== currentOrder && !prefersReducedMotion(win)) {
-        for (const tab of current) {
-          const node = shells.current.get(tab.id);
-          const before = positions.current.get(tab.id);
-          const after = next.get(tab.id);
-          if (!node || !before || !after) continue;
-          const dx = before.left - after.left;
-          const dy = before.top - after.top;
+      const currentOrder = current.map((tab) => String(tab.id)).join('\u0000');
+      if (store.order && store.order !== currentOrder && !prefersReducedMotion(win)) {
+        for (const { id } of current) {
+          const node = store.shells.get(id), before = store.positions.get(id), after = next.get(id);
+          if (!node || !before || !after || typeof node.animate !== 'function') continue;
+          const dx = before.left - after.left, dy = before.top - after.top;
           if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue;
-          if (typeof node.animate !== 'function') continue;
-          const running = animations.current.get(tab.id);
-          animations.current.delete(tab.id);
           // The newer animation replaces it.
-          cancelAnimation(running);
-          try {
-            const animation = node.animate(
-              [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'translate(0px, 0px)' }],
-              { duration: FLIP_DURATION, easing: FLIP_EASING },
-            );
-            if (animation) animations.current.set(tab.id, animation);
-          } catch {
-            // Animation support is optional; the order has already changed.
-          }
+          cancelAnimation(store.animations.get(id)); store.animations.delete(id);
+          // Animation support is optional; the order has already changed.
+          const frames = [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'translate(0px, 0px)' }];
+          const animation = attempt(() => node.animate(frames, { duration: FLIP_DURATION, easing: FLIP_EASING }));
+          if (animation) store.animations.set(id, animation);
         }
       }
-      order.current = currentOrder;
-      positions.current = next;
-      const drag = dragRef.current;
-      if (drag && drag.started) positionGhost(drag);
+      store.order = currentOrder; store.positions = next;
+      if (store.drag?.started) positionGhost(store.drag);
     });
-
-    useEffect(() => () => {
-      for (const animation of animations.current.values()) {
-        // Unmount continues.
-        cancelAnimation(animation);
-      }
-      animations.current.clear();
-      positions.current.clear();
-    }, []);
-
     useEffect(() => {
-      mounted.current = true;
+      store.mounted = true;
       return () => {
-        mounted.current = false;
-        const drag = dragRef.current;
-        if (drag) finishDrag(drag, 'cancel', { silent: true });
+        // Unmount continues.
+        for (const animation of store.animations.values()) cancelAnimation(animation);
+        store.animations.clear(); store.positions.clear(); store.mounted = false;
+        if (store.drag) finishDrag(store.drag, 'cancel', { silent: true });
       };
     }, []);
-
     // A host may remove the dragged record while the pointer is still down.
     useEffect(() => {
-      const drag = dragRef.current;
-      if (!drag || drag.ended) return;
-      if (!list.some((tab) => tab.id === drag.id)) finishDrag(drag, 'cancel');
+      const drag = store.drag;
+      if (drag && !drag.ended && !list.some((tab) => tab.id === drag.id)) finishDrag(drag, 'cancel');
     }, [list]);
 
-    function focusBody(id) {
-      const node = bodies.current.get(id);
-      if (!node || typeof node.focus !== 'function') return;
-      try {
-        node.focus({ preventScroll: true });
-      } catch {
-        // Focus restoration is best effort; it must never break a gesture.
-      }
-    }
-
-    function announceMove(id, index) {
-      const tab = latest.current.tabs.find((item) => item.id === id);
-      const title = tabTitle(tab ?? { id }, appearanceOf(tab, latest.current.getAppearance));
-      const label = latest.current.copy.moved;
-      const message = typeof label === 'function' ? label(title, index + 1) : `${label}${title}（${index + 1}）`;
-      if (mounted.current) setAnnouncement(String(message));
-    }
-
+    const activateTab = (target, force = false) => {
+      const select = store.latest.onSelect;
+      if (typeof select === 'function' && (force || target.id !== store.latest.activeId)) select(target.id);
+      focusNode(store.bodies.get(target.id)); };
+    const announceMove = (id, index) => {
+      const tab = store.latest.tabs.find((item) => item.id === id), title = tabTitle(tab ?? { id }, appearanceOf(tab, store.latest.getAppearance));
+      const label = store.latest.copy.moved, message = typeof label === 'function' ? label(title, index + 1) : `${label}${title}（${index + 1}）`;
+      if (store.mounted) setAnnouncement(String(message));
+    };
     // The destination index is expressed in the resulting array, i.e. after the
     // dragged tab has been removed from its current position.
-    function computeTarget(clientX, draggedId) {
-      const current = latest.current.tabs;
-      let index = 0;
-      for (const tab of current) {
-        if (tab.id === draggedId) continue;
-        const rect = measureRect(shells.current.get(tab.id));
-        if (!rect) continue;
-        if (clientX > rect.left + rect.width / 2) index += 1;
-      }
-      return Math.max(0, Math.min(index, Math.max(0, current.length - 1)));
-    }
-
-    function applyMove(id, index, announce) {
-      const move = latest.current.onMove;
-      if (typeof move === 'function') {
-        try {
-          move(id, index);
-        } catch {
-          // A host callback must not leave a captured pointer behind.
-        }
-      }
-      if (announce) announceMove(id, index);
-    }
-
+    const computeTarget = (clientX, draggedId) => {
+      const tabs = store.latest.tabs, index = tabs.reduce((count, tab) => {
+        if (tab.id === draggedId) return count;
+        const rect = measureRect(store.shells.get(tab.id));
+        return rect && clientX > rect.left + rect.width / 2 ? count + 1 : count;
+      }, 0);
+      return Math.max(0, Math.min(index, Math.max(0, tabs.length - 1)));
+    };
+    const applyMove = (id, index, announce) => {
+      const move = store.latest.onMove;
+      // A host callback must not leave a captured pointer behind.
+      attempt(() => { if (typeof move === 'function') move(id, index); });
+      if (announce) announceMove(id, index); };
     // The copy is positioned against the strip root, not the viewport, so an
     // ancestor with a transform or filter cannot move it.
-    function ghostTransform(drag) {
-      const root = measureRect(rootRef.current);
-      const originLeft = root ? root.left : 0;
-      const originTop = root ? root.top : 0;
-      const x = drag.lastX - originLeft - drag.grabX;
-      const y = drag.lastY - originTop - drag.grabY;
-      const travel = drag.reduced
-        ? 0
-        : Math.max(-GHOST_TILT_MAX, Math.min(GHOST_TILT_MAX, (drag.lastX - drag.startX) / GHOST_TILT_DISTANCE));
-      return `translate3d(${x}px, ${y}px, 0) rotate(${travel}deg)`;
-    }
-
-    function positionGhost(drag) {
-      const node = ghostRef.current;
-      if (!drag || !node || !node.style) return;
-      try {
-        node.style.transform = ghostTransform(drag);
-      } catch {
-        // The copy is cosmetic; a style failure must not break the gesture.
-      }
-    }
-
-    function edgeSpeed(clientX) {
-      const rect = measureRect(scrollerRef.current);
+    const ghostTransform = (drag) => {
+      const root = measureRect(store.root), x = drag.lastX - (root ? root.left : 0) - drag.grabX, y = drag.lastY - (root ? root.top : 0) - drag.grabY;
+      const tilt = drag.reduced ? 0 : Math.max(-GHOST_TILT_MAX, Math.min(GHOST_TILT_MAX, (drag.lastX - drag.startX) / GHOST_TILT_DISTANCE));
+      return `translate3d(${x}px, ${y}px, 0) rotate(${tilt}deg)`;
+    };
+    const positionGhost = (drag) => {
+      // The copy is cosmetic; a style failure must not break the gesture.
+      if (drag && store.ghost?.style) attempt(() => { store.ghost.style.transform = ghostTransform(drag); });
+    };
+    const edgeSpeed = (clientX) => {
+      const rect = measureRect(store.scroller);
       if (!rect) return 0;
-      const leftZone = rect.left + EDGE_ZONE;
-      const rightZone = rect.right - EDGE_ZONE;
-      if (clientX < leftZone) {
-        const factor = Math.min(1, (leftZone - clientX) / EDGE_ZONE);
-        return -Math.max(2, Math.round(EDGE_STEP * factor));
-      }
-      if (clientX > rightZone) {
-        const factor = Math.min(1, (clientX - rightZone) / EDGE_ZONE);
-        return Math.max(2, Math.round(EDGE_STEP * factor));
-      }
-      return 0;
-    }
-
-    function canScroll(scroller, delta) {
+      const left = rect.left + EDGE_ZONE, right = rect.right - EDGE_ZONE;
+      if (!(clientX < left || clientX > right)) return 0;
+      const dir = clientX < left ? -1 : 1;
+      return dir * Math.max(2, Math.round(EDGE_STEP * Math.min(1, (dir < 0 ? left - clientX : clientX - right) / EDGE_ZONE)));
+    };
+    const canScroll = (scroller, delta) => {
       if (!scroller) return false;
-      const max = Math.max(0, coordinate(scroller.scrollWidth) - coordinate(scroller.clientWidth));
-      if (max <= 0) return false;
-      const current = Math.max(0, coordinate(scroller.scrollLeft));
-      return delta < 0 ? current > 0 : current < max;
-    }
-
-    function stopAutoScroll(drag) {
-      if (!drag || drag.frame == null) return;
-      unschedule(drag.frame);
+      const max = Math.max(0, coordinate(scroller.scrollWidth) - coordinate(scroller.clientWidth)), current = Math.max(0, coordinate(scroller.scrollLeft));
+      return max > 0 && (delta < 0 ? current > 0 : current < max);
+    };
+    const stopAutoScroll = (drag) => { if (!drag || drag.frame == null) return; unschedule(drag.frame); drag.frame = null; };
+    const stepAutoScroll = (drag) => {
       drag.frame = null;
-    }
-
-    function stepAutoScroll(drag) {
-      drag.frame = null;
-      if (!drag || drag.ended || dragRef.current !== drag) return;
-      const scroller = scrollerRef.current;
-      if (!scroller) return;
+      const scroller = store.scroller;
+      if (!drag || drag.ended || store.drag !== drag || !scroller) return;
       const speed = edgeSpeed(drag.lastX);
       if (!speed || !canScroll(scroller, speed)) return;
-      const max = Math.max(0, coordinate(scroller.scrollWidth) - coordinate(scroller.clientWidth));
-      const before = Math.max(0, coordinate(scroller.scrollLeft));
+      const max = Math.max(0, coordinate(scroller.scrollWidth) - coordinate(scroller.clientWidth)), before = Math.max(0, coordinate(scroller.scrollLeft));
       const next = Math.max(0, Math.min(max, before + speed));
-      if (next === before) return;
-      scroller.scrollLeft = next;
-      updateTarget(drag, drag.lastX);
-      drag.frame = schedule(() => stepAutoScroll(drag));
-    }
-
-    function updateEdgeScroll(drag, clientX) {
+      if (next !== before) { scroller.scrollLeft = next; updateTarget(drag, drag.lastX); drag.frame = schedule(() => stepAutoScroll(drag)); }
+    };
+    const updateEdgeScroll = (drag, clientX) => {
       if (!drag || drag.ended) return;
-      const speed = edgeSpeed(clientX);
-      if (!speed) {
-        stopAutoScroll(drag);
-        return;
-      }
-      if (drag.frame != null) return;
-      const scroller = scrollerRef.current;
-      if (!canScroll(scroller, speed)) return;
-      drag.frame = schedule(() => stepAutoScroll(drag));
-    }
-
-    function updateTarget(drag, clientX) {
+      const speed = edgeSpeed(clientX); if (!speed) return stopAutoScroll(drag);
+      if (drag.frame == null && canScroll(store.scroller, speed)) drag.frame = schedule(() => stepAutoScroll(drag)); };
+    const updateTarget = (drag, clientX) => {
       if (!drag || drag.ended || !drag.started) return;
       const target = computeTarget(clientX, drag.id);
-      if (target === drag.lastTarget) return;
-      drag.lastTarget = target;
-      applyMove(drag.id, target, true);
-    }
-
-    function escapeListener(drag) {
-      return (event) => {
-        if (!drag || drag.ended) return;
-        if (!event || event.key !== 'Escape') return;
-        event.preventDefault?.();
-        event.stopPropagation?.();
-        finishDrag(drag, 'restore');
-      };
-    }
-
-    function listenEscape(drag) {
-      if (!doc || typeof doc.addEventListener !== 'function') return;
-      drag.keyHandler = escapeListener(drag);
-      doc.addEventListener('keydown', drag.keyHandler, true);
-    }
-
-    function unlistenEscape(drag) {
-      if (!drag?.keyHandler) return;
-      if (doc && typeof doc.removeEventListener === 'function') {
-        doc.removeEventListener('keydown', drag.keyHandler, true);
+      if (target !== drag.lastTarget) { drag.lastTarget = target; applyMove(drag.id, target, true); }
+    };
+    const toggleEscape = (drag, on) => {
+      if (!on) {
+        if (!drag?.keyHandler) return;
+        if (doc && typeof doc.removeEventListener === 'function') doc.removeEventListener('keydown', drag.keyHandler, true);
+        drag.keyHandler = null; return;
       }
-      drag.keyHandler = null;
-    }
-
-    function releaseCapture(drag) {
+      if (!doc || typeof doc.addEventListener !== 'function') return;
+      drag.keyHandler = (event) => { if (drag.ended || event?.key !== 'Escape') return; halt(event); finishDrag(drag, 'restore'); };
+      doc.addEventListener('keydown', drag.keyHandler, true); };
+    const releaseCapture = (drag) => {
       const shell = drag?.shell;
       if (!shell || !drag.captured) return;
       drag.captured = false;
-      try {
-        if (typeof shell.hasPointerCapture !== 'function' || shell.hasPointerCapture(drag.pointerId)) {
-          shell.releasePointerCapture?.(drag.pointerId);
-        }
-      } catch {
-        // Capture is already gone; cleanup continues.
-      }
-    }
-
-    function beginDrag(drag) {
+      // Capture is already gone; cleanup continues.
+      attempt(() => (typeof shell.hasPointerCapture !== 'function' || shell.hasPointerCapture(drag.pointerId)) && shell.releasePointerCapture?.(drag.pointerId)); };
+    const beginDrag = (drag) => {
       if (!drag || drag.started || drag.ended) return;
       drag.started = true;
-      const rect = measureRect(drag.shell);
-      drag.rect = rect;
-      drag.grabX = rect ? drag.startX - rect.left : 0;
-      drag.grabY = rect ? drag.startY - rect.top : 0;
+      const rect = (drag.rect = measureRect(drag.shell));
+      drag.grabX = rect ? drag.startX - rect.left : 0; drag.grabY = rect ? drag.startY - rect.top : 0;
       drag.reduced = prefersReducedMotion(win);
-      try {
-        drag.shell?.setPointerCapture?.(drag.pointerId);
-        drag.captured = true;
-      } catch {
-        drag.captured = false;
-      }
-      listenEscape(drag);
-      if (mounted.current) setAnnouncement('');
-      if (mounted.current) setDraggingId(drag.id);
-    }
-
-    function finishDrag(drag, mode, config = {}) {
+      drag.captured = attempt(() => (drag.shell?.setPointerCapture?.(drag.pointerId), true), false);
+      toggleEscape(drag, true);
+      if (store.mounted) { setAnnouncement(''); setDraggingId(drag.id); }
+    };
+    const finishDrag = (drag, mode, config = {}) => {
       if (!drag || drag.ended) return;
       const wasStarted = drag.started;
-      if (wasStarted && mode === 'commit') {
-        const target = computeTarget(drag.lastX, drag.id);
-        if (target !== drag.lastTarget) {
-          drag.lastTarget = target;
-          applyMove(drag.id, target, true);
+      if (wasStarted && mode !== 'cancel') {
+        const tabs = store.latest.tabs, current = tabs.findIndex((tab) => tab.id === drag.id);
+        const target = mode === 'commit' ? computeTarget(drag.lastX, drag.id) : Math.max(0, Math.min(drag.originIndex, Math.max(0, tabs.length - 1)));
+        if (mode === 'commit' ? target !== drag.lastTarget : current >= 0 && current !== target) {
+          if (mode === 'commit') drag.lastTarget = target;
+          applyMove(drag.id, target, mode === 'commit');
         }
       }
-      if (wasStarted && mode === 'restore') {
-        const current = latest.current.tabs.findIndex((tab) => tab.id === drag.id);
-        const last = Math.max(0, latest.current.tabs.length - 1);
-        const target = Math.max(0, Math.min(drag.originIndex, last));
-        if (current >= 0 && current !== target) applyMove(drag.id, target, false);
-      }
-      drag.ended = true;
-      stopAutoScroll(drag);
-      unlistenEscape(drag);
-      releaseCapture(drag);
-      if (wasStarted) suppressClick.current = true;
-      if (dragRef.current === drag) dragRef.current = null;
-      if (config.silent || !mounted.current) return;
+      drag.ended = true; stopAutoScroll(drag); toggleEscape(drag, false); releaseCapture(drag);
+      if (wasStarted) store.suppressClick = true;
+      if (store.drag === drag) store.drag = null;
+      if (config.silent || !store.mounted) return;
       setDraggingId(null);
-      if (mode === 'cancel') setAnnouncement('');
-      else if (mode === 'restore') setAnnouncement(latest.current.copy.restored);
-    }
-
-    function dragFor(event) {
-      if (!event) return null;
-      const drag = dragRef.current;
-      return !drag || drag.ended || event.pointerId !== drag.pointerId ? null : drag;
-    }
-
-    function onPointerDown(tab, event) {
-      if (!event) return;
-      if (event.button !== 0 || event.isPrimary === false) return;
-      if (isControlNode(event.target)) return;
-      const existing = dragRef.current;
-      if (existing) {
-        if (existing.started && !existing.ended && existing.pointerId !== event.pointerId) return;
-        finishDrag(existing, 'cancel');
-      }
+      if (mode !== 'commit') setAnnouncement(mode === 'cancel' ? '' : store.latest.copy.restored); };
+    const dragFor = (event) => (event && store.drag && !store.drag.ended && event.pointerId === store.drag.pointerId ? store.drag : null);
+    const onPointerDown = (tab, event) => {
+      if (!event || event.button !== 0 || event.isPrimary === false || isControlNode(event.target)) return;
+      const existing = store.drag;
+      if (existing && existing.started && !existing.ended && existing.pointerId !== event.pointerId) return;
+      if (existing) finishDrag(existing, 'cancel');
       const originIndex = list.findIndex((item) => item.id === tab.id);
       if (originIndex < 0) return;
-      suppressClick.current = false;
-      const clientX = coordinate(event.clientX);
-      const clientY = coordinate(event.clientY);
-      dragRef.current = {
-        id: tab.id,
-        pointerId: event.pointerId,
-        startX: clientX,
-        startY: clientY,
-        lastX: clientX,
-        lastY: clientY,
-        originIndex,
-        lastTarget: originIndex,
-        shell: shells.current.get(tab.id) ?? event.currentTarget ?? null,
-        started: false,
-        ended: false,
-        captured: false,
-        frame: null,
-        keyHandler: null,
-      };
-    }
-
-    function onPointerMove(event) {
+      store.suppressClick = false;
+      const clientX = coordinate(event.clientX), clientY = coordinate(event.clientY);
+      store.drag = { id: tab.id, pointerId: event.pointerId, startX: clientX, startY: clientY, lastX: clientX, lastY: clientY,
+        originIndex, lastTarget: originIndex, shell: store.shells.get(tab.id) ?? event.currentTarget ?? null,
+        started: false, ended: false, captured: false, frame: null, keyHandler: null };
+    };
+    const onPointerMove = (event) => {
       const drag = dragFor(event);
       if (!drag) return;
-      drag.lastX = coordinate(event.clientX);
-      drag.lastY = coordinate(event.clientY);
+      drag.lastX = coordinate(event.clientX); drag.lastY = coordinate(event.clientY);
       if (!drag.started) {
-        const distance = Math.max(Math.abs(drag.lastX - drag.startX), Math.abs(drag.lastY - drag.startY));
-        if (distance < DRAG_THRESHOLD) return;
+        if (Math.max(Math.abs(drag.lastX - drag.startX), Math.abs(drag.lastY - drag.startY)) < DRAG_THRESHOLD) return;
         beginDrag(drag);
         if (!drag.started) return;
       }
-      event.preventDefault?.();
-      positionGhost(drag);
-      updateTarget(drag, drag.lastX);
-      updateEdgeScroll(drag, drag.lastX);
-    }
-
-    function onPointerUp(event) {
+      event.preventDefault?.(); positionGhost(drag);
+      updateTarget(drag, drag.lastX); updateEdgeScroll(drag, drag.lastX);
+    };
+    const onPointerEnd = (event, abort) => {
       const drag = dragFor(event);
       if (!drag) return;
-      drag.lastX = coordinate(event.clientX);
-      drag.lastY = coordinate(event.clientY);
-      if (!drag.started) {
-        finishDrag(drag, 'cancel');
-        return;
-      }
-      event.preventDefault?.();
-      finishDrag(drag, 'commit');
-    }
-
-    function onPointerAbort(event) {
-      const drag = dragFor(event);
-      if (!drag) return;
-      finishDrag(drag, 'cancel');
-    }
-
-    function onTabClick(tab, event) {
+      if (!abort) { drag.lastX = coordinate(event.clientX); drag.lastY = coordinate(event.clientY); }
+      if (!drag.started || abort) return finishDrag(drag, 'cancel');
+      event.preventDefault?.(); finishDrag(drag, 'commit'); };
+    const onPointerUp = (event) => onPointerEnd(event, false);
+    const onTabClick = (tab, event) => {
       if (!event) return;
-      if (suppressClick.current) {
-        suppressClick.current = false;
-        event.preventDefault?.();
-        event.stopPropagation?.();
-        return;
-      }
-      if (isControlNode(event.target)) return;
-      const select = latest.current.onSelect;
-      if (typeof select === 'function') select(tab.id);
-      focusBody(tab.id);
-    }
-
-    function onTabKeyDown(tab, event) {
-      if (!event || event.defaultPrevented) return;
-      if (event.nativeEvent?.isComposing === true) return;
+      if (store.suppressClick) { store.suppressClick = false; halt(event); return; }
+      if (!isControlNode(event.target)) activateTab(tab, true); };
+    const onTabKeyDown = (tab, event) => {
+      if (!event || event.defaultPrevented || event.nativeEvent?.isComposing === true) return;
       // Keyboard activation never follows a pointer drag; clear stale suppression
       // so a later Enter/Space on the close button is not swallowed.
-      suppressClick.current = false;
+      store.suppressClick = false;
       if (isControlNode(event.target)) return;
-      if (event.key === 'F2' && canEditTab(tab, latest.current.canEdit, latest.current.onEdit)) {
-        event.preventDefault?.();
-        latest.current.onEdit(tab.id);
-        return;
-      }
-      const current = latest.current.tabs;
-      const index = current.findIndex((item) => item.id === tab.id);
+      const latest = store.latest, key = event.key, current = latest.tabs, index = current.findIndex((item) => item.id === tab.id);
+      if (key === 'F2' && canEditTab(tab, latest.canEdit, latest.onEdit)) { event.preventDefault?.(); latest.onEdit(tab.id); return; }
       if (index < 0) return;
-      const key = event.key;
       if (event.altKey && (key === 'ArrowLeft' || key === 'ArrowRight') && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
         const target = key === 'ArrowLeft' ? index - 1 : index + 1;
-        if (target >= 0 && target < current.length && typeof latest.current.onMove === 'function') {
-          event.preventDefault?.();
-          applyMove(tab.id, target, true);
-          focusBody(tab.id);
-        }
+        if (target >= 0 && target < current.length && typeof latest.onMove === 'function') { event.preventDefault?.(); applyMove(tab.id, target, true); focusNode(store.bodies.get(tab.id)); }
         return;
       }
       if (event.ctrlKey || event.metaKey) return;
-      const count = current.length;
-      let targetIndex = -1;
-      if (key === 'ArrowLeft') targetIndex = (index - 1 + count) % count;
-      else if (key === 'ArrowRight') targetIndex = (index + 1) % count;
-      else if (key === 'Home') targetIndex = 0;
-      else if (key === 'End') targetIndex = count - 1;
-      if (targetIndex >= 0) {
-        event.preventDefault?.();
-        const target = current[targetIndex];
-        if (typeof latest.current.onSelect === 'function' && target.id !== latest.current.activeId) {
-          latest.current.onSelect(target.id);
-        }
-        focusBody(target.id);
-        return;
-      }
-      if (key === 'Enter' || key === ' ' || key === 'Spacebar') {
-        event.preventDefault?.();
-        if (typeof latest.current.onSelect === 'function') latest.current.onSelect(tab.id);
-        focusBody(tab.id);
-        return;
-      }
-      if (key === 'Delete' || key === 'Backspace') {
-        if (!isClosable(tab) || typeof latest.current.onClose !== 'function') return;
-        event.preventDefault?.();
-        latest.current.onClose(tab.id);
-      }
-    }
-
-    function statusFor(tab) {
-      const provider = latest.current.getStatus;
-      if (typeof provider !== 'function') return null;
-      let status;
-      try {
-        status = provider(tab);
-      } catch {
-        return null;
-      }
+      const count = current.length, targetIndex = key === 'ArrowLeft' ? (index - 1 + count) % count : key === 'ArrowRight' ? (index + 1) % count
+        : key === 'Home' ? 0 : key === 'End' ? count - 1 : -1;
+      if (targetIndex >= 0) { event.preventDefault?.(); activateTab(current[targetIndex]); }
+      else if (key === 'Enter' || key === ' ' || key === 'Spacebar') { event.preventDefault?.(); activateTab(tab, true); }
+      else if ((key === 'Delete' || key === 'Backspace') && isClosable(tab) && typeof latest.onClose === 'function') { event.preventDefault?.(); latest.onClose(tab.id); }
+    };
+    const statusFor = (tab) => {
+      const provider = store.latest.getStatus, status = typeof provider === 'function' ? attempt(() => provider(tab)) : null;
       if (!status || typeof status !== 'object' || status.source !== 'ssh') return null;
       const alias = typeof status.alias === 'string' ? status.alias.trim() : '';
       // Without a connection name there is nothing to order the dot against;
       // fall back to the plain title instead of an unlabelled indicator.
-      if (!alias) return null;
-      return { alias, connected: status.connected === true };
-    }
-
-    function domIdsFor(tab) {
-      const encoded = encodeId(tab?.id ?? '');
-      let custom = null;
-      const resolver = latest.current.ids;
-      if (typeof resolver === 'function') {
-        try {
-          custom = resolver(tab);
-        } catch {
-          custom = null;
-        }
-      }
-      const tabId = custom && typeof custom.tab === 'string' && custom.tab ? custom.tab : `${prefix}-${encoded}`;
-      const panelId = custom && typeof custom.panel === 'string' && custom.panel ? custom.panel : `${prefix}-panel-${encoded}`;
-      return { tab: tabId, panel: panelId };
-    }
-
-    function tabContentNodes(tab, status, appearance) {
+      return alias ? { alias, connected: status.connected === true } : null;
+    };
+    const domIdsFor = (tab) => {
+      const encoded = encodeId(tab?.id ?? ''), resolver = store.latest.ids;
+      const custom = typeof resolver === 'function' ? attempt(() => resolver(tab)) : null, pick = (value, fallback) => (isText(value) ? value : fallback);
+      return { tab: pick(custom?.tab, `${prefix}-${encoded}`), panel: pick(custom?.panel, `${prefix}-panel-${encoded}`) }; };
+    const tabContentNodes = (tab, status, appearance) => {
       const marker = markerColor(appearance);
-      return [
-        marker ? h('span', {
-          key: 'marker', className: 'ct-marker', 'data-color': marker, 'aria-hidden': 'true',
-        }) : null,
-        status ? h('span', {
-          key: 'dot', className: 'ct-dot', 'data-connected': status.connected ? 'true' : 'false', 'aria-hidden': 'true',
-        }) : null,
-        status ? h('span', { key: 'state', className: 'ct-sr-only' }, status.connected ? copy.connected : copy.disconnected) : null,
-        status && status.alias ? h('span', { key: 'alias', className: 'ct-alias' }, status.alias) : null,
-        h('span', { key: 'title', className: 'ct-title' }, tabTitle(tab, appearance)),
-      ];
-    }
-
+      return [marker ? span('marker', { 'data-color': marker, 'aria-hidden': 'true' }) : null,
+        status ? span('dot', { 'data-connected': status.connected ? 'true' : 'false', 'aria-hidden': 'true' }) : null,
+        status ? span('sr-only', { key: 'state' }, status.connected ? copy.connected : copy.disconnected) : null,
+        status?.alias ? span('alias', {}, status.alias) : null, span('title', {}, tabTitle(tab, appearance))];
+    };
     // A tab menu is supplied by the host: this component owns placement,
     // keyboard movement and dismissal, never the meaning of an item.
-    function menuItemsFor(tab) {
-      const source = latest.current.menu;
-      if (!source || typeof source.items !== 'function') return [];
-      let value;
-      try { value = source.items(tab); } catch { return []; }
-      if (!Array.isArray(value)) return [];
-      const items = [];
-      for (const item of value) {
-        if (!item || typeof item.id !== 'string' || !item.id) continue;
-        if (typeof item.label !== 'string' || !item.label) continue;
-        items.push({ id: item.id, label: item.label, disabled: item.disabled === true });
-      }
-      return items;
-    }
-
-    function openTabMenu(tab, event) {
+    const menuItemsFor = (tab) => {
+      const source = store.latest.menu, value = source && typeof source.items === 'function' ? attempt(() => source.items(tab), []) : [];
+      return (Array.isArray(value) ? value : []).filter((item) => item && isText(item.id) && isText(item.label))
+        .map((item) => ({ id: item.id, label: item.label, disabled: item.disabled === true })); };
+    const openTabMenu = (tab, event) => {
       const items = menuItemsFor(tab);
       if (!items.length) return;
-      event?.preventDefault?.();
-      event?.stopPropagation?.();
-      const rect = measureRect(shells.current.get(tab.id));
-      const x = coordinate(event?.clientX) || (rect ? rect.left + 12 : 0);
-      const y = coordinate(event?.clientY) || (rect ? rect.bottom : 0);
-      menuFocus.current = bodies.current.get(tab.id) ?? shells.current.get(tab.id) ?? null;
-      if (!mounted.current) return;
-      const index = items.findIndex((item) => !item.disabled);
-      setMenu({ tabId: tab.id, x, y, items, index: index < 0 ? 0 : index });
-    }
-
-    function closeTabMenu(restoreFocus) {
-      if (mounted.current) setMenu(null);
-      if (!restoreFocus) return;
-      const target = menuFocus.current;
-      try { target?.focus?.({ preventScroll: true }); } catch { /* Focus restoration is best effort. */ }
-    }
-
-    function chooseMenuItem(item) {
-      const current = menu;
-      if (!current || !item || item.disabled) return;
-      const tabId = current.tabId;
+      event?.preventDefault?.(); event?.stopPropagation?.();
+      const rect = measureRect(store.shells.get(tab.id));
+      store.menuFocus = store.bodies.get(tab.id) ?? store.shells.get(tab.id) ?? null;
+      if (store.mounted) setMenu({ tabId: tab.id, x: coordinate(event?.clientX) || (rect ? rect.left + 12 : 0), y: coordinate(event?.clientY) || (rect ? rect.bottom : 0),
+        items, index: Math.max(0, items.findIndex((item) => !item.disabled)) });
+    };
+    const closeTabMenu = (restoreFocus) => {
+      if (store.mounted) setMenu(null);
+      if (restoreFocus) try { store.menuFocus?.focus?.({ preventScroll: true }); } catch { /* Focus restoration is best effort. */ } };
+    const chooseMenuItem = (item) => {
+      if (!menu || !item || item.disabled) return;
+      const tabId = menu.tabId;
       closeTabMenu(false);
-      try { latest.current.menu?.onSelect?.(tabId, item.id); } catch { /* The host reports its own failures. */ }
-    }
-
-    function moveMenuIndex(step) {
+      try { store.latest.menu?.onSelect?.(tabId, item.id); } catch { /* The host reports its own failures. */ } };
+    const moveMenuIndex = (step) => {
       if (!menu) return;
       const count = menu.items.length;
-      let index = menu.index;
-      for (let attempt = 0; attempt < count; attempt += 1) {
+      for (let probe = 0, index = menu.index; probe < count; probe += 1) {
         index = (index + step + count) % count;
-        if (!menu.items[index].disabled) {
-          setMenu({ ...menu, index });
-          return;
-        }
+        if (!menu.items[index].disabled) return setMenu({ ...menu, index });
       }
-    }
-
-    function onMenuKeyDown(event) {
+    };
+    const onMenuKeyDown = (event) => {
       if (!menu) return;
       const key = event?.key;
-      if (key === 'Escape') {
-        event?.preventDefault?.();
-        event?.stopPropagation?.();
-        closeTabMenu(true);
-        return;
-      }
-      if (key === 'ArrowDown' || key === 'ArrowUp') {
-        event?.preventDefault?.();
-        event?.stopPropagation?.();
-        moveMenuIndex(key === 'ArrowDown' ? 1 : -1);
-        return;
-      }
+      if (key !== 'Tab' && !MENU_KEYS.includes(key)) return;
+      event?.preventDefault?.();
+      if (key === 'Escape') { event?.stopPropagation?.(); return closeTabMenu(true); }
+      if (key === 'Tab') return closeTabMenu(true);
+      event?.stopPropagation?.();
+      if (key === 'ArrowDown' || key === 'ArrowUp') return moveMenuIndex(key === 'ArrowDown' ? 1 : -1);
       if (key === 'Home' || key === 'End') {
-        event?.preventDefault?.();
-        event?.stopPropagation?.();
         const enabled = menu.items.map((item, index) => (item.disabled ? -1 : index)).filter((index) => index >= 0);
         const next = key === 'Home' ? enabled[0] : enabled[enabled.length - 1];
-        if (next !== undefined) setMenu({ ...menu, index: next });
-        return;
+        return next !== undefined ? setMenu({ ...menu, index: next }) : undefined;
       }
-      if (key === 'Enter' || key === ' ') {
-        event?.preventDefault?.();
-        event?.stopPropagation?.();
-        chooseMenuItem(menu.items[menu.index]);
-        return;
-      }
-      if (key === 'Tab') {
-        event?.preventDefault?.();
-        closeTabMenu(true);
-      }
-    }
-
+      chooseMenuItem(menu.items[menu.index]);
+    };
     // The menu is placed once, then clamped to the window and focused on the
     // active item. Later index changes only move focus.
     useLayout(() => {
       if (!menu) return;
-      const node = menuRef.current;
-      const rect = measureRect(node);
-      const winW = coordinate(win?.innerWidth);
-      const winH = coordinate(win?.innerHeight);
-      let left = menu.x;
-      let top = menu.y;
+      const node = store.menuNode, rect = measureRect(node), winW = coordinate(win?.innerWidth), winH = coordinate(win?.innerHeight);
+      let left = menu.x, top = menu.y;
       if (rect) {
         if (winW > 0 && left + rect.width > winW - 4) left = Math.max(4, winW - rect.width - 4);
         if (winH > 0 && top + rect.height > winH - 4) top = Math.max(4, winH - rect.height - 4);
-        if (node?.style) {
-          node.style.left = left + 'px';
-          node.style.top = top + 'px';
-        }
+        if (node?.style) { node.style.left = left + 'px'; node.style.top = top + 'px'; }
       }
-      const target = menuItems.current.get(menu.index);
-      try { target?.focus?.({ preventScroll: true }); } catch { /* Keyboard users can still tab in. */ }
+      try { store.menuItems.get(menu.index)?.focus?.({ preventScroll: true }); } catch { /* Keyboard users can still tab in. */ }
     }, [menu]);
-
     useEffect(() => {
       if (!menu) return undefined;
       const onPointer = (event) => {
-        const node = menuRef.current;
-        const target = event?.target;
+        const node = store.menuNode, target = event?.target;
         if (node && target && typeof node.contains === 'function' && node.contains(target)) return;
         closeTabMenu(false);
       };
       const dismiss = () => closeTabMenu(false);
-      try { doc?.addEventListener?.('pointerdown', onPointer, true); } catch { /* Without a document the menu closes on selection only. */ }
-      try { win?.addEventListener?.('resize', dismiss); } catch { /* Best effort. */ }
-      try { win?.addEventListener?.('blur', dismiss); } catch { /* Best effort. */ }
-      try { doc?.addEventListener?.('scroll', dismiss, true); } catch { /* Best effort. */ }
-      return () => {
-        try { doc?.removeEventListener?.('pointerdown', onPointer, true); } catch { /* Best effort. */ }
-        try { win?.removeEventListener?.('resize', dismiss); } catch { /* Best effort. */ }
-        try { win?.removeEventListener?.('blur', dismiss); } catch { /* Best effort. */ }
-        try { doc?.removeEventListener?.('scroll', dismiss, true); } catch { /* Best effort. */ }
-      };
+      const listeners = [[doc, 'pointerdown', onPointer, true], [win, 'resize', dismiss], [win, 'blur', dismiss], [doc, 'scroll', dismiss, true]];
+      const toggle = (on) => listeners.forEach(([target, type, listener, capture]) => { try { target?.[on ? 'addEventListener' : 'removeEventListener']?.(type, listener, capture); } catch { /* Best effort. */ } });
+      toggle(true);
+      return () => toggle(false);
     }, [menu]);
-
     // A menu for a tab that has just been closed is stale.
     useEffect(() => {
-      if (!menu) return;
-      if (!list.some((tab) => tab.id === menu.tabId)) setMenu(null);
+      if (menu && !list.some((tab) => tab.id === menu.tabId)) setMenu(null);
     }, [menu, list]);
-
     // Edit and close share the same icon-button behaviour without leaking clicks
     // into tab selection.
-    function actionButton({ tab, kind, glyph, label, ariaLabel, activate }) {
+    const actionButton = (tab, kind, title, activate) => {
+      const label = kind === 'edit' ? copy.edit : copy.close;
       return h('button', {
-        key: kind,
-        type: 'button',
-        className: `ct-${kind}`,
-        [`data-chrome-tab-${kind}`]: String(tab.id),
-        'aria-label': ariaLabel,
-        title: label,
-        onPointerDown: (event) => {
-          event?.stopPropagation?.();
-        },
+        key: kind, type: 'button', className: `ct-${kind}`, [`data-chrome-tab-${kind}`]: String(tab.id),
+        'aria-label': `${label} ${title}`, title: label, onPointerDown: (event) => event?.stopPropagation?.(),
         onClick: (event) => {
-          event?.stopPropagation?.();
-          event?.preventDefault?.();
+          halt(event);
           // A click that follows a drag is the release of that gesture, never a
           // close request, even if the pointer happens to rest on this button.
-          if (suppressClick.current) {
-            suppressClick.current = false;
-            return;
-          }
+          if (store.suppressClick) { store.suppressClick = false; return; }
           activate();
         },
-      }, glyph);
-    }
-
-    function renderTab(tab) {
-      const selected = tab.id === activeId;
-      const tabbable = tab.id === tabbableId;
-      const closable = isClosable(tab);
-      const editable = canEditTab(tab, canEdit, onEdit);
-      const appearance = appearanceOf(tab, getAppearance);
-      const status = statusFor(tab);
-      const title = tabTitle(tab, appearance);
-      const tooltip = status && status.alias ? `${status.alias} · ${title}` : title;
-      const domIds = domIdsFor(tab);
-      const marker = markerColor(appearance);
-      const shortcuts = [closable ? 'Delete' : null, editable ? 'F2' : null, typeof onMove === 'function' ? 'Alt+ArrowLeft Alt+ArrowRight' : null]
-        .filter(Boolean).join(' ');
-      const content = tabContentNodes(tab, status, appearance);
-      return h('div', {
-        key: tab.id,
-        role: 'presentation',
-        className: 'ct-tab',
-        title: tooltip,
-        'data-chrome-tab': String(tab.id),
-        'data-active': selected ? 'true' : undefined,
-        'data-dragging': draggingId === tab.id ? 'true' : undefined,
-        'data-closable': closable ? 'true' : undefined,
-        'data-editable': editable ? 'true' : undefined,
-        'data-custom-title': appearance && typeof appearance.name === 'string' && appearance.name ? 'true' : undefined,
-        'data-appearance-color': marker ?? undefined,
-        'data-kind': typeof tab.kind === 'string' ? tab.kind : undefined,
-        ref: (node) => {
-          if (node) shells.current.set(tab.id, node);
-          else shells.current.delete(tab.id);
-        },
-        onPointerDown: (event) => onPointerDown(tab, event),
-        onLostPointerCapture: onPointerAbort,
-        onClick: (event) => onTabClick(tab, event),
-        onContextMenu: (event) => openTabMenu(tab, event),
-        onDoubleClick: (event) => {
-          if (!editable || suppressClick.current) return;
-          if (isControlNode(event?.target)) return;
-          latest.current.onEdit(tab.id);
-        },
-        onKeyDown: (event) => onTabKeyDown(tab, event),
-      },
-      h('div', {
-        className: 'ct-tab-body',
-        role: 'tab',
-        id: domIds.tab,
-        'aria-controls': domIds.panel,
-        'aria-selected': selected ? 'true' : 'false',
-        'aria-keyshortcuts': shortcuts || undefined,
-        tabIndex: tabbable ? 0 : -1,
-        'data-chrome-tab-body': String(tab.id),
-        ref: (node) => {
-          if (node) bodies.current.set(tab.id, node);
-          else bodies.current.delete(tab.id);
-        },
-      }, content),
-      editable ? actionButton({
-        tab,
-        kind: 'edit',
-        glyph: '✎',
-        label: copy.edit,
-        ariaLabel: `${copy.edit} ${title}`,
-        activate: () => latest.current.onEdit(tab.id),
-      }) : null,
-      closable ? actionButton({
-        tab,
-        kind: 'close',
-        glyph: '×',
-        label: copy.close,
-        ariaLabel: `${copy.close} ${title}`,
-        activate: () => {
-          if (typeof onClose === 'function') onClose(tab.id);
-        },
-      }) : null);
-    }
-
+      }, kind === 'edit' ? '✎' : '×');
+    };
+    const renderTab = (tab) => {
+      const selected = tab.id === activeId, tabbable = tab.id === tabbableId, closable = isClosable(tab), editable = canEditTab(tab, canEdit, onEdit);
+      const appearance = appearanceOf(tab, getAppearance), status = statusFor(tab), title = tabTitle(tab, appearance), domIds = domIdsFor(tab), marker = markerColor(appearance);
+      const shortcuts = [closable ? 'Delete' : null, editable ? 'F2' : null, typeof onMove === 'function' ? 'Alt+ArrowLeft Alt+ArrowRight' : null].filter(Boolean).join(' ');
+      const props = {
+        key: tab.id, role: 'presentation', className: 'ct-tab', title: status && status.alias ? `${status.alias} · ${title}` : title,
+        'data-chrome-tab': String(tab.id), 'data-active': selected ? 'true' : undefined, 'data-dragging': draggingId === tab.id ? 'true' : undefined,
+        'data-closable': closable ? 'true' : undefined, 'data-editable': editable ? 'true' : undefined, 'data-custom-title': isText(appearance?.name) ? 'true' : undefined,
+        'data-appearance-color': marker ?? undefined, 'data-kind': typeof tab.kind === 'string' ? tab.kind : undefined, ref: mapRef(store.shells, tab.id),
+        onPointerDown: (event) => onPointerDown(tab, event), onLostPointerCapture: (event) => onPointerEnd(event, true),
+        onClick: (event) => onTabClick(tab, event), onContextMenu: (event) => openTabMenu(tab, event), onKeyDown: (event) => onTabKeyDown(tab, event),
+        onDoubleClick: (event) => { if (editable && !store.suppressClick && !isControlNode(event?.target)) store.latest.onEdit(tab.id); },
+      };
+      return h('div', props,
+        h('div', { className: 'ct-tab-body', role: 'tab', id: domIds.tab, 'aria-controls': domIds.panel,
+          'aria-selected': selected ? 'true' : 'false', 'aria-keyshortcuts': shortcuts || undefined,
+          tabIndex: tabbable ? 0 : -1, 'data-chrome-tab-body': String(tab.id), ref: mapRef(store.bodies, tab.id),
+        }, tabContentNodes(tab, status, appearance)),
+        editable ? actionButton(tab, 'edit', title, () => store.latest.onEdit(tab.id)) : null,
+        closable ? actionButton(tab, 'close', title, () => { if (typeof onClose === 'function') onClose(tab.id); }) : null);
+    };
     // The copy carries the tab's content but none of its interaction or identity:
     // no tab role, no tab id, no close button and no pointer events.
-    function renderGhost() {
-      const drag = dragRef.current;
-      if (!drag || !drag.started || drag.ended || !drag.rect) return null;
-      if (!(drag.rect.width > 0) || !(drag.rect.height > 0)) return null;
-      const tab = latest.current.tabs.find((item) => item.id === drag.id);
+    const renderGhost = () => {
+      const drag = store.drag;
+      if (!drag || !drag.started || drag.ended || !(drag.rect?.width > 0) || !(drag.rect?.height > 0)) return null;
+      const tab = store.latest.tabs.find((item) => item.id === drag.id);
       if (!tab) return null;
-      return h('div', {
-        key: 'ghost',
-        className: 'ct-ghost',
-        'data-chrome-tab-ghost': String(tab.id),
-        'aria-hidden': 'true',
-        ref: ghostRef,
-        style: {
-          width: `${drag.rect.width}px`,
-          height: `${drag.rect.height}px`,
-          transform: ghostTransform(drag),
-          WebkitAppRegion: 'no-drag',
-        },
-      }, h('div', { className: 'ct-tab-body' }, tabContentNodes(tab, statusFor(tab), appearanceOf(tab, latest.current.getAppearance))));
-    }
-
+      return h('div', { key: 'ghost', className: 'ct-ghost', 'data-chrome-tab-ghost': String(tab.id), 'aria-hidden': 'true', ref: (node) => { store.ghost = node; },
+        style: { width: `${drag.rect.width}px`, height: `${drag.rect.height}px`, transform: ghostTransform(drag), WebkitAppRegion: 'no-drag' },
+      }, h('div', { className: 'ct-tab-body' }, tabContentNodes(tab, statusFor(tab), appearanceOf(tab, store.latest.getAppearance)))); };
     const ghost = renderGhost();
     const menuView = menu ? h('div', {
-      key: 'menu',
-      className: 'ct-menu',
-      role: 'menu',
-      'aria-label': copy.tabMenu,
-      'data-chrome-tab-menu': '',
-      'data-menu-tab': String(menu.tabId),
-      ref: menuRef,
+      key: 'menu', className: 'ct-menu', role: 'menu', 'aria-label': copy.tabMenu,
+      'data-chrome-tab-menu': '', 'data-menu-tab': String(menu.tabId), ref: (node) => { store.menuNode = node; },
       style: { left: `${menu.x}px`, top: `${menu.y}px`, WebkitAppRegion: 'no-drag' },
-      onKeyDown: onMenuKeyDown,
-      onPointerDown: (event) => event?.stopPropagation?.(),
+      onKeyDown: onMenuKeyDown, onPointerDown: (event) => event?.stopPropagation?.(),
       onContextMenu: (event) => event?.preventDefault?.(),
     }, menu.items.map((item, index) => h('button', {
-      key: item.id,
-      type: 'button',
-      role: 'menuitem',
-      className: 'ct-menu-item',
-      'data-menu-item': item.id,
-      'data-menu-index': String(index),
-      'aria-disabled': item.disabled ? 'true' : undefined,
-      disabled: item.disabled === true,
-      tabIndex: index === menu.index ? 0 : -1,
-      ref: (node) => {
-        if (node) menuItems.current.set(index, node);
-        else menuItems.current.delete(index);
-      },
-      onMouseEnter: () => {
-        if (item.disabled || !menu) return;
-        if (menu.index === index) return;
-        setMenu((value) => (value ? { ...value, index } : value));
-      },
-      onClick: (event) => {
-        event?.stopPropagation?.();
-        event?.preventDefault?.();
-        chooseMenuItem(item);
-      },
+      key: item.id, type: 'button', role: 'menuitem', className: 'ct-menu-item',
+      'data-menu-item': item.id, 'data-menu-index': String(index),
+      'aria-disabled': item.disabled ? 'true' : undefined, disabled: item.disabled === true,
+      tabIndex: index === menu.index ? 0 : -1, ref: mapRef(store.menuItems, index),
+      onMouseEnter: () => { if (!item.disabled && menu && menu.index !== index) setMenu((value) => (value ? { ...value, index } : value)); },
+      onClick: (event) => { halt(event); chooseMenuItem(item); },
     }, item.label))) : null;
-    return h('div', {
-      className: typeof className === 'string' && className.trim() ? `ct-root ${className.trim()}` : 'ct-root',
-      'data-chrome-tabs': '',
-      'data-dragging': draggingId != null ? 'true' : undefined,
-      ref: rootRef,
-    },
+    return h('div', { className: typeof className === 'string' && className.trim() ? `ct-root ${className.trim()}` : 'ct-root',
+      'data-chrome-tabs': '', 'data-dragging': draggingId != null ? 'true' : undefined, ref: (node) => { store.root = node; } },
     h('div', {
       className: 'ct-tabs',
       // The space above tabs is a window drag region; individual tabs opt out.
       style: { WebkitAppRegion: dragRegion === false ? 'no-drag' : 'drag' },
-      role: 'tablist',
-      'aria-label': copy.tablist,
-      'aria-orientation': 'horizontal',
-      'data-chrome-tablist': '',
-      ref: scrollerRef,
-      onPointerMove,
-      onPointerUp,
-      onPointerCancel: onPointerAbort,
-      onLostPointerCapture: onPointerAbort,
+      role: 'tablist', 'aria-label': copy.tablist, 'aria-orientation': 'horizontal', 'data-chrome-tablist': '',
+      ref: (node) => { store.scroller = node; },
+      onPointerMove, onPointerUp, onPointerCancel: (event) => onPointerEnd(event, true),
+      onLostPointerCapture: (event) => onPointerEnd(event, true),
     }, list.map(renderTab)),
-    ghost,
-    menuView,
-    typeof onAdd === 'function' ? h('button', {
-      type: 'button',
-      className: 'ct-add',
-      'data-chrome-tab-add': '',
-      'aria-label': copy.newTab,
-      title: copy.newTab,
-      onClick: (event) => {
-        event?.stopPropagation?.();
-        onAdd();
-      },
-    }, '+') : null,
-    dragRegion === false ? null : h('div', {
-      className: 'ct-blank',
-      'data-window-drag': '',
-      style: { WebkitAppRegion: 'drag' },
-      'aria-hidden': 'true',
-    }),
-    h('span', {
-      className: 'ct-sr-only',
-      role: 'status',
-      'aria-live': 'polite',
-      'aria-atomic': 'true',
-      'data-chrome-tab-status': '',
-    }, announcement));
+    ghost, menuView,
+    typeof onAdd === 'function' ? h('button', { type: 'button', className: 'ct-add', 'data-chrome-tab-add': '', 'aria-label': copy.newTab, title: copy.newTab,
+      onClick: (event) => { event?.stopPropagation?.(); onAdd(); } }, '+') : null,
+    dragRegion === false ? null : h('div', { className: 'ct-blank', 'data-window-drag': '', style: { WebkitAppRegion: 'drag' }, 'aria-hidden': 'true' }),
+    h('span', { className: 'ct-sr-only', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true', 'data-chrome-tab-status': '' }, announcement));
   }
 
   return { ChromeTabStrip, css };
 }
 
 const css = [
-  '.ct-root{',
-  '--ct-height:48px;',
-  '--ct-tab-height:36px;',
-  '--ct-tab-min-width:88px;',
-  '--ct-tab-max-width:360px;',
-  '--ct-gap:2px;',
-  '--ct-inline-padding:8px;',
-  '--ct-font-size:13px;',
-  '--ct-font-size-compact:12px;',
-  '--ct-radius:var(--dsw-radius-md, 8px);',
-  '--ct-radius-sm:var(--dsw-radius-sm, 6px);',
-  '--ct-bar-bg:var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-base));',
-  '--ct-tab-active-bg:var(--dsw-alias-bg-base);',
-  '--ct-fg:var(--dsw-alias-label-primary);',
-  '--ct-fg-muted:var(--dsw-alias-label-secondary);',
-  '--ct-fg-faint:var(--dsw-alias-label-tertiary);',
-  '--ct-focus-ring:var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary));',
-  '--ct-focus-width:var(--dsw-focus-ring-width, 2px);',
-  '--ct-dot-size:8px;',
-  '--ct-dot-on:var(--dsw-alias-state-success-primary, var(--dsw-alias-brand-primary));',
-  '--ct-dot-off:var(--dsw-alias-state-idle-primary, var(--dsw-alias-label-tertiary));',
-  '--ct-hover-bg:color-mix(in srgb, var(--ct-fg) 7%, transparent);',
-  '--ct-press-bg:color-mix(in srgb, var(--ct-fg) 12%, transparent);',
-  '--ct-veil:color-mix(in srgb, var(--ct-fg) 14%, transparent);',
-  '--ct-ghost-bg:var(--ct-tab-active-bg);',
-  '--ct-ghost-shadow:var(--dsw-shadow-lv2, 0 12px 28px color-mix(in srgb, var(--ct-fg) 18%, transparent));',
-  '--ct-menu-bg:var(--dsw-alias-bg-elevated, var(--ct-tab-active-bg));',
-  'box-sizing:border-box;display:flex;align-items:stretch;gap:2px;height:var(--ct-height);min-width:0;max-width:100%;padding:0 var(--ct-inline-padding);background:var(--ct-bar-bg);color:var(--ct-fg-muted);font-family:inherit;font-size:var(--ct-font-size);line-height:1;user-select:none;-webkit-user-select:none;position:relative;',
-  '}',
-  '.ct-tabs{display:flex;align-items:flex-end;gap:var(--ct-gap);flex:0 1 auto;min-width:0;height:100%;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;overscroll-behavior-x:contain;touch-action:pan-x;-webkit-app-region:no-drag}',
-  '.ct-tabs::-webkit-scrollbar{display:none;width:0;height:0}',
-  '.ct-tab{position:relative;display:flex;align-items:center;flex:1 1 auto;min-width:var(--ct-tab-min-width);max-width:var(--ct-tab-max-width);height:var(--ct-tab-height);padding:0 4px 0 10px;box-sizing:border-box;border-radius:var(--ct-radius) var(--ct-radius) 0 0;background:transparent;color:var(--ct-fg-muted);cursor:default;touch-action:none;-webkit-app-region:no-drag}',
-  '.ct-tab:not([data-active=true]):hover,.ct-tab:not([data-active=true]):focus-within{background:var(--ct-hover-bg)}',
-  '.ct-tab[data-active=true]{background:var(--ct-tab-active-bg);color:var(--ct-fg)}',
-  '.ct-tab[data-dragging=true]{opacity:.45;background:var(--ct-hover-bg);box-shadow:inset 0 0 0 1px var(--ct-veil)}',
-  '.ct-tab[data-dragging=true] .ct-close{opacity:0;pointer-events:none}',
-  '.ct-root[data-dragging=true]{cursor:grabbing}',
-  '.ct-root[data-dragging=true] .ct-tab{cursor:grabbing}',
-  '.ct-ghost{position:absolute;left:0;top:0;z-index:40;display:flex;align-items:center;box-sizing:border-box;padding:0 4px 0 10px;border-radius:var(--ct-radius) var(--ct-radius) 0 0;background:var(--ct-ghost-bg);color:var(--ct-fg);box-shadow:var(--ct-ghost-shadow),0 0 0 1px var(--ct-veil);pointer-events:none;will-change:transform;transform-origin:50% 0;overflow:hidden;-webkit-app-region:no-drag}',
-  '.ct-tab-body{display:flex;align-items:center;gap:6px;flex:1 1 auto;min-width:0;height:100%;padding:0;border:0;border-radius:var(--ct-radius-sm);background:transparent;color:inherit;font:inherit;cursor:inherit;outline:none}',
-  '.ct-tab-body:focus-visible{outline:var(--ct-focus-width) solid var(--ct-focus-ring);outline-offset:-2px}',
-  '.ct-title{min-width:0;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-  '.ct-alias{flex:0 1 auto;min-width:0;max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ct-fg-faint);font-size:var(--ct-font-size-compact)}',
-  '.ct-marker{flex:none;width:3px;height:14px;border-radius:2px;background:var(--dsw-alias-state-idle-primary)}',
-  '.ct-marker[data-color=blue]{background:var(--dsw-alias-state-business-primary)}',
-  '.ct-marker[data-color=green]{background:var(--dsw-alias-state-success-primary)}',
-  '.ct-marker[data-color=amber]{background:var(--dsw-alias-state-warn-primary)}',
-  '.ct-marker[data-color=red]{background:var(--dsw-alias-state-error-primary)}',
-  '.ct-marker[data-color=gray]{background:var(--dsw-alias-state-idle-primary)}',
-  '.ct-dot{flex:none;width:var(--ct-dot-size);height:var(--ct-dot-size);border-radius:50%;background:var(--ct-dot-off);box-shadow:0 0 0 1px var(--ct-veil)}',
-  '.ct-dot[data-connected=true]{background:var(--ct-dot-on)}',
-  '.ct-edit{flex:none;display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;margin-left:2px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--ct-fg-faint);font-family:inherit;font-size:12px;line-height:1;cursor:pointer;opacity:0;pointer-events:none}',
-  '.ct-tab:hover .ct-edit,.ct-tab:focus-within .ct-edit,.ct-tab[data-active=true] .ct-edit{opacity:1;pointer-events:auto}',
-  '.ct-edit:hover{background:var(--ct-hover-bg);color:var(--ct-fg)}',
-  '.ct-edit:active{background:var(--ct-press-bg)}',
-  '.ct-edit:focus-visible{opacity:1;pointer-events:auto;outline:var(--ct-focus-width) solid var(--ct-focus-ring);outline-offset:0}',
-  '.ct-close{flex:none;display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;margin-left:2px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--ct-fg-faint);font-family:inherit;font-size:14px;line-height:1;cursor:pointer;opacity:0;pointer-events:none}',
-  '.ct-tab:hover .ct-close,.ct-tab:focus-within .ct-close,.ct-tab[data-active=true] .ct-close{opacity:1;pointer-events:auto}',
-  '.ct-close:hover{background:var(--ct-hover-bg);color:var(--ct-fg)}',
-  '.ct-close:active{background:var(--ct-press-bg)}',
-  '.ct-close:focus-visible{opacity:1;pointer-events:auto;outline:var(--ct-focus-width) solid var(--ct-focus-ring);outline-offset:0}',
-  '.ct-add{flex:none;display:inline-flex;align-items:center;justify-content:center;align-self:center;width:24px;height:24px;margin:0 2px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--ct-fg-muted);font-family:inherit;font-size:16px;line-height:1;cursor:pointer;-webkit-app-region:no-drag}',
-  '.ct-add:hover{background:var(--ct-hover-bg);color:var(--ct-fg)}',
-  '.ct-add:active{background:var(--ct-press-bg)}',
-  '.ct-add:focus-visible{outline:var(--ct-focus-width) solid var(--ct-focus-ring);outline-offset:0}',
-  '.ct-menu{position:fixed;z-index:60;display:flex;flex-direction:column;min-width:168px;max-width:280px;padding:4px;box-sizing:border-box;border-radius:var(--ct-radius);background:var(--ct-menu-bg);color:var(--ct-fg);box-shadow:var(--ct-ghost-shadow),0 0 0 1px var(--ct-veil);font-family:inherit;font-size:var(--ct-font-size);line-height:1.4;-webkit-app-region:no-drag}',
-  '.ct-menu-item{display:block;width:100%;box-sizing:border-box;padding:6px 10px;border:0;border-radius:var(--ct-radius-sm);background:transparent;color:inherit;font:inherit;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}',
-  '.ct-menu-item:hover:not(:disabled),.ct-menu-item:focus:not(:disabled){background:var(--ct-hover-bg);color:var(--ct-fg);outline:none}',
-  '.ct-menu-item:active:not(:disabled){background:var(--ct-press-bg)}',
-  '.ct-menu-item:disabled{opacity:.45;cursor:default}',
-  '.ct-blank{flex:1 1 auto;min-width:8px;align-self:stretch;-webkit-app-region:drag}',
-  '.ct-sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}',
-  '@keyframes ct-ghost-in{from{opacity:0}to{opacity:1}}',
-  '@media(prefers-reduced-motion:no-preference){.ct-tab,.ct-close,.ct-edit,.ct-add{transition:background-color 120ms ease,color 120ms ease,opacity 120ms ease,box-shadow 120ms ease}.ct-ghost{animation:ct-ghost-in 90ms ease-out}}',
-  '@media(prefers-reduced-motion:reduce){.ct-tab,.ct-close,.ct-edit,.ct-add,.ct-ghost{transition:none!important;animation:none!important}}',
+  '.ct-root{', '--ct-height:48px;', '--ct-tab-height:36px;',
+  '--ct-tab-min-width:88px;', '--ct-tab-max-width:360px;', '--ct-gap:2px;',
+  '--ct-inline-padding:8px;', '--ct-font-size:13px;', '--ct-font-size-compact:12px;',
+  '--ct-radius:var(--dsw-radius-md, 8px);', '--ct-radius-sm:var(--dsw-radius-sm, 6px);', '--ct-bar-bg:var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-base));',
+  '--ct-tab-active-bg:var(--dsw-alias-bg-base);', '--ct-fg:var(--dsw-alias-label-primary);', '--ct-fg-muted:var(--dsw-alias-label-secondary);',
+  '--ct-fg-faint:var(--dsw-alias-label-tertiary);', '--ct-focus-ring:var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary));', '--ct-focus-width:var(--dsw-focus-ring-width, 2px);',
+  '--ct-dot-size:8px;', '--ct-dot-on:var(--dsw-alias-state-success-primary, var(--dsw-alias-brand-primary));', '--ct-dot-off:var(--dsw-alias-state-idle-primary, var(--dsw-alias-label-tertiary));',
+  '--ct-hover-bg:color-mix(in srgb, var(--ct-fg) 7%, transparent);', '--ct-press-bg:color-mix(in srgb, var(--ct-fg) 12%, transparent);', '--ct-veil:color-mix(in srgb, var(--ct-fg) 14%, transparent);',
+  '--ct-ghost-bg:var(--ct-tab-active-bg);', '--ct-ghost-shadow:var(--dsw-shadow-lv2, 0 12px 28px color-mix(in srgb, var(--ct-fg) 18%, transparent));', '--ct-menu-bg:var(--dsw-alias-bg-elevated, var(--ct-tab-active-bg));',
+  'box-sizing:border-box;display:flex;align-items:stretch;gap:2px;height:var(--ct-height);min-width:0;max-width:100%;padding:0 var(--ct-inline-padding);background:var(--ct-bar-bg);color:var(--ct-fg-muted);font-family:inherit;font-size:var(--ct-font-size);line-height:1;user-select:none;-webkit-user-select:none;position:relative;', '}', '.ct-tabs{display:flex;align-items:flex-end;gap:var(--ct-gap);flex:0 1 auto;min-width:0;height:100%;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;overscroll-behavior-x:contain;touch-action:pan-x;-webkit-app-region:no-drag}',
+  '.ct-tabs::-webkit-scrollbar{display:none;width:0;height:0}', '.ct-tab{position:relative;display:flex;align-items:center;flex:1 1 auto;min-width:var(--ct-tab-min-width);max-width:var(--ct-tab-max-width);height:var(--ct-tab-height);padding:0 4px 0 10px;box-sizing:border-box;border-radius:var(--ct-radius) var(--ct-radius) 0 0;background:transparent;color:var(--ct-fg-muted);cursor:default;touch-action:none;-webkit-app-region:no-drag}', '.ct-tab:not([data-active=true]):hover,.ct-tab:not([data-active=true]):focus-within{background:var(--ct-hover-bg)}',
+  '.ct-tab[data-active=true]{background:var(--ct-tab-active-bg);color:var(--ct-fg)}', '.ct-tab[data-dragging=true]{opacity:.45;background:var(--ct-hover-bg);box-shadow:inset 0 0 0 1px var(--ct-veil)}', '.ct-tab[data-dragging=true] .ct-close{opacity:0;pointer-events:none}',
+  '.ct-root[data-dragging=true]{cursor:grabbing}', '.ct-root[data-dragging=true] .ct-tab{cursor:grabbing}', '.ct-ghost{position:absolute;left:0;top:0;z-index:40;display:flex;align-items:center;box-sizing:border-box;padding:0 4px 0 10px;border-radius:var(--ct-radius) var(--ct-radius) 0 0;background:var(--ct-ghost-bg);color:var(--ct-fg);box-shadow:var(--ct-ghost-shadow),0 0 0 1px var(--ct-veil);pointer-events:none;will-change:transform;transform-origin:50% 0;overflow:hidden;-webkit-app-region:no-drag}',
+  '.ct-tab-body{display:flex;align-items:center;gap:6px;flex:1 1 auto;min-width:0;height:100%;padding:0;border:0;border-radius:var(--ct-radius-sm);background:transparent;color:inherit;font:inherit;cursor:inherit;outline:none}', '.ct-tab-body:focus-visible{outline:var(--ct-focus-width) solid var(--ct-focus-ring);outline-offset:-2px}', '.ct-title{min-width:0;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+  '.ct-alias{flex:0 1 auto;min-width:0;max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ct-fg-faint);font-size:var(--ct-font-size-compact)}', '.ct-marker{flex:none;width:3px;height:14px;border-radius:2px;background:var(--dsw-alias-state-idle-primary)}', '.ct-marker[data-color=blue]{background:var(--dsw-alias-state-business-primary)}',
+  '.ct-marker[data-color=green]{background:var(--dsw-alias-state-success-primary)}', '.ct-marker[data-color=amber]{background:var(--dsw-alias-state-warn-primary)}', '.ct-marker[data-color=red]{background:var(--dsw-alias-state-error-primary)}',
+  '.ct-marker[data-color=gray]{background:var(--dsw-alias-state-idle-primary)}', '.ct-dot{flex:none;width:var(--ct-dot-size);height:var(--ct-dot-size);border-radius:50%;background:var(--ct-dot-off);box-shadow:0 0 0 1px var(--ct-veil)}', '.ct-dot[data-connected=true]{background:var(--ct-dot-on)}',
+  '.ct-edit{flex:none;display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;margin-left:2px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--ct-fg-faint);font-family:inherit;font-size:12px;line-height:1;cursor:pointer;opacity:0;pointer-events:none}', '.ct-tab:hover .ct-edit,.ct-tab:focus-within .ct-edit,.ct-tab[data-active=true] .ct-edit{opacity:1;pointer-events:auto}', '.ct-edit:hover{background:var(--ct-hover-bg);color:var(--ct-fg)}',
+  '.ct-edit:active{background:var(--ct-press-bg)}', '.ct-edit:focus-visible{opacity:1;pointer-events:auto;outline:var(--ct-focus-width) solid var(--ct-focus-ring);outline-offset:0}', '.ct-close{flex:none;display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;margin-left:2px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--ct-fg-faint);font-family:inherit;font-size:14px;line-height:1;cursor:pointer;opacity:0;pointer-events:none}',
+  '.ct-tab:hover .ct-close,.ct-tab:focus-within .ct-close,.ct-tab[data-active=true] .ct-close{opacity:1;pointer-events:auto}', '.ct-close:hover{background:var(--ct-hover-bg);color:var(--ct-fg)}', '.ct-close:active{background:var(--ct-press-bg)}',
+  '.ct-close:focus-visible{opacity:1;pointer-events:auto;outline:var(--ct-focus-width) solid var(--ct-focus-ring);outline-offset:0}', '.ct-add{flex:none;display:inline-flex;align-items:center;justify-content:center;align-self:center;width:24px;height:24px;margin:0 2px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--ct-fg-muted);font-family:inherit;font-size:16px;line-height:1;cursor:pointer;-webkit-app-region:no-drag}', '.ct-add:hover{background:var(--ct-hover-bg);color:var(--ct-fg)}',
+  '.ct-add:active{background:var(--ct-press-bg)}', '.ct-add:focus-visible{outline:var(--ct-focus-width) solid var(--ct-focus-ring);outline-offset:0}', '.ct-menu{position:fixed;z-index:60;display:flex;flex-direction:column;min-width:168px;max-width:280px;padding:4px;box-sizing:border-box;border-radius:var(--ct-radius);background:var(--ct-menu-bg);color:var(--ct-fg);box-shadow:var(--ct-ghost-shadow),0 0 0 1px var(--ct-veil);font-family:inherit;font-size:var(--ct-font-size);line-height:1.4;-webkit-app-region:no-drag}',
+  '.ct-menu-item{display:block;width:100%;box-sizing:border-box;padding:6px 10px;border:0;border-radius:var(--ct-radius-sm);background:transparent;color:inherit;font:inherit;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}', '.ct-menu-item:hover:not(:disabled),.ct-menu-item:focus:not(:disabled){background:var(--ct-hover-bg);color:var(--ct-fg);outline:none}', '.ct-menu-item:active:not(:disabled){background:var(--ct-press-bg)}',
+  '.ct-menu-item:disabled{opacity:.45;cursor:default}', '.ct-blank{flex:1 1 auto;min-width:8px;align-self:stretch;-webkit-app-region:drag}', '.ct-sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}',
+  '@keyframes ct-ghost-in{from{opacity:0}to{opacity:1}}', '@media(prefers-reduced-motion:no-preference){.ct-tab,.ct-close,.ct-edit,.ct-add{transition:background-color 120ms ease,color 120ms ease,opacity 120ms ease,box-shadow 120ms ease}.ct-ghost{animation:ct-ghost-in 90ms ease-out}}', '@media(prefers-reduced-motion:reduce){.ct-tab,.ct-close,.ct-edit,.ct-add,.ct-ghost{transition:none!important;animation:none!important}}',
   '@media(max-width:640px){.ct-root{--ct-tab-min-width:72px;--ct-tab-max-width:240px;--ct-font-size:12px;--ct-font-size-compact:11px;--ct-inline-padding:6px}.ct-alias{max-width:50%}}',
 ].join('\n');
 
@@ -3949,412 +1847,159 @@ const m12 = (() => {
 function createWorkspaceClient(deps) {
   const { window, document, ctx, createTabState, createTabController, installInputGate, createDesktopGuest, createTuiProvider, createTabOrderMemory, createTabAppearanceMemory } = deps;
   const createBrowserGuest = typeof deps.createBrowserGuest === 'function' ? deps.createBrowserGuest : null;
-  const inertTiming = Object.freeze({
-    getSnapshot: () => Object.freeze({ entries: Object.freeze([]) }),
-    subscribe: () => () => {}, begin: () => Object.freeze({ mark: () => false, finish: () => false, fail: () => false, done: true }),
-    invalidate: () => false, clear: () => {}, dispose: () => {},
-  });
-  const timing = typeof deps.createWebTiming === 'function'
-    ? deps.createWebTiming({ limit: 8, ...(typeof deps.now === 'function' ? { now: deps.now } : {}) })
-    : inertTiming;
-  const fetcher = deps.fetch ?? window.fetch.bind(window);
-  const CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
-  const error = (code) => Object.assign(new Error(code), { code });
-  const codeOf = (value) => {
-    let code;
-    try { code = typeof value === 'string' ? value : value?.code; } catch {}
-    return CODE.test(code ?? '') ? code : 'WORKSPACE_REQUEST_FAILED';
-  };
-  const identifier = (value) => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
-  let fallbackSequence = 0;
-  const uuid = () => {
-    try {
-      const value = window.crypto?.randomUUID?.();
-      if (typeof value === 'string' && value) return value;
-    } catch { /* Fall back to a monotonic identifier. */ }
-    return 'id-' + (++fallbackSequence);
-  };
-  const emit = (set) => {
-    for (const listener of [...set]) {
-      try { listener(); } catch {}
-    }
-  };
-  const listeners = new Set();
-  const connectionListeners = new Set();
-  const extensionListeners = new Set();
-  let sshRegistration = null;
-  const sshExtension = Object.freeze({
-    getSnapshot: () => sshRegistration?.extension ?? null,
-    subscribe(listener) { extensionListeners.add(listener); return () => extensionListeners.delete(listener); },
-  });
-  let infoValue = Object.freeze({ phase: 'loading', currentProfile: '', defaultCwd: '', profiles: [], currentHost: null, runtimes: [] });
-  let sshConnections = Object.freeze([]);
-  let disposed = false, disposal, navigation = 0, refreshGeneration = 0, wantedLocal = true;
-  let overlayOpen = false;
-  const refreshAbort = new AbortController();
-  const providers = new Map();
-  const tabProviders = new Map();
-  const terminalCwds = new Map();
-  const webCwdReaders = new Map();
-  const webRuntimeIds = new Map();
-  const guestOpeners = new Map();
-  const sessionTabTokens = new Map();
-  let sessionNavigation = null;
-  const sessionNavigationListeners = new Set();
-  const sessionNavigationExtension = Object.freeze({
-    getSnapshot: () => sessionNavigation,
-    subscribe(fn) { sessionNavigationListeners.add(fn); return () => sessionNavigationListeners.delete(fn); },
-  });
-  function registerSessionNavigation(extension) {
-    if (sessionNavigation) throw error('SESSION_NAVIGATION_REGISTERED');
-    sessionNavigation = extension;
-    for (const fn of sessionNavigationListeners) fn();
+  const inertTiming = Object.freeze({ getSnapshot: () => Object.freeze({ entries: Object.freeze([]) }), subscribe: () => () => {},
+    begin: () => Object.freeze({ mark: () => false, finish: () => false, fail: () => false, done: true }), invalidate: () => false, clear: () => {}, dispose: () => {} });
+  const timing = typeof deps.createWebTiming === 'function' ? deps.createWebTiming({ limit: 8, ...(typeof deps.now === 'function' ? { now: deps.now } : {}) }) : inertTiming;
+  const fetcher = deps.fetch ?? window.fetch.bind(window), CODE = /^[A-Z][A-Z0-9_]{0,63}$/, error = (code) => Object.assign(new Error(code), { code });
+  const codeOf = (value) => { let code; try { code = typeof value === 'string' ? value : value?.code; } catch {} return CODE.test(code ?? '') ? code : 'WORKSPACE_REQUEST_FAILED'; };
+  const identifier = (value) => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value), idString = (value) => typeof value === 'string' && identifier(value) ? value : ''; let fallbackSequence = 0;
+  const uuid = () => { try { const value = window.crypto?.randomUUID?.(); if (typeof value === 'string' && value) return value; } catch { /* Fall back to a monotonic identifier. */ } return 'id-' + (++fallbackSequence); };
+  const emit = (set) => { for (const listener of [...set]) { try { listener(); } catch {} } };
+  const store = (getSnapshot, set) => Object.freeze({ getSnapshot, subscribe(listener) { set.add(listener); return () => set.delete(listener); } });
+  const listeners = new Set(), connectionListeners = new Set(), extensionListeners = new Set(), sessionNavigationListeners = new Set(); let sshRegistration = null, sessionNavigation = null;
+  const sshExtension = store(() => sshRegistration?.extension ?? null, extensionListeners), sessionNavigationExtension = store(() => sessionNavigation, sessionNavigationListeners);
+  let infoValue = Object.freeze({ phase: 'loading', currentProfile: '', defaultCwd: '', profiles: [], currentHost: null, runtimes: [] }), sshConnections = Object.freeze([]);
+  let disposed = false, disposal, navigation = 0, refreshGeneration = 0, wantedLocal = true, overlayOpen = false; const refreshAbort = new AbortController();
+  const providers = new Map(), tabProviders = new Map(), terminalCwds = new Map(), webCwdReaders = new Map(), webRuntimeIds = new Map(), guestOpeners = new Map(), sessionTabTokens = new Map();
+  const registerSessionNavigation = (extension) => {
+    if (sessionNavigation) throw error('SESSION_NAVIGATION_REGISTERED'); sessionNavigation = extension; for (const fn of sessionNavigationListeners) fn();
     return () => { if (sessionNavigation !== extension) return; sessionNavigation = null; for (const fn of sessionNavigationListeners) fn(); };
-  }
-  const sessionTabs = () => tabs.getSnapshot().tabs.flatMap((tab) => {
-    const token = sessionTabTokens.get(tab.key);
-    return token ? [{ id: tab.id, identity: tab.identity, token }] : [];
-  });
-  const ownedTerminals = new Set();
-  const launchers = new Map();
-  const timings = new Map();
-  const sshTabs = new Map();
-  const sshSpecs = new Map();
+  };
+  const sessionTabs = () => tabs.getSnapshot().tabs.flatMap((tab) => { const token = sessionTabTokens.get(tab.key); return token ? [{ id: tab.id, identity: tab.identity, token }] : []; });
+  const ownedTerminals = new Set(), launchers = new Map(), timings = new Map(), sshTabs = new Map(), sshSpecs = new Map();
   // Last measured SSH round trips, used only to seed timing stage offsets. Durations
   // are numbers; host ids never leave this private map.
-  const sshMetrics = new Map();
-  let sshSequence = 0;
-  let launcherSequence = 0;
-  let instanceSequence = 0;
-  const tabs = createTabController(createTabState({ localTitle: '本地' }), {
-    onExit(id) {
-      void close(id).catch((cause) => { if (!disposed) publish({ ...infoValue, errorCode: codeOf(cause) }); });
-    },
-  });
+  const sshMetrics = new Map(); let sshSequence = 0, launcherSequence = 0, instanceSequence = 0;
+  const tabs = createTabController(createTabState({ localTitle: '本地' }), { onExit(id) { void close(id).catch((cause) => { if (!disposed) publish({ ...infoValue, errorCode: codeOf(cause) }); }); } });
   const tabById = (id) => tabs.getSnapshot().tabs.find((tab) => tab.id === id);
   // The strip already reorders live; this block only remembers the result. Identities
   // are bounded, non-secret tokens; a missing Host store degrades to "append".
-  const ORDER_DEBOUNCE_MS = 300;
-  const orderMemory = typeof createTabOrderMemory === 'function' ? createTabOrderMemory({ limit: 64 }) : null;
-  const orderKeys = new Map();
-  let orderHydrated = false;
-  let orderHydrating = null;
-  let orderTimer = null;
-  let orderDirty = false;
+  const ORDER_DEBOUNCE_MS = 300, orderMemory = typeof createTabOrderMemory === 'function' ? createTabOrderMemory({ limit: 64 }) : null; const orderKeys = new Map();
+  let orderHydrated = false, orderHydrating = null, orderTimer = null, orderDirty = false;
   const orderIdentity = (spec) => {
-    if (!spec || typeof spec !== 'object') return null;
-    const profileId = typeof spec.profileId === 'string' && identifier(spec.profileId) ? spec.profileId : '';
-    if (spec.providerId === 'local-tui') return profileId ? 'tui:' + profileId : null;
-    if (spec.providerId === 'local-web') {
-      const session = spec.sessionHost;
-      if (session && typeof session.sessionId === 'string' && identifier(session.sessionId)) return 'session:' + session.sessionId;
-      return profileId ? 'web:' + profileId : null;
-    }
-    if (spec.providerId === 'ssh-web') {
-      const hostId = typeof spec.hostId === 'string' && identifier(spec.hostId) ? spec.hostId : '';
-      return hostId ? 'ssh:' + hostId + ':' + (profileId || 'web') : null;
-    }
-    return null;
+    if (!spec || typeof spec !== 'object') return null; const profileId = idString(spec.profileId), providerId = spec.providerId; if (providerId === 'local-tui') return profileId ? 'tui:' + profileId : null;
+    if (providerId === 'local-web') return spec.sessionHost && typeof spec.sessionHost.sessionId === 'string' && identifier(spec.sessionHost.sessionId) ? 'session:' + spec.sessionHost.sessionId : profileId ? 'web:' + profileId : null;
+    const hostId = providerId === 'ssh-web' ? idString(spec.hostId) : ''; return hostId ? 'ssh:' + hostId + ':' + (profileId || 'web') : null;
   };
   const orderSlots = () => tabs.getSnapshot().tabs.map((tab) => tab.id === 'local' ? 'local' : (orderKeys.get(tab.id) ?? null));
-  const clearOrderTimer = () => {
-    if (orderTimer === null) return;
-    try { window.clearTimeout(orderTimer); } catch { /* Keep the dirty flag for the next flush. */ }
-    orderTimer = null;
-  };
+  const clearOrderTimer = () => { if (orderTimer === null) return; try { window.clearTimeout(orderTimer); } catch { /* Keep the dirty flag for the next flush. */ } orderTimer = null; };
   const saveOrderNow = (keepalive) => {
-    if (!orderMemory || !orderDirty) return;
-    orderDirty = false;
-    try {
-      const request = fetcher('/api/workspace-shell/tab-order/set', {
-        method: 'POST', credentials: 'same-origin',
-        headers: { accept: 'application/json', 'content-type': 'application/json' },
-        body: JSON.stringify({ order: orderMemory.snapshot() }),
-        ...(keepalive ? { keepalive: true } : {}),
-      });
-      void Promise.resolve(request).catch(() => {});
-    } catch { /* A preference write never blocks tab use. */ }
+    if (!orderMemory || !orderDirty) return; orderDirty = false;
+    try { void Promise.resolve(fetcher('/api/workspace-shell/tab-order/set', { method: 'POST', credentials: 'same-origin', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify({ order: orderMemory.snapshot() }), ...(keepalive ? { keepalive: true } : {}) })).catch(() => {}); } catch { /* A preference write never blocks tab use. */ }
   };
   const syncOrder = () => {
-    if (!orderMemory || disposed) return;
-    if (!orderMemory.sync(orderSlots())) return;
-    orderDirty = true;
-    clearOrderTimer();
-    try {
-      orderTimer = window.setTimeout(() => { orderTimer = null; saveOrderNow(false); }, ORDER_DEBOUNCE_MS);
-    } catch { saveOrderNow(false); }
+    if (!orderMemory || disposed || !orderMemory.sync(orderSlots())) return; orderDirty = true; clearOrderTimer();
+    try { orderTimer = window.setTimeout(() => { orderTimer = null; saveOrderNow(false); }, ORDER_DEBOUNCE_MS); } catch { saveOrderNow(false); }
   };
   const hydrateOrder = () => {
     if (!orderMemory || orderHydrated) return Promise.resolve();
-    if (!orderHydrating) {
-      orderHydrating = (async () => {
-        try {
-          const result = await api('/tab-order/get', {}, refreshAbort.signal);
-          orderMemory.hydrate(result?.order);
-        } catch { /* Older Host or unavailable storage: keep the append order. */ }
-        orderHydrated = true;
-        // A workspace opened while the read was in flight keeps its identity.
-        if (orderKeys.size) syncOrder();
-      })().finally(() => { orderHydrating = null; });
-    }
+    orderHydrating ??= (async () => {
+      try { orderMemory.hydrate((await api('/tab-order/get', {}, refreshAbort.signal))?.order); } catch { /* Older Host or unavailable storage: keep the append order. */ } orderHydrated = true;
+      // A workspace opened while the read was in flight keeps its identity.
+      if (orderKeys.size) syncOrder();
+    })().finally(() => { orderHydrating = null; });
     return orderHydrating;
   };
-  const adoptOrder = (id, spec) => {
-    const identity = orderIdentity(spec);
-    if (!identity) return;
-    orderKeys.set(id, identity);
-    if (orderMemory) syncOrder();
+  const rememberOrder = (id, spec, place) => {
+    const identity = orderIdentity(spec); if (!identity) return;
+    if (place && orderMemory) {
+      // A freshly opened tab is appended; move it into its remembered slot before returning.
+      const list = tabs.getSnapshot().tabs;
+      if (list.length > 1 && list[list.length - 1]?.id === id) {
+        const slots = orderSlots().slice(0, -1), index = orderMemory.insertionIndex(identity, slots); if (index < slots.length) try { tabs.move(id, index); } catch { /* Keep the appended position. */ }
+      }
+    }
+    orderKeys.set(id, identity); if (orderMemory) syncOrder();
     // The appearance resolver keys off the same identity; publish it now so a
     // converted launcher shows its custom display before the provider is ready.
     notifyAppearance();
   };
-  // A freshly opened tab is appended; move it into its remembered slot before returning.
-  const placeOrder = (id, spec) => {
-    const identity = orderIdentity(spec);
-    if (!identity) return;
-    if (orderMemory) {
-      const list = tabs.getSnapshot().tabs;
-      if (list.length > 1 && list[list.length - 1]?.id === id) {
-        const slots = orderSlots().slice(0, -1);
-        const index = orderMemory.insertionIndex(identity, slots);
-        if (index < slots.length) {
-          try { tabs.move(id, index); } catch { /* Keep the appended position. */ }
-        }
-      }
-    }
-    orderKeys.set(id, identity);
-    if (orderMemory) syncOrder();
-    notifyAppearance();
-  };
+  const adoptOrder = (id, spec) => rememberOrder(id, spec, false), placeOrder = (id, spec) => rememberOrder(id, spec, true);
   // Custom tab display is a per-identity preference like tab order. Editing is
   // offered only after the first Host read succeeds, so a full-list save can
   // never overwrite appearance records this Client never saw.
-  const appearanceMemory = typeof createTabAppearanceMemory === 'function' ? createTabAppearanceMemory({ limit: 64 }) : null;
-  const appearanceListeners = new Set();
-  let appearanceRevision = Object.freeze({ revision: 0 });
-  let appearanceReady = false;
-  let appearanceHydrated = false;
-  let appearanceHydrating = null;
-  const notifyAppearance = () => {
-    appearanceRevision = Object.freeze({ revision: appearanceRevision.revision + 1 });
-    emit(appearanceListeners);
-  };
-  const appearance = Object.freeze({
-    getSnapshot: () => appearanceRevision,
-    subscribe(listener) { appearanceListeners.add(listener); return () => appearanceListeners.delete(listener); },
-  });
-  const appearanceColors = Object.freeze([...(appearanceMemory?.colors ?? [])]);
+  const appearanceMemory = typeof createTabAppearanceMemory === 'function' ? createTabAppearanceMemory({ limit: 64 }) : null; const appearanceListeners = new Set();
+  let appearanceRevision = Object.freeze({ revision: 0 }), appearanceReady = false, appearanceHydrated = false, appearanceHydrating = null;
+  const notifyAppearance = () => { appearanceRevision = Object.freeze({ revision: appearanceRevision.revision + 1 }); emit(appearanceListeners); };
+  const appearance = store(() => appearanceRevision, appearanceListeners), appearanceColors = Object.freeze([...(appearanceMemory?.colors ?? [])]);
   const hydrateAppearance = () => {
-    if (disposed) return Promise.resolve(false);
-    if (!appearanceMemory || appearanceHydrated) return Promise.resolve(appearanceReady);
-    if (!appearanceHydrating) {
-      appearanceHydrating = (async () => {
-        try {
-          const result = await api('/tab-appearance/get', {}, refreshAbort.signal);
-          if (disposed) return false;
-          if (result?.available === true) {
-            appearanceMemory.hydrate(result.entries);
-            appearanceReady = true;
-          }
-        } catch { /* Older or unavailable Host: keep the editor off. */ }
-        if (disposed) return false;
-        appearanceHydrated = true;
-        // A successful empty read still enables editing; notify unconditionally.
-        notifyAppearance();
-        return appearanceReady;
-      })().finally(() => { appearanceHydrating = null; });
-    }
+    if (disposed) return Promise.resolve(false); if (!appearanceMemory || appearanceHydrated) return Promise.resolve(appearanceReady);
+    appearanceHydrating ??= (async () => {
+      try { const result = await api('/tab-appearance/get', {}, refreshAbort.signal); if (disposed) return false; if (result?.available === true) { appearanceMemory.hydrate(result.entries); appearanceReady = true; } } catch { /* Older or unavailable Host: keep the editor off. */ }
+      if (disposed) return false; appearanceHydrated = true;
+      // A successful empty read still enables editing; notify unconditionally.
+      notifyAppearance(); return appearanceReady;
+    })().finally(() => { appearanceHydrating = null; });
     return appearanceHydrating;
   };
   const appearanceIdentity = (tab) => {
-    if (!tab) return null;
-    if (tab.id === 'local') return 'local';
-    const known = orderKeys.get(tab.id);
-    if (known) return known;
-    const source = sshTabs.get(tab.id);
-    if (source) return 'ssh:' + source.hostId + ':' + (source.profileId || 'web');
-    const providerId = tabProviders.get(tab.id);
-    if (providerId === 'local-tui' && typeof tab.profileId === 'string' && identifier(tab.profileId)) return 'tui:' + tab.profileId;
-    if (providerId === 'local-web' && typeof tab.profileId === 'string' && identifier(tab.profileId)) return 'web:' + tab.profileId;
-    return null;
+    if (!tab) return null; if (tab.id === 'local') return 'local'; const known = orderKeys.get(tab.id); if (known) return known;
+    const source = sshTabs.get(tab.id); if (source) return 'ssh:' + source.hostId + ':' + (source.profileId || 'web'); const providerId = tabProviders.get(tab.id);
+    const profileId = providerId === 'local-tui' || providerId === 'local-web' ? idString(tab.profileId) : ''; return profileId ? (providerId === 'local-tui' ? 'tui:' : 'web:') + profileId : null;
   };
-  function getTabAppearance(tab) {
-    if (!appearanceMemory) return null;
-    const identity = appearanceIdentity(tab);
-    if (!identity) return null;
-    return appearanceMemory.get(identity) ?? null;
-  }
-  function canCustomizeTab(tab) {
-    return !!appearanceMemory && appearanceReady && appearanceIdentity(tab) !== null;
-  }
-  async function setTabAppearance(id, value) {
-    if (disposed) throw error('WORKSPACE_DISPOSED');
-    const tab = tabById(id);
-    const identity = appearanceIdentity(tab);
-    if (!appearanceMemory || !identity) throw error('TAB_APPEARANCE_UNAVAILABLE');
-    await hydrateAppearance();
-    if (disposed) throw error('WORKSPACE_DISPOSED');
-    if (!appearanceReady) throw error('TAB_APPEARANCE_UNAVAILABLE');
-    let plan;
-    try { plan = appearanceMemory.prepare(identity, value); } catch { throw error('TAB_APPEARANCE_INVALID'); }
-    if (!plan.changed) return true;
-    const result = await api('/tab-appearance/set', { entries: plan.entries });
-    if (result?.saved !== true) throw error('TAB_APPEARANCE_UNSAVED');
-    if (disposed) return true;
-    if (appearanceMemory.hydrate(plan.entries)) notifyAppearance();
-    return true;
-  }
-  const gate = installInputGate(ctx.get?.('shortcuts') ?? ctx.shortcuts);
-  const bridge = window.dshDesktop?.browser;
-  const desktopUsable = ['acquire', 'release', 'onOpenRequested'].every((key) => typeof bridge?.[key] === 'function');
-  const browserUsable = typeof createBrowserGuest === 'function';
-  const canWeb = gate.supported && (desktopUsable || browserUsable);
-  const canTui = gate.supported;
-  let ownerId;
-  try { ownerId = window.sessionStorage.getItem('workspace-shell.owner.v1'); } catch {}
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(ownerId ?? '')) {
-    ownerId = 'window-' + uuid();
-    try { window.sessionStorage.setItem('workspace-shell.owner.v1', ownerId); } catch {}
-  }
-  const publish = (value) => {
-    infoValue = Object.freeze({ currentHost: null, ...value });
-    emit(listeners);
+  const getTabAppearance = (tab) => { const identity = appearanceMemory && appearanceIdentity(tab); return identity ? appearanceMemory.get(identity) ?? null : null; };
+  const canCustomizeTab = (tab) => !!appearanceMemory && appearanceReady && appearanceIdentity(tab) !== null;
+  const setTabAppearance = async (id, value) => {
+    if (disposed) throw error('WORKSPACE_DISPOSED'); const identity = appearanceIdentity(tabById(id)); if (!appearanceMemory || !identity) throw error('TAB_APPEARANCE_UNAVAILABLE'); await hydrateAppearance();
+    if (disposed) throw error('WORKSPACE_DISPOSED'); if (!appearanceReady) throw error('TAB_APPEARANCE_UNAVAILABLE');
+    let plan; try { plan = appearanceMemory.prepare(identity, value); } catch { throw error('TAB_APPEARANCE_INVALID'); } if (!plan.changed) return true;
+    if ((await api('/tab-appearance/set', { entries: plan.entries }))?.saved !== true) throw error('TAB_APPEARANCE_UNSAVED'); if (!disposed && appearanceMemory.hydrate(plan.entries)) notifyAppearance(); return true;
   };
-  const publishConnections = (value) => {
-    sshConnections = Object.freeze(value);
-    emit(connectionListeners);
-  };
-  const info = Object.freeze({ getSnapshot: () => infoValue, subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); } });
-  const connections = Object.freeze({
-    getSnapshot: () => sshConnections,
-    subscribe: (listener) => { connectionListeners.add(listener); return () => connectionListeners.delete(listener); },
-  });
+  const gate = installInputGate(ctx.get?.('shortcuts') ?? ctx.shortcuts), bridge = window.dshDesktop?.browser; const desktopUsable = ['acquire', 'release', 'onOpenRequested'].every((key) => typeof bridge?.[key] === 'function');
+  const browserUsable = typeof createBrowserGuest === 'function', canWeb = gate.supported && (desktopUsable || browserUsable), canTui = gate.supported;
+  let ownerId; try { ownerId = window.sessionStorage.getItem('workspace-shell.owner.v1'); } catch {}
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(ownerId ?? '')) { ownerId = 'window-' + uuid(); try { window.sessionStorage.setItem('workspace-shell.owner.v1', ownerId); } catch {} }
+  const publish = (value) => { infoValue = Object.freeze({ currentHost: null, ...value }); emit(listeners); }; const publishConnections = (value) => { sshConnections = Object.freeze(value); emit(connectionListeners); };
+  const info = store(() => infoValue, listeners), connections = store(() => sshConnections, connectionListeners);
   // Routes that wait on subprocess startup or exit answer with 202 + a job id;
   // the outcome is read back through short job/get polls, so no request is
   // ever held open while the work runs. The caller's signal cancels the job.
   const jobDelay = (ms, signal) => new Promise((resolve, reject) => {
-    if (signal?.aborted) { reject(error('OPERATION_CANCELLED')); return; }
-    const timer = setTimeout(() => { signal?.removeEventListener?.('abort', onAbort); resolve(); }, ms);
-    const onAbort = () => { clearTimeout(timer); reject(error('OPERATION_CANCELLED')); };
-    signal?.addEventListener?.('abort', onAbort, { once: true });
+    if (signal?.aborted) return reject(error('OPERATION_CANCELLED')); const timer = setTimeout(() => { signal?.removeEventListener?.('abort', onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(timer); reject(error('OPERATION_CANCELLED')); }; signal?.addEventListener?.('abort', onAbort, { once: true });
   });
   async function api(path, input = {}, signal) {
-    let response, value;
-    const post = (target, payload, extra) => fetcher('/api/workspace-shell' + target, { method: 'POST', credentials: 'same-origin',
-      headers: { accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(payload), ...extra, signal: extra?.signal ?? signal });
-    try {
-      response = await post(path, input);
-      value = await response.json();
-    } catch (cause) { throw error(signal?.aborted ? 'OPERATION_CANCELLED' : 'WORKSPACE_UNREACHABLE'); }
-    if (!response.ok || value?.ok !== true) throw error(codeOf(value?.error));
+    const post = (target, payload, extra) => fetcher('/api/workspace-shell' + target, { method: 'POST', credentials: 'same-origin', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(payload), ...extra, signal: extra?.signal ?? signal });
+    const transportError = () => error(signal?.aborted ? 'OPERATION_CANCELLED' : 'WORKSPACE_UNREACHABLE'); let response, value;
+    try { response = await post(path, input); value = await response.json(); } catch { throw transportError(); } if (!response.ok || value?.ok !== true) throw error(codeOf(value?.error));
     if (response.status === 202 && typeof value.job?.id === 'string') {
       for (;;) {
-        if (signal?.aborted) {
-          void post('/job/cancel', { id: value.job.id }, { signal: undefined, keepalive: true }).catch(() => {});
-          throw error('OPERATION_CANCELLED');
-        }
-        let state;
-        try { state = await (await post('/job/get', { id: value.job.id })).json(); } catch (cause) { throw error(signal?.aborted ? 'OPERATION_CANCELLED' : 'WORKSPACE_UNREACHABLE'); }
-        if (state?.ok !== true || !state.result) throw error(codeOf(state?.error));
-        const job = state.result;
-        if (job.phase === 'done') { value = { ok: true, result: job.result }; break; }
-        if (job.phase === 'failed') { value = { ok: false, error: job.error }; break; }
-        await jobDelay(150, signal);
+        if (signal?.aborted) { void post('/job/cancel', { id: value.job.id }, { signal: undefined, keepalive: true }).catch(() => {}); throw error('OPERATION_CANCELLED'); }
+        let state; try { state = await (await post('/job/get', { id: value.job.id })).json(); } catch { throw transportError(); } if (state?.ok !== true || !state.result) throw error(codeOf(state?.error));
+        const job = state.result; if (job.phase === 'done' || job.phase === 'failed') { value = job.phase === 'done' ? { ok: true, result: job.result } : { ok: false, error: job.error }; break; } await jobDelay(150, signal);
       }
       if (value?.ok !== true) throw error(codeOf(value.error));
     }
-    if (path === '/tui/open' && typeof value.result?.runtimeId === 'string') { ownedTerminals.add(value.result.runtimeId); void refresh(); }
-    if (path === '/runtime/stop') ownedTerminals.delete(input.runtimeId);
+    if (path === '/tui/open' && typeof value.result?.runtimeId === 'string') { ownedTerminals.add(value.result.runtimeId); void refresh(); } if (path === '/runtime/stop') ownedTerminals.delete(input.runtimeId);
     return value.result;
   }
-  const viewCounts = () => {
-    const counts = new Map();
-    const live = tabs.getSnapshot().tabs;
-    for (const [key, runtimeId] of webRuntimeIds) {
-      if (live.some((tab) => tab.kind === 'profile-ui' && tab.key === key)) counts.set(runtimeId, (counts.get(runtimeId) ?? 0) + 1);
-    }
-    return counts;
-  };
-  const withViews = (runtimes) => {
-    const counts = viewCounts();
-    return Object.freeze(runtimes.map((runtime) => Object.freeze({
-      ...runtime, source: runtime.source === 'ssh' ? 'ssh' : 'local', views: counts.get(runtime.id) ?? 0,
-    })));
-  };
+  const viewCounts = () => { const counts = new Map(), live = tabs.getSnapshot().tabs; for (const [key, runtimeId] of webRuntimeIds) if (live.some((tab) => tab.kind === 'profile-ui' && tab.key === key)) counts.set(runtimeId, (counts.get(runtimeId) ?? 0) + 1); return counts; };
+  const withViews = (runtimes) => { const counts = viewCounts(); return Object.freeze(runtimes.map((runtime) => Object.freeze({ ...runtime, source: runtime.source === 'ssh' ? 'ssh' : 'local', views: counts.get(runtime.id) ?? 0 }))); };
   // Refresh private view counts without a round trip; the Host list stays truthful.
-  const syncViews = () => {
-    if (disposed || infoValue.phase !== 'ready') return;
-    const counts = viewCounts();
-    if (!infoValue.runtimes.some((runtime) => runtime.views !== (counts.get(runtime.id) ?? 0))) return;
-    publish({ ...infoValue, runtimes: withViews(infoValue.runtimes) });
-  };
-  const mapProfile = (item) => Object.freeze({
-    id: item.id, isCurrent: item.isCurrent === true, web: item.web === true, tui: item.tui === true,
-    ...['dsh-tui', 'pi-tui', 'generic-tui'].includes(item.tuiFlavor) ? { tuiFlavor: item.tuiFlavor } : {},
-  });
-  const UPGRADE_PHASES = new Set(['running', 'done', 'failed']);
-  const UPGRADE_STEPS = new Set(['backup', 'dsh', 'stop', 'write', 'install', 'validate']);
+  const syncViews = () => { if (disposed || infoValue.phase !== 'ready') return; const counts = viewCounts(); if (infoValue.runtimes.some((runtime) => runtime.views !== (counts.get(runtime.id) ?? 0))) publish({ ...infoValue, runtimes: withViews(infoValue.runtimes) }); };
+  const mapProfile = (item) => Object.freeze({ id: item.id, isCurrent: item.isCurrent === true, web: item.web === true, tui: item.tui === true, ...(['dsh-tui', 'pi-tui', 'generic-tui'].includes(item.tuiFlavor) ? { tuiFlavor: item.tuiFlavor } : {}) });
+  const UPGRADE_PHASES = new Set(['running', 'done', 'failed']), UPGRADE_STEPS = new Set(['backup', 'dsh', 'stop', 'write', 'install', 'validate']);
   const mapUpgrade = (value) => {
     if (!value || typeof value !== 'object' || !UPGRADE_PHASES.has(value.phase)) return null;
-    const step = UPGRADE_STEPS.has(value.step) ? value.step : null;
-    const errorCode = typeof value.error === 'string' && CODE.test(value.error) ? value.error : null;
-    const ignoredBuilds = Array.isArray(value.ignoredBuilds)
-      ? value.ignoredBuilds.filter((name) => typeof name === 'string' && /^[A-Za-z0-9@/._#%+:~-]{1,512}$/.test(name)).slice(0, 32)
-      : [];
-    return Object.freeze({
-      phase: value.phase,
-      ...(step ? { step } : {}),
-      ...(errorCode ? { error: errorCode } : {}),
-      ...(ignoredBuilds.length ? { ignoredBuilds: Object.freeze(ignoredBuilds) } : {}),
-    });
+    const step = UPGRADE_STEPS.has(value.step) ? value.step : null, errorCode = typeof value.error === 'string' && CODE.test(value.error) ? value.error : null;
+    const ignoredBuilds = Array.isArray(value.ignoredBuilds) ? value.ignoredBuilds.filter((name) => typeof name === 'string' && /^[A-Za-z0-9@/._#%+:~-]{1,512}$/.test(name)).slice(0, 32) : [];
+    return Object.freeze({ phase: value.phase, ...(step ? { step } : {}), ...(errorCode ? { error: errorCode } : {}), ...(ignoredBuilds.length ? { ignoredBuilds: Object.freeze(ignoredBuilds) } : {}) });
   };
-  const mapVersionState = (item) => {
-    const upgrade = mapUpgrade(item.upgrade);
-    return {
-      ...(typeof item.dshVersion === 'string' && item.dshVersion ? { dshVersion: item.dshVersion } : { dshVersion: null }),
-      ...(typeof item.latestDshVersion === 'string' && item.latestDshVersion ? { latestDshVersion: item.latestDshVersion } : { latestDshVersion: null }),
-      checking: item.checking === true,
-      upgradeAvailable: item.upgradeAvailable === true,
-      ...(typeof item.alignPending === 'boolean' ? { alignPending: item.alignPending } : {}),
-      ...(upgrade ? { upgrade } : {}),
-    };
-  };
-  const mapCurrentHost = (value) => {
-    if (!value || typeof value !== 'object' || typeof value.profileId !== 'string') return null;
-    return Object.freeze({ profileId: value.profileId, ...mapVersionState(value) });
-  };
-  const mapRuntime = (item) => Object.freeze({
-    id: item.id, kind: item.kind, profileId: item.profileId, phase: item.phase, canStop: item.canStop === true,
-    ...(item.source === 'ssh' ? { source: 'ssh' } : {}),
-    ...mapVersionState(item),
-  });
-  let refreshRetry = null;
-  let refreshFailures = 0;
-  const retryRefresh = () => {
-    if (disposed || refreshRetry) return;
-    refreshFailures += 1;
-    if (refreshFailures > 5) return;
-    refreshRetry = setTimeout(() => {
-      refreshRetry = null;
-      void refresh();
-    }, Math.min(5_000, 500 * 2 ** (refreshFailures - 1)));
-    refreshRetry.unref?.();
-  };
-
+  const mapVersionState = (item) => { const upgrade = mapUpgrade(item.upgrade), text = (value) => typeof value === 'string' && value ? value : null; return { dshVersion: text(item.dshVersion), latestDshVersion: text(item.latestDshVersion), checking: item.checking === true, upgradeAvailable: item.upgradeAvailable === true, ...(typeof item.alignPending === 'boolean' ? { alignPending: item.alignPending } : {}), ...(upgrade ? { upgrade } : {}) }; };
+  const mapCurrentHost = (value) => !value || typeof value !== 'object' || typeof value.profileId !== 'string' ? null : Object.freeze({ profileId: value.profileId, ...mapVersionState(value) });
+  const mapRuntime = (item) => Object.freeze({ id: item.id, kind: item.kind, profileId: item.profileId, phase: item.phase, canStop: item.canStop === true, ...(item.source === 'ssh' ? { source: 'ssh' } : {}), ...mapVersionState(item) });
+  let refreshRetry = null, refreshFailures = 0; const clearRefreshRetry = () => { if (refreshRetry) { clearTimeout(refreshRetry); refreshRetry = null; } };
+  const retryRefresh = () => { if (disposed || refreshRetry || ++refreshFailures > 5) return; refreshRetry = setTimeout(() => { refreshRetry = null; void refresh(); }, Math.min(5_000, 500 * 2 ** (refreshFailures - 1))); refreshRetry.unref?.(); };
   async function refresh() {
-    if (disposed) return false;
-    const generation = ++refreshGeneration;
+    if (disposed) return false; const generation = ++refreshGeneration;
     try {
       // Hydrate remembered tab order and display preferences before exposing the
       // catalog, so opening a workspace does not briefly show the default slot or
       // name. A failed preference read degrades to defaults.
-      const [result] = await Promise.all([api('/catalog', { ownerId }, refreshAbort.signal), hydrateOrder(), hydrateAppearance()]);
-      if (disposed || generation !== refreshGeneration) return false;
+      const [result] = await Promise.all([api('/catalog', { ownerId }, refreshAbort.signal), hydrateOrder(), hydrateAppearance()]); if (disposed || generation !== refreshGeneration) return false;
       if (typeof result?.currentProfile !== 'string' || !Array.isArray(result.profiles) || !Array.isArray(result.runtimes)) throw error('WORKSPACE_INVALID_CATALOG');
-      const profiles = result.profiles.slice(0, 256).filter((item) => typeof item?.id === 'string').map(mapProfile);
-      const runtimes = withViews(result.runtimes.slice(0, 128).filter((item) => typeof item?.id === 'string').map(mapRuntime));
-      refreshFailures = 0;
-      if (refreshRetry) { clearTimeout(refreshRetry); refreshRetry = null; }
+      const profiles = result.profiles.slice(0, 256).filter((item) => typeof item?.id === 'string').map(mapProfile), runtimes = withViews(result.runtimes.slice(0, 128).filter((item) => typeof item?.id === 'string').map(mapRuntime));
+      refreshFailures = 0; clearRefreshRetry();
       publish({ phase: 'ready', currentProfile: result.currentProfile, defaultCwd: typeof result.defaultCwd === 'string' ? result.defaultCwd : '', profiles: Object.freeze(profiles), currentHost: mapCurrentHost(result.currentHost), runtimes });
       return true;
     } catch (cause) {
@@ -4368,193 +2013,86 @@ function createWorkspaceClient(deps) {
       return false;
     }
   }
-  async function activate(id) {
-    if (disposed || !tabs.getSnapshot().tabs.some((tab) => tab.id === id)) return false;
-    if (id !== 'local' && deps.isFrameActive && !deps.isFrameActive()) return false;
-    const ticket = ++navigation;
-    if (gate.supported ? !await gate.setLocal(id === 'local' && !overlayOpen) : id !== 'local') return false;
-    if (disposed || ticket !== navigation) return false;
-    if (!tabs.getSnapshot().tabs.some((tab) => tab.id === id)) {
-      wantedLocal = tabs.getSnapshot().activeId === 'local';
-      await gate.setLocal(wantedLocal && !overlayOpen);
-      return false;
-    }
-    wantedLocal = id === 'local';
-    return tabs.activate(id);
-  }
-  async function setOverlay(value) {
-    if (disposed) return false;
-    if (overlayOpen === (value === true)) return true;
-    overlayOpen = value === true;
-    const ticket = ++navigation;
-    const ok = !gate.supported || await gate.setLocal(tabs.getSnapshot().activeId === 'local' && !overlayOpen);
-    if (!ok && !disposed && ticket === navigation) publish({ ...infoValue, errorCode: 'WORKSPACE_INPUT_GATE_FAILED' });
-    return ok && !disposed && ticket === navigation;
-  }
-  const forget = (id) => {
-    const tab = tabById(id);
-    if (tab) sshSpecs.delete(tab.key);
-    tabProviders.delete(id);
-    launchers.delete(id);
-    sshTabs.delete(id);
+  const activate = async (id) => {
+    if (disposed || !tabById(id) || (id !== 'local' && deps.isFrameActive && !deps.isFrameActive())) return false; const ticket = ++navigation;
+    if (gate.supported ? !await gate.setLocal(id === 'local' && !overlayOpen) : id !== 'local') return false; if (disposed || ticket !== navigation) return false;
+    if (!tabById(id)) { wantedLocal = tabs.getSnapshot().activeId === 'local'; await gate.setLocal(wantedLocal && !overlayOpen); return false; } wantedLocal = id === 'local'; return tabs.activate(id);
   };
-  const restoreLocal = () => {
-    wantedLocal = true;
-    return gate.setLocal(!overlayOpen);
+  const setOverlay = async (value) => {
+    if (disposed) return false; if (overlayOpen === (value === true)) return true; overlayOpen = value === true;
+    const ticket = ++navigation, ok = !gate.supported || await gate.setLocal(tabs.getSnapshot().activeId === 'local' && !overlayOpen);
+    if (!ok && !disposed && ticket === navigation) publish({ ...infoValue, errorCode: 'WORKSPACE_INPUT_GATE_FAILED' }); return ok && !disposed && ticket === navigation;
   };
-  async function close(id) {
-    if (disposed || id === 'local') return false;
-    if (tabs.getSnapshot().activeId === id && !await activate('local')) throw error('WORKSPACE_INPUT_GATE_FAILED');
-    const result = await tabs.close(id);
-    forget(id);
-    void refresh();
-    return result;
-  }
-  async function closeViews() {
-    if (disposed) return;
-    if (!await activate('local')) throw error('WORKSPACE_INPUT_GATE_FAILED');
-    await Promise.all(tabs.getSnapshot().tabs.filter((tab) => tab.closable).map((tab) => close(tab.id)));
-  }
+  const forget = (id) => { const tab = tabById(id); if (tab) sshSpecs.delete(tab.key); tabProviders.delete(id); launchers.delete(id); sshTabs.delete(id); };
+  const close = async (id) => {
+    if (disposed || id === 'local') return false; if (tabs.getSnapshot().activeId === id && !await activate('local')) throw error('WORKSPACE_INPUT_GATE_FAILED');
+    const result = await tabs.close(id); forget(id); void refresh(); return result;
+  };
+  const closeViews = async () => {
+    if (disposed) return; if (!await activate('local')) throw error('WORKSPACE_INPUT_GATE_FAILED'); await Promise.all(tabs.getSnapshot().tabs.filter((tab) => tab.closable).map((tab) => close(tab.id)));
+  };
   // The Guest performs the restart on the Host's own origin: it keeps the port,
   // reports busy work, and reloads the page once the Host is back. The Shell
   // only owns the entry (the tab menu) and the transport to that Guest.
-  async function restartTab(tabId, mode) {
-    if (disposed) throw error('WORKSPACE_DISPOSED');
-    const tab = tabById(tabId);
-    if (!tab) throw error('TAB_NOT_FOUND');
-    if (tab.kind !== 'profile-ui' || tab.id === 'local') throw error('TAB_RESTART_UNSUPPORTED');
-    if (mode !== 'now' && mode !== 'wait') throw error('TAB_RESTART_INVALID_MODE');
-    const value = await tabs.invoke(tabId, 'restartHost', mode);
-    if (value?.ok === true) return true;
+  const restartTab = async (tabId, mode) => {
+    if (disposed) throw error('WORKSPACE_DISPOSED'); const tab = tabById(tabId); if (!tab) throw error('TAB_NOT_FOUND'); if (tab.kind !== 'profile-ui' || tab.id === 'local') throw error('TAB_RESTART_UNSUPPORTED');
+    if (mode !== 'now' && mode !== 'wait') throw error('TAB_RESTART_INVALID_MODE'); const value = await tabs.invoke(tabId, 'restartHost', mode); if (value?.ok === true) return true;
     throw error(typeof value?.code === 'string' && CODE.test(value.code) ? value.code : 'HOST_RESTART_UNAVAILABLE');
-  }
+  };
+  const prune = (map, keep) => { let removed = false; for (const key of map.keys()) if (!keep(key)) { map.delete(key); removed = true; } return removed; };
   const offTabs = tabs.subscribe(() => {
-    const snapshot = tabs.getSnapshot();
-    const hasId = (id) => snapshot.tabs.some((tab) => tab.id === id);
-    const hasKey = (key) => snapshot.tabs.some((tab) => tab.key === key);
-    let orderRemoved = false;
-    for (const id of tabProviders.keys()) if (!hasId(id)) tabProviders.delete(id);
-    for (const id of launchers.keys()) if (!hasId(id)) launchers.delete(id);
-    for (const id of sshTabs.keys()) if (!hasId(id)) sshTabs.delete(id);
-    for (const id of orderKeys.keys()) {
-      if (hasId(id)) continue;
-      orderKeys.delete(id);
-      orderRemoved = true;
-    }
-    for (const key of sshSpecs.keys()) if (!hasKey(key)) sshSpecs.delete(key);
-    for (const key of terminalCwds.keys()) if (!hasKey(key)) terminalCwds.delete(key);
-    for (const key of webCwdReaders.keys()) if (!hasKey(key)) webCwdReaders.delete(key);
-    for (const key of webRuntimeIds.keys()) if (!hasKey(key)) webRuntimeIds.delete(key);
+    const snapshot = tabs.getSnapshot(), hasId = (id) => !!snapshot.tabs.find((tab) => tab.id === id), hasKey = (key) => !!snapshot.tabs.find((tab) => tab.key === key);
+    prune(tabProviders, hasId); prune(launchers, hasId); prune(sshTabs, hasId); const orderRemoved = prune(orderKeys, hasId);
+    prune(sshSpecs, hasKey); prune(terminalCwds, hasKey); prune(webCwdReaders, hasKey); prune(webRuntimeIds, hasKey);
     // A close keeps the identity's remembered slot for the next open.
-    if (orderRemoved) syncOrder();
-    syncViews();
+    if (orderRemoved) syncOrder(); syncViews();
     // A surface unmount/error boundary can close outside the normal toolbar path.
     if (!disposed && snapshot.activeId === 'local' && !wantedLocal) {
-      wantedLocal = true; const restore = ++navigation;
-      void gate.setLocal(!overlayOpen).then((ok) => { if (!ok && !disposed && restore === navigation) publish({ ...infoValue, errorCode: 'WORKSPACE_INPUT_GATE_FAILED' }); });
+      wantedLocal = true; const restore = ++navigation; void gate.setLocal(!overlayOpen).then((ok) => { if (!ok && !disposed && restore === navigation) publish({ ...infoValue, errorCode: 'WORKSPACE_INPUT_GATE_FAILED' }); });
     }
   });
-  for (const kind of ['profile-ui', 'terminal', 'browser']) tabs.registerProvider(kind, { open(spec, options) {
-    const provider = providers.get(spec.providerId);
-    if (!provider || provider.kind !== kind) throw error('TAB_PROVIDER_UNAVAILABLE');
-    return provider.open(spec, options);
-  } });
+  const PROVIDER_KINDS = ['profile-ui', 'terminal', 'browser'];
+  for (const kind of PROVIDER_KINDS) tabs.registerProvider(kind, { open(spec, options) { const provider = providers.get(spec.providerId); if (!provider || provider.kind !== kind) throw error('TAB_PROVIDER_UNAVAILABLE'); return provider.open(spec, options); } });
   function registerProvider(id, provider) {
-    if (disposed) throw error('WORKSPACE_DISPOSED');
-    if (!/^[a-z][a-z0-9-]{0,63}$/.test(id) || !['profile-ui', 'terminal', 'browser'].includes(provider?.kind) || typeof provider.open !== 'function') throw error('WORKSPACE_INVALID_PROVIDER');
-    if (providers.has(id)) throw error('TAB_PROVIDER_REGISTERED');
-    providers.set(id, provider);
-    let removal;
+    if (disposed) throw error('WORKSPACE_DISPOSED'); if (!/^[a-z][a-z0-9-]{0,63}$/.test(id) || !PROVIDER_KINDS.includes(provider?.kind) || typeof provider.open !== 'function') throw error('WORKSPACE_INVALID_PROVIDER');
+    if (providers.has(id)) throw error('TAB_PROVIDER_REGISTERED'); providers.set(id, provider); let removal;
     return () => {
-      if (removal) return removal;
-      if (providers.get(id) === provider) providers.delete(id);
-      removal = Promise.all(tabs.getSnapshot().tabs.filter((tab) => tab.key.startsWith(id + ':')).map((tab) => tabs.close(tab.id)));
-      removal.catch(() => {});
-      return removal;
+      if (removal) return removal; if (providers.get(id) === provider) providers.delete(id); removal = Promise.all(tabs.getSnapshot().tabs.filter((tab) => tab.key.startsWith(id + ':')).map((tab) => tabs.close(tab.id)));
+      removal.catch(() => {}); return removal;
     };
   }
   async function open(spec) {
-    if (deps.isFrameActive && !deps.isFrameActive()) throw error('WORKSPACE_FRAME_INACTIVE');
-    if (disposed) throw error('WORKSPACE_DISPOSED');
-    const provider = providers.get(spec?.providerId);
+    if (deps.isFrameActive && !deps.isFrameActive()) throw error('WORKSPACE_FRAME_INACTIVE'); if (disposed) throw error('WORKSPACE_DISPOSED'); const provider = providers.get(spec?.providerId);
     if (!provider) throw error('TAB_PROVIDER_UNAVAILABLE');
     // SSH views carry an already-authorized loopback URL; the Host list's attach path
     // carries a runtimeId. Neither may be combined into a profile-name lookup.
     const merged = { ...spec, kind: provider.kind, key: spec.providerId + ':' + spec.key };
-    if (!merged.sessionHost && !merged.runtimeId && !merged.url && spec.providerId === 'local-web' && infoValue.phase === 'ready' && spec.profileId === infoValue.currentProfile) {
-      await activate('local'); return 'local';
-    }
+    if (!merged.sessionHost && !merged.runtimeId && !merged.url && spec.providerId === 'local-web' && infoValue.phase === 'ready' && spec.profileId === infoValue.currentProfile) { await activate('local'); return 'local'; }
     const token = tokenFor(merged.key, { source: spec.ssh ? 'ssh' : 'local', profile: spec.profileId, reused: merged.runtimeId !== undefined || typeof merged.url === 'string' });
-    const ticket = ++navigation;
-    if (!await gate.setLocal(false) || disposed || ticket !== navigation) {
-      token?.fail('WORKSPACE_INPUT_GATE_FAILED');
-      throw error('WORKSPACE_INPUT_GATE_FAILED');
-    }
+    const ticket = ++navigation; if (!await gate.setLocal(false) || disposed || ticket !== navigation) { token?.fail('WORKSPACE_INPUT_GATE_FAILED'); throw error('WORKSPACE_INPUT_GATE_FAILED'); }
     // The input stage measures how long the Local-to-view input switch took.
     token?.mark('input');
     if (providers.get(spec.providerId) !== provider) {
-      if (tabs.getSnapshot().activeId === 'local') await gate.setLocal(!overlayOpen);
-      token?.fail('TAB_PROVIDER_UNAVAILABLE');
-      throw error('TAB_PROVIDER_UNAVAILABLE');
+      if (tabs.getSnapshot().activeId === 'local') await gate.setLocal(!overlayOpen); token?.fail('TAB_PROVIDER_UNAVAILABLE'); throw error('TAB_PROVIDER_UNAVAILABLE');
     }
-    wantedLocal = false;
-    let id;
-    try { id = tabs.open(merged); }
-    catch (cause) {
-      token?.fail(codeOf(cause));
-      if (tabs.getSnapshot().activeId === 'local') await restoreLocal();
-      throw cause;
-    }
+    wantedLocal = false; let id; try { id = tabs.open(merged); } catch (cause) { token?.fail(codeOf(cause)); if (tabs.getSnapshot().activeId === 'local') { wantedLocal = true; await gate.setLocal(!overlayOpen); } throw cause; }
     // A provider revoked inside the synchronous reserve notification returns null here;
     // the placeholder was already closed and no resource was acquired.
-    if (!id) { token?.fail('OPERATION_CANCELLED'); return null; }
-    tabProviders.set(id, spec.providerId);
-    placeOrder(id, merged);
-    return id;
+    if (!id) { token?.fail('OPERATION_CANCELLED'); return null; } tabProviders.set(id, spec.providerId); placeOrder(id, merged); return id;
   }
   // One monotonic clock feeds both the measurement store and the SSH offsets so
   // mixed stages line up; tests can inject it.
-  const timingNow = () => {
-    if (typeof deps.now === 'function') return deps.now();
-    try { if (typeof window.performance?.now === 'function') return window.performance.now(); } catch { /* Fall back to wall time. */ }
-    return Date.now();
-  };
-  const parentOrigin = (() => {
-    try { const origin = window.location?.origin; if (typeof origin === 'string' && /^https?:\/\/[^\s/?#@]{1,255}$/.test(origin)) return origin; } catch {}
-    return undefined;
-  })();
+  const timingNow = () => { if (typeof deps.now === 'function') return deps.now(); try { if (typeof window.performance?.now === 'function') return window.performance.now(); } catch { /* Fall back to wall time. */ } return Date.now(); };
+  const parentOrigin = (() => { try { const origin = window.location?.origin; if (typeof origin === 'string' && /^https?:\/\/[^\s/?#@]{1,255}$/.test(origin)) return origin; } catch {} return undefined; })();
   function createGuest(options) {
-    if (desktopUsable) return createDesktopGuest({ ...options, bridge, parentOrigin });
-    if (browserUsable) return createBrowserGuest({ ...options, parentOrigin });
-    throw error('WORKSPACE_GUEST_UNAVAILABLE');
+    if (desktopUsable) return createDesktopGuest({ ...options, bridge, parentOrigin }); if (browserUsable) return createBrowserGuest({ ...options, parentOrigin }); throw error('WORKSPACE_GUEST_UNAVAILABLE');
   }
-  const webUrl = (value) => {
-    const url = new URL(value);
-    if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || url.username || url.password || !url.port) throw error('WORKSPACE_INVALID_WEB_URL');
-    url.searchParams.set('workspaceShellEmbedded', '1');
-    return url;
-  };
-  const tokenFor = (key, meta) => {
-    if (timing === inertTiming) return null;
-    const existing = timings.get(key);
-    if (existing) return existing;
-    try {
-      const token = timing.begin({ key, kind: 'web', ...meta });
-      timings.set(key, token);
-      return token;
-    } catch { return null; }
-  };
+  const webUrl = (value) => { const url = new URL(value); if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || url.username || url.password || !url.port) throw error('WORKSPACE_INVALID_WEB_URL'); url.searchParams.set('workspaceShellEmbedded', '1'); return url; };
+  const tokenFor = (key, meta) => { if (timing === inertTiming) return null; const existing = timings.get(key); if (existing) return existing; try { const token = timing.begin({ key, kind: 'web', ...meta }); timings.set(key, token); return token; } catch { return null; } };
   function webView(spec, options) {
-    let guest, shown = true, closed = false, closing, readyTimer;
-    const registration = spec.ssh ? sshRegistration : null;
-    const abort = new AbortController();
+    let guest, shown = true, closed = false, closing, readyTimer; const registration = spec.ssh ? sshRegistration : null, abort = new AbortController();
     const token = tokenFor(spec.key, { source: spec.ssh ? 'ssh' : 'local', profile: spec.profileId, reused: spec.runtimeId !== undefined || typeof spec.url === 'string' });
-    const report = (cause) => {
-      const code = codeOf(cause);
-      token?.fail(code);
-      if (!closed) options.onError({ code });
-    };
-    webCwdReaders.set(spec.key, () => closed ? null : guest?.getWorkingDirectory?.() ?? null);
+    const report = (cause) => { const code = codeOf(cause); token?.fail(code); if (!closed) options.onError({ code }); }; webCwdReaders.set(spec.key, () => closed ? null : guest?.getWorkingDirectory?.() ?? null);
     const resolveUrl = async () => {
       if (spec.sessionHost) {
         const response = await fetcher('/api/workspace-session-hosts/attach', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify(spec.sessionHost), signal: abort.signal });
@@ -4563,200 +2101,95 @@ function createWorkspaceClient(deps) {
         return webUrl(value.result.url);
       }
       if (spec.ssh) {
-        if (!sshRegistration) throw error('SSH_COMPONENT_DISABLED');
-        if (spec.remote?.url && spec.remote.registration === registration) return webUrl(spec.remote.url);
-        if (!spec.instanceId) throw error('REMOTE_INSTANCE_UNAVAILABLE');
-        const attached = await sshRequest('/web/attach', { body: { hostId: spec.hostId, instanceId: spec.instanceId }, signal: abort.signal });
-        if (attached.instanceId !== spec.instanceId) throw error('REMOTE_INSTANCE_UNAVAILABLE');
-        return webUrl(attached.url);
+        if (!sshRegistration) throw error('SSH_COMPONENT_DISABLED'); if (spec.remote?.url && spec.remote.registration === registration) return webUrl(spec.remote.url);
+        if (!spec.instanceId) throw error('REMOTE_INSTANCE_UNAVAILABLE'); const attached = await sshRequest('/web/attach', { body: { hostId: spec.hostId, instanceId: spec.instanceId }, signal: abort.signal });
+        if (attached.instanceId !== spec.instanceId) throw error('REMOTE_INSTANCE_UNAVAILABLE'); return webUrl(attached.url);
       }
-      if (typeof spec.url === 'string') return webUrl(spec.url);
-      if (typeof spec.runtimeId === 'string') {
-        const result = await api('/web/attach', { runtimeId: spec.runtimeId, ownerId }, abort.signal);
-        if (typeof result?.runtimeId === 'string') { webRuntimeIds.set(spec.key, result.runtimeId); syncViews(); }
-        return webUrl(result?.url);
-      }
-      const result = await api('/web/open', { profileId: spec.profileId, ownerId, confirmIndependentHost: spec.confirmIndependentHost === true }, abort.signal);
-      if (typeof result?.runtimeId === 'string') { webRuntimeIds.set(spec.key, result.runtimeId); syncViews(); }
-      return webUrl(result?.url);
+      if (typeof spec.url === 'string') return webUrl(spec.url); const track = (result) => { if (typeof result?.runtimeId === 'string') { webRuntimeIds.set(spec.key, result.runtimeId); syncViews(); } return webUrl(result?.url); };
+      return typeof spec.runtimeId === 'string' ? track(await api('/web/attach', { runtimeId: spec.runtimeId, ownerId }, abort.signal)) : track(await api('/web/open', { profileId: spec.profileId, ownerId, confirmIndependentHost: spec.confirmIndependentHost === true }, abort.signal));
     };
     const guestNotice = (data) => {
-      try {
-        deps.onGuestNotification?.(spec.key, data);
-      } catch {
+      try { deps.onGuestNotification?.(spec.key, data); } catch {
         // A notification consumer cannot interrupt the Guest.
       }
     };
     const task = resolveUrl().then(async (url) => {
-      if (closed) return;
-      if (spec.ssh && sshRegistration !== registration) throw error('SSH_COMPONENT_DISABLED');
+      if (closed) return; if (spec.ssh && sshRegistration !== registration) throw error('SSH_COMPONENT_DISABLED');
       // Connection's login redirect removes the query but preserves the fragment,
       // so the embedded flag must travel in the hash for every Guest. SSH views have
       // no session-navigation identity but still need it for the notification bridge.
       const bootstrap = new URLSearchParams({ workspaceShellEmbedded: '1', ...(parentOrigin ? { workspaceShellParentOrigin: parentOrigin } : {}) });
       if (!spec.ssh && sessionNavigation?.context) {
-        const parent = await sessionNavigation.context();
-        if (closed) return;
-        const token = window.crypto.randomUUID().replaceAll('-', '');
-        sessionTabTokens.set(spec.key, token);
-        url.searchParams.set('workspaceSessionWindow', parent.windowId);
-        url.searchParams.set('workspaceSessionParent', parent.instanceId);
-        url.searchParams.set('workspaceSessionTab', token);
-        bootstrap.set('workspaceSessionWindow', parent.windowId);
-        bootstrap.set('workspaceSessionParent', parent.instanceId);
-        bootstrap.set('workspaceSessionTab', token);
+        const parent = await sessionNavigation.context(); if (closed) return; const sessionToken = window.crypto.randomUUID().replaceAll('-', ''); sessionTabTokens.set(spec.key, sessionToken);
+        for (const [name, value] of [['workspaceSessionWindow', parent.windowId], ['workspaceSessionParent', parent.instanceId], ['workspaceSessionTab', sessionToken]]) { url.searchParams.set(name, value); bootstrap.set(name, value); }
       }
-      url.hash = url.hash.slice(1) + (url.hash ? '&' : '') + bootstrap.toString();
-      token?.mark('host');
-      guest = createGuest({ document, window, container: options.container, workspaceKey: 'workspace-profile:' + spec.key, url: url.href, signal: abort.signal,
-        onGuestEvent: guestNotice,
-        onReady() {
-          window.clearTimeout(readyTimer);
-          if (closed) return;
-          token?.mark('load');
-          token?.finish();
-          options.onReady();
-          void refresh();
-        },
+      url.hash = url.hash.slice(1) + (url.hash ? '&' : '') + bootstrap.toString(); token?.mark('host');
+      guest = createGuest({ document, window, container: options.container, workspaceKey: 'workspace-profile:' + spec.key, url: url.href, signal: abort.signal, onGuestEvent: guestNotice,
+        onReady() { window.clearTimeout(readyTimer); if (closed) return; token?.mark('load'); token?.finish(); options.onReady(); void refresh(); },
         onError: report, openExternal: (target) => { if (!closed) window.open(target, '_blank', 'noopener,noreferrer'); } });
-      guest.setVisible(shown);
-      guestOpeners.set(spec.key, (sessionId) => guest?.openSession?.(sessionId) === true);
-      readyTimer = window.setTimeout(() => report(error('WORKSPACE_VIEW_TIMEOUT')), 30000);
-      await guest.start();
+      guest.setVisible(shown); guestOpeners.set(spec.key, (sessionId) => guest?.openSession?.(sessionId) === true); readyTimer = window.setTimeout(() => report(error('WORKSPACE_VIEW_TIMEOUT')), 30000); await guest.start();
       token?.mark('lease');
     }).catch(report);
     const dispose = () => {
-    if (refreshRetry) { clearTimeout(refreshRetry); refreshRetry = null; }
-      if (closing) return closing;
-      closed = true; abort.abort(); window.clearTimeout(readyTimer);
-      sessionTabTokens.delete(spec.key); guestOpeners.delete(spec.key);
+      clearRefreshRetry(); if (closing) return closing; closed = true; abort.abort(); window.clearTimeout(readyTimer); sessionTabTokens.delete(spec.key); guestOpeners.delete(spec.key);
       // A cancelled open is not a measurement: retire it without publishing.
-      timings.delete(spec.key);
-      if (token) { try { timing.invalidate(spec.key); } catch { /* Timing cleanup never blocks the view. */ } }
-      options.signal?.removeEventListener('abort', dispose);
-      closing = Promise.resolve().then(async () => { await guest?.dispose(); await task; await guest?.dispose(); });
-      closing.catch(() => {});
-      return closing;
+      timings.delete(spec.key); if (token) { try { timing.invalidate(spec.key); } catch { /* Timing cleanup never blocks the view. */ } } options.signal?.removeEventListener('abort', dispose);
+      closing = Promise.resolve().then(async () => { await guest?.dispose(); await task; await guest?.dispose(); }); closing.catch(() => {}); return closing;
     };
-    options.signal?.addEventListener('abort', dispose, { once: true });
-    if (options.signal?.aborted) void dispose();
+    options.signal?.addEventListener('abort', dispose, { once: true }); if (options.signal?.aborted) void dispose(); const unavailable = () => Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
     return {
-      dispose,
-      setVisible(value) { shown = value === true; guest?.setVisible(shown); },
-      focus() { if (!closed && shown) guest?.focus(); },
-      resize() { guest?.resize(); },
+      dispose, setVisible(value) { shown = value === true; guest?.setVisible(shown); }, focus() { if (!closed && shown) guest?.focus(); }, resize() { guest?.resize(); },
       // The Guest owns the restart; the view only forwards the mode and
       // normalizes a missing Guest or a torn-down transport to a safe code.
-      restartHost(mode) {
-        if (closed || !guest || typeof guest.restartHost !== 'function') return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-        try {
-          return Promise.resolve(guest.restartHost(mode)).catch(() => ({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' }));
-        } catch {
-          return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-        }
-      },
+      restartHost(mode) { if (closed || !guest || typeof guest.restartHost !== 'function') return unavailable(); try { return Promise.resolve(guest.restartHost(mode)).catch(unavailable); } catch { return unavailable(); } },
     };
   }
-  if (canWeb) {
-    registerProvider('local-web', { kind: 'profile-ui', open: webView });
-    registerProvider('ssh-web', { kind: 'profile-ui', open: webView });
-  }
+  if (canWeb) { registerProvider('local-web', { kind: 'profile-ui', open: webView }); registerProvider('ssh-web', { kind: 'profile-ui', open: webView }); }
   if (canTui) {
     const activeLocale = ctx.locale?.getSnapshot?.().active || document.documentElement.lang || 'zh';
     registerProvider('local-tui', { kind: 'terminal', ...createTuiProvider({ document, window, api, ownerId, locale: String(activeLocale).toLowerCase().startsWith('zh') ? 'zh' : 'en' }) });
   }
   const requireCatalog = (profileId, kind) => {
-    if (infoValue.phase !== 'ready') throw error('WORKSPACE_CATALOG_NOT_READY');
-    const profile = infoValue.profiles.find((item) => item.id === profileId);
-    if (!profile || (kind === 'tui' ? !profile.tui : !profile.web) && !profile.isCurrent) throw error('PROFILE_NOT_FOUND');
-    return profile;
+    if (infoValue.phase !== 'ready') throw error('WORKSPACE_CATALOG_NOT_READY'); const profile = infoValue.profiles.find((item) => item.id === profileId);
+    if (!profile || (kind === 'tui' ? !profile.tui : !profile.web) && !profile.isCurrent) throw error('PROFILE_NOT_FOUND'); return profile;
   };
   const pagehide = () => {
-    if (orderMemory && orderDirty) saveOrderNow(true);
-    if (!ownedTerminals.size) return;
+    if (orderMemory && orderDirty) saveOrderNow(true); if (!ownedTerminals.size) return;
     // Best effort on document loss; Host disposal is the final process owner.
     try { Promise.resolve(fetcher('/api/workspace-shell/runtime/close-owner', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ownerId, runtimeIds: [...ownedTerminals] }), keepalive: true })).catch(() => {}); } catch {}
   };
-  window.addEventListener('pagehide', pagehide);
-  void refresh();
+  window.addEventListener('pagehide', pagehide); void refresh();
 
   // ---- Launcher ----------------------------------------------------------------
   async function openLauncher() {
-    if (deps.isFrameActive && !deps.isFrameActive()) throw error('WORKSPACE_FRAME_INACTIVE');
-    if (disposed) throw error('WORKSPACE_DISPOSED');
-    const ticket = ++navigation;
-    if (!await gate.setLocal(false) || disposed || ticket !== navigation) throw error('WORKSPACE_INPUT_GATE_FAILED');
-    wantedLocal = false;
-    const snapshot = tabs.getSnapshot();
-    const source = snapshot.tabs.find((tab) => tab.id === snapshot.activeId) ?? null;
-    const key = `launcher:${++launcherSequence}:${uuid()}`;
-    let id;
-    try { id = tabs.open({ kind: 'launcher', key, title: '新建工作区' }); }
-    catch (cause) {
-      if (tabs.getSnapshot().activeId === 'local') await restoreLocal();
-      throw cause;
-    }
-    if (!id) throw error('TAB_OPEN_FAILED');
-    const record = tabById(id);
-    if (!record) throw error('TAB_OPEN_FAILED');
-    launchers.set(id, {
-      identity: record.identity,
-      source: source ? { tabId: source.id, tabKey: source.key, kind: source.kind, identity: source.identity } : null,
-    });
-    return id;
+    if (deps.isFrameActive && !deps.isFrameActive()) throw error('WORKSPACE_FRAME_INACTIVE'); if (disposed) throw error('WORKSPACE_DISPOSED');
+    const ticket = ++navigation; if (!await gate.setLocal(false) || disposed || ticket !== navigation) throw error('WORKSPACE_INPUT_GATE_FAILED'); wantedLocal = false;
+    const snapshot = tabs.getSnapshot(), source = snapshot.tabs.find((tab) => tab.id === snapshot.activeId) ?? null; let id, record;
+    try { id = tabs.open({ kind: 'launcher', key: `launcher:${++launcherSequence}:${uuid()}`, title: '新建工作区' }); } catch (cause) { if (tabs.getSnapshot().activeId === 'local') { wantedLocal = true; await gate.setLocal(!overlayOpen); } throw cause; }
+    if (!id || !(record = tabById(id))) throw error('TAB_OPEN_FAILED');
+    launchers.set(id, { identity: record.identity, source: source ? { tabId: source.id, tabKey: source.key, kind: source.kind, identity: source.identity } : null }); return id;
   }
-  function liveLauncher(id) {
-    const record = launchers.get(id);
-    if (disposed || !record) return null;
-    const tab = tabById(id);
-    if (!tab || tab.kind !== 'launcher' || tab.identity !== record.identity) return null;
-    return record;
-  }
-  function launcherSource(id) {
-    const record = launchers.get(id);
-    return record?.source ? Object.freeze({ kind: record.source.kind, tabId: record.source.tabId }) : null;
-  }
+  function liveLauncher(id) { const record = launchers.get(id), tab = record && !disposed ? tabById(id) : null; return tab && tab.kind === 'launcher' && tab.identity === record.identity ? record : null; }
+  function launcherSource(id) { const record = launchers.get(id); return record?.source ? Object.freeze({ kind: record.source.kind, tabId: record.source.tabId }) : null; }
+  const validCwd = (value) => typeof value === 'string' && value.trim() ? value : null;
+  const launcherCurrent = (id, record, source) => {
+    const snapshot = tabs.getSnapshot(), launcher = snapshot.tabs.find((tab) => tab.id === id); if (disposed || !launcher || launcher.kind !== 'launcher' || launcher.identity !== record.identity) return false;
+    const tab = snapshot.tabs.find((item) => item.id === source.tabId); return !!tab && tab.identity === source.identity && tab.key === source.tabKey;
+  };
   async function readLauncherCwd(id, localCwd) {
-    const record = liveLauncher(id);
-    if (!record?.source) return null;
-    const source = record.source;
-    const current = () => {
-      const snapshot = tabs.getSnapshot();
-      const launcher = snapshot.tabs.find((tab) => tab.id === id);
-      if (disposed || !launcher || launcher.kind !== 'launcher' || launcher.identity !== record.identity) return false;
-      const tab = snapshot.tabs.find((item) => item.id === source.tabId);
-      return !!tab && tab.identity === source.identity && tab.key === source.tabKey;
-    };
-    if (!current()) return null;
-    let value;
-    if (source.kind === 'local' || source.tabId === 'local') value = localCwd;
-    else if (source.kind === 'terminal') value = terminalCwds.get(source.tabKey);
+    const record = liveLauncher(id); if (!record?.source) return null; const source = record.source; if (!launcherCurrent(id, record, source)) return null; let value;
+    if (source.kind === 'local' || source.tabId === 'local') value = localCwd; else if (source.kind === 'terminal') value = terminalCwds.get(source.tabKey);
     else if (source.kind === 'profile-ui') {
-      const read = webCwdReaders.get(source.tabKey);
-      if (!read) return null;
-      try { value = await read(); } catch { return null; }
-      if (!current()) return null;
+      const read = webCwdReaders.get(source.tabKey); if (!read) return null; try { value = await read(); } catch { return null; } if (!launcherCurrent(id, record, source)) return null;
     } else return null;
-    return typeof value === 'string' && value.trim() ? value : null;
+    return validCwd(value);
   }
   async function replaceLauncher(id, spec, context = {}) {
-    if (deps.isFrameActive && !deps.isFrameActive()) throw error('WORKSPACE_FRAME_INACTIVE');
-    const record = liveLauncher(id);
-    if (!record) throw error('WORKSPACE_LAUNCHER_STALE');
-    const provider = providers.get(spec.providerId);
-    if (!provider) throw error('TAB_PROVIDER_UNAVAILABLE');
-    const key = spec.providerId + ':' + spec.key;
+    if (deps.isFrameActive && !deps.isFrameActive()) throw error('WORKSPACE_FRAME_INACTIVE'); if (!liveLauncher(id)) throw error('WORKSPACE_LAUNCHER_STALE'); const provider = providers.get(spec.providerId);
+    if (!provider) throw error('TAB_PROVIDER_UNAVAILABLE'); const key = spec.providerId + ':' + spec.key;
     const token = context.kind === 'web' ? tokenFor(key, { source: spec.ssh ? 'ssh' : 'local', profile: context.profileId, reused: spec.runtimeId !== undefined }) : null;
-    try { await tabs.replace(id, { ...spec, kind: provider.kind, key }); }
-    catch (cause) { token?.fail(codeOf(cause)); throw cause; }
-    const latest = tabById(id);
-    const converted = !!latest && latest.kind === provider.kind && latest.key === key;
-    if (!converted) {
-      token?.fail('WORKSPACE_OPEN_FAILED');
-      throw error('WORKSPACE_OPEN_FAILED');
-    }
-    launchers.delete(id);
-    tabProviders.set(id, spec.providerId);
+    try { await tabs.replace(id, { ...spec, kind: provider.kind, key }); } catch (cause) { token?.fail(codeOf(cause)); throw cause; } const latest = tabById(id);
+    if (!latest || latest.kind !== provider.kind || latest.key !== key) { token?.fail('WORKSPACE_OPEN_FAILED'); throw error('WORKSPACE_OPEN_FAILED'); } launchers.delete(id); tabProviders.set(id, spec.providerId);
     if (provider.kind === 'terminal' && typeof spec.cwd === 'string') terminalCwds.set(key, spec.cwd);
     // In-place conversion keeps the launcher's position, so only its identity is learned.
     adoptOrder(id, spec);
@@ -4764,265 +2197,128 @@ function createWorkspaceClient(deps) {
     // error state (retry or close); the conversion itself already preserved ID/position.
     return id;
   }
-  const webKey = (profileId, sequence) => `${profileId}:web:${sequence}:${uuid()}`;
-  const webTitle = (profileId, sequence) => `${profileId} · Web ${sequence}`;
-  const tuiKey = (profileId, sequence) => `${profileId}:tui:${sequence}:${uuid()}`;
+  const webKey = (profileId, sequence) => `${profileId}:web:${sequence}:${uuid()}`, webTitle = (profileId, sequence) => `${profileId} · Web ${sequence}`;
+  const tuiKey = (profileId, sequence) => `${profileId}:tui:${sequence}:${uuid()}`, flavorLabel = (flavor) => flavor === 'pi-tui' ? 'Pi TUI' : flavor === 'dsh-tui' ? 'DSH TUI' : 'TUI';
+  const tuiTitle = (profileId, sequence, flavor) => `${profileId} · ${flavorLabel(flavor)} ${sequence}`;
   async function openLauncherWeb(id, { profileId, runtimeId } = {}) {
-    if (typeof profileId !== 'string' || !identifier(profileId)) throw error('PROFILE_NOT_FOUND');
+    if (!identifier(profileId)) throw error('PROFILE_NOT_FOUND');
     if (runtimeId !== undefined) {
-      if (!identifier(runtimeId)) throw error('RUNTIME_NOT_FOUND');
-      const runtime = infoValue.runtimes.find((item) => item.id === runtimeId);
+      if (!identifier(runtimeId)) throw error('RUNTIME_NOT_FOUND'); const runtime = infoValue.runtimes.find((item) => item.id === runtimeId);
       if (!runtime || runtime.kind !== 'web' || runtime.phase !== 'running' || runtime.canStop !== true || runtime.source === 'ssh') throw error('RUNTIME_NOT_ACTIVE');
     } else requireCatalog(profileId, 'web');
     const sequence = ++instanceSequence;
-    return replaceLauncher(id, {
-      providerId: 'local-web', key: webKey(profileId, sequence),
-      title: webTitle(profileId, sequence), profileId,
-      ...(runtimeId === undefined ? { confirmIndependentHost: true } : { runtimeId }),
-    }, { profileId, kind: 'web' });
+    return replaceLauncher(id, { providerId: 'local-web', key: webKey(profileId, sequence), title: webTitle(profileId, sequence), profileId, ...(runtimeId === undefined ? { confirmIndependentHost: true } : { runtimeId }) }, { profileId, kind: 'web' });
   }
-  const flavorLabel = (flavor) => flavor === 'pi-tui' ? 'Pi TUI' : flavor === 'dsh-tui' ? 'DSH TUI' : 'TUI';
-  const tuiTitle = (profileId, sequence, flavor) => `${profileId} · ${flavorLabel(flavor)} ${sequence}`;
   async function openLauncherTui(id, { profileId, cwd, command } = {}) {
-    const profile = requireCatalog(profileId, 'tui');
-    if (typeof cwd !== 'string' || !cwd.trim() || cwd.length > 4096 || cwd.includes('\u0000')) throw error('INVALID_TUI_CWD');
-    if (command !== undefined && command !== null && (typeof command !== 'string' || command.length > 4096 || /[\0\r\n]/u.test(command))) throw error('INVALID_TUI_COMMAND');
-    const sequence = ++instanceSequence;
-    return replaceLauncher(id, {
-      providerId: 'local-tui', key: tuiKey(profileId, sequence),
-      title: tuiTitle(profileId, sequence, profile.tuiFlavor),
-      profileId, cwd: cwd.trim(), confirmIndependentHost: true,
-      ...(typeof command === 'string' && command.trim() ? { command: command.trim() } : {}),
-    }, { profileId });
+    const profile = requireCatalog(profileId, 'tui'); if (typeof cwd !== 'string' || !cwd.trim() || cwd.length > 4096 || cwd.includes('\u0000')) throw error('INVALID_TUI_CWD');
+    if (command !== undefined && command !== null && (typeof command !== 'string' || command.length > 4096 || /[\0\r\n]/u.test(command))) throw error('INVALID_TUI_COMMAND'); const sequence = ++instanceSequence;
+    return replaceLauncher(id, { providerId: 'local-tui', key: tuiKey(profileId, sequence), title: tuiTitle(profileId, sequence, profile.tuiFlavor), profileId, cwd: cwd.trim(), confirmIndependentHost: true, ...(typeof command === 'string' && command.trim() ? { command: command.trim() } : {}) }, { profileId });
   }
   function moveTab(id, targetIndex) {
-    if (disposed) return false;
-    let moved = false;
-    try { moved = tabs.move(id, targetIndex) === true; } catch { moved = false; }
-    if (moved) syncOrder();
-    return moved;
+    if (disposed) return false; let moved = false; try { moved = tabs.move(id, targetIndex) === true; } catch { moved = false; } if (moved) syncOrder(); return moved;
   }
 
   // ---- SSH Web -----------------------------------------------------------------
   function registerSshExtension(extension) {
-    if (disposed) throw error('WORKSPACE_DISPOSED');
-    if (!extension || typeof extension.request !== 'function') throw error('WORKSPACE_INVALID_PROVIDER');
-    if (sshRegistration) throw error('TAB_PROVIDER_REGISTERED');
-    const registration = { extension, abort: new AbortController() };
-    sshRegistration = registration;
-    const update = () => {
-      if (sshRegistration !== registration || disposed) return;
-      const snapshot = extension.getSnapshot?.();
-      if (Array.isArray(snapshot?.connections)) {
-        mergeConnections(snapshot.connections.map(connectionEntry), true);
-      }
-    };
-    const unsubscribe = extension.subscribe?.(update) ?? (() => {});
-    registration.unsubscribe = unsubscribe;
-    update();
-    emit(extensionListeners);
-    let removal;
+    if (disposed) throw error('WORKSPACE_DISPOSED'); if (!extension || typeof extension.request !== 'function') throw error('WORKSPACE_INVALID_PROVIDER'); if (sshRegistration) throw error('TAB_PROVIDER_REGISTERED');
+    const registration = { extension, abort: new AbortController() }; sshRegistration = registration;
+    const update = () => { if (sshRegistration !== registration || disposed) return; const snapshot = extension.getSnapshot?.(); if (Array.isArray(snapshot?.connections)) mergeConnections(snapshot.connections.map(connectionEntry), true); };
+    const unsubscribe = extension.subscribe?.(update) ?? (() => {}); registration.unsubscribe = unsubscribe; update(); emit(extensionListeners); let removal;
     return () => {
-      if (removal) return removal;
-      unsubscribe();
-      if (sshRegistration !== registration) return Promise.resolve();
-      sshRegistration = null;
-      registration.abort.abort();
-      for (const spec of sshSpecs.values()) delete spec.url;
-      const owned = tabs.getSnapshot().tabs.filter((tab) => sshSpecs.has(tab.key) || sshTabs.has(tab.id));
-      removal = Promise.all(owned.map((tab) => tabs.suspend(tab.id, 'SSH_COMPONENT_DISABLED')));
-      publishConnections([]);
-      emit(extensionListeners);
-      return removal;
+      if (removal) return removal; unsubscribe(); if (sshRegistration !== registration) return Promise.resolve(); sshRegistration = null; registration.abort.abort(); for (const spec of sshSpecs.values()) delete spec.url;
+      const owned = tabs.getSnapshot().tabs.filter((tab) => sshSpecs.has(tab.key) || sshTabs.has(tab.id)); removal = Promise.all(owned.map((tab) => tabs.suspend(tab.id, 'SSH_COMPONENT_DISABLED')));
+      publishConnections([]); emit(extensionListeners); return removal;
     };
   }
   function mergeConnections(entries, replace = false) {
     const byId = new Map(replace ? [] : sshConnections.map((entry) => [entry.id, entry]));
     for (const entry of entries) {
-      if (!entry || typeof entry.id !== 'string' || !identifier(entry.id)) continue;
-      const name = typeof entry.name === 'string' && entry.name.trim() && entry.name.length <= 128 ? entry.name.trim() : byId.get(entry.id)?.name;
-      if (!name) continue;
-      byId.set(entry.id, Object.freeze({ id: entry.id, name, connected: entry.connected === true }));
+      if (!entry || typeof entry.id !== 'string' || !identifier(entry.id)) continue; const name = typeof entry.name === 'string' && entry.name.trim() && entry.name.length <= 128 ? entry.name.trim() : byId.get(entry.id)?.name;
+      if (!name) continue; byId.set(entry.id, Object.freeze({ id: entry.id, name, connected: entry.connected === true }));
     }
-    const next = [...byId.values()].sort((left, right) => left.name.localeCompare(right.name));
-    if (next.length === sshConnections.length && next.every((entry, index) => entry === sshConnections[index])) return;
+    const next = [...byId.values()].sort((left, right) => left.name.localeCompare(right.name)); if (next.length === sshConnections.length && next.every((entry, index) => entry === sshConnections[index])) return;
     publishConnections(next);
   }
   const connectionEntry = (entry) => entry && typeof entry === 'object'
-    ? { id: entry.id, name: entry.name ?? entry.alias ?? entry.hostAlias, connected: typeof entry.connected === 'boolean' ? entry.connected : ['connected', 'ready', 'switching'].includes(entry.phase) }
-    : null;
+    ? { id: entry.id, name: entry.name ?? entry.alias ?? entry.hostAlias, connected: typeof entry.connected === 'boolean' ? entry.connected : ['connected', 'ready', 'switching'].includes(entry.phase) } : null;
   function reportSsh(payload) {
     if (disposed || !payload || typeof payload !== 'object') return false;
     try {
-      if (Array.isArray(payload.hosts)) mergeConnections(payload.hosts.map(connectionEntry));
-      else if (Array.isArray(payload.connections)) mergeConnections(payload.connections.map(connectionEntry));
+      if (Array.isArray(payload.hosts)) mergeConnections(payload.hosts.map(connectionEntry)); else if (Array.isArray(payload.connections)) mergeConnections(payload.connections.map(connectionEntry));
       else if (typeof payload.id === 'string' || typeof payload.host?.id === 'string') mergeConnections([connectionEntry(payload.host ?? payload)]);
     } catch { /* Status reporting never throws into the SSH component. */ }
     return true;
   }
   async function sshRequest(pathname, options = {}) {
-    if (disposed) throw error('WORKSPACE_DISPOSED');
-    const registration = sshRegistration;
-    if (!registration) throw error('SSH_COMPONENT_DISABLED');
-    const body = options.body;
-    const started = timingNow();
-    const signal = options.signal ? AbortSignal.any([options.signal, registration.abort.signal]) : registration.abort.signal;
-    const value = await registration.extension.request(pathname, { ...options, signal });
+    if (disposed) throw error('WORKSPACE_DISPOSED'); const registration = sshRegistration; if (!registration) throw error('SSH_COMPONENT_DISABLED'); const body = options.body, started = timingNow();
+    const signal = options.signal ? AbortSignal.any([options.signal, registration.abort.signal]) : registration.abort.signal; const value = await registration.extension.request(pathname, { ...options, signal });
     if (disposed || sshRegistration !== registration) throw error('SSH_COMPONENT_DISABLED');
     // Only successful round trips contribute an offset; failures never fabricate one.
-    const hostId = typeof body?.hostId === 'string' && identifier(body.hostId) ? body.hostId : null;
-    if (hostId && (pathname === '/connect' || pathname === '/disconnect')) sshMetrics.set(hostId + ':connect', timingNow() - started);
-    if (hostId && pathname === '/web/open') {
-      sshMetrics.set(hostId + ':open', timingNow() - started);
-    }
-    reportSsh(value);
-    return value;
+    const hostId = typeof body?.hostId === 'string' && identifier(body.hostId) ? body.hostId : null; const metric = pathname === '/connect' || pathname === '/disconnect' ? 'connect' : pathname === '/web/open' ? 'open' : null;
+    if (hostId && metric) sshMetrics.set(hostId + ':' + metric, timingNow() - started); reportSsh(value); return value;
   }
-  const sshHost = (host) => {
-    if (!host || typeof host !== 'object' || typeof host.id !== 'string' || !identifier(host.id)) throw error('SSH_HOST_INVALID');
-    const name = typeof host.name === 'string' && host.name.trim() && host.name.length <= 128 ? host.name.trim() : host.id;
-    return { id: host.id, name, connected: host.connected === true };
-  };
+  const sshHost = (host) => { if (!host || typeof host !== 'object' || typeof host.id !== 'string' || !identifier(host.id)) throw error('SSH_HOST_INVALID'); const name = typeof host.name === 'string' && host.name.trim() && host.name.length <= 128 ? host.name.trim() : host.id; return { id: host.id, name, connected: host.connected === true }; };
   async function openSshWeb(host, url, meta = {}) {
-    const registration = sshRegistration;
-    if (!registration) throw error('SSH_COMPONENT_DISABLED');
-    const specProfileId = meta && typeof meta.profileId === 'string' && identifier(meta.profileId) ? meta.profileId : '';
-    const instanceId = meta && typeof meta.instanceId === 'string' && identifier(meta.instanceId) ? meta.instanceId : '';
-    const launcherId = meta && typeof meta.launcherId === 'string' ? meta.launcherId : '';
-    if (!canWeb) throw error('WORKSPACE_SSH_UNAVAILABLE');
+    const registration = sshRegistration; if (!registration) throw error('SSH_COMPONENT_DISABLED');
+    const specProfileId = idString(meta?.profileId), instanceId = idString(meta?.instanceId), launcherId = typeof meta?.launcherId === 'string' ? meta.launcherId : ''; if (!canWeb) throw error('WORKSPACE_SSH_UNAVAILABLE');
     if (deps.isFrameActive && !deps.isFrameActive()) throw error('WORKSPACE_FRAME_INACTIVE');
-    const target = sshHost(host);
-    const parsed = webUrl(url);
-    const sequence = ++sshSequence;
-    const rawKey = `${target.id}:web:${sequence}:${uuid()}`;
-    const key = 'ssh-web:' + rawKey;
-    mergeConnections([target]);
-    const token = tokenFor(key, { source: 'ssh', profile: specProfileId, reused: true });
-    token?.mark('input');
+    const target = sshHost(host), parsed = webUrl(url), sequence = ++sshSequence, key = 'ssh-web:' + `${target.id}:web:${sequence}:${uuid()}`; mergeConnections([target]);
+    const token = tokenFor(key, { source: 'ssh', profile: specProfileId, reused: true }); token?.mark('input');
     // SSH measured connect and open round trips are already complete when the tab is
     // created, so they enter as absolute offsets rather than fresh marks.
-    const connectMs = sshMetrics.get(target.id + ':connect');
-    const openMs = sshMetrics.get(target.id + ':open');
-    if (Number.isFinite(connectMs)) token?.stage('connect', connectMs);
-    if (Number.isFinite(connectMs) && Number.isFinite(openMs)) token?.stage('instance', connectMs + openMs);
-    else if (Number.isFinite(openMs)) token?.stage('instance', openMs);
-    const spec = {
-      providerId: 'ssh-web', kind: 'profile-ui', key,
-      title: `${specProfileId || 'Web'} ${sequence}`,
-      ...(specProfileId ? { profileId: specProfileId } : {}),
-      remote: { url: parsed.href, registration }, hostId: target.id, hostName: target.name, ssh: true, instanceId,
-    };
-    let id;
-    if (launcherId) {
-      id = await replaceLauncher(launcherId, spec, { profileId: specProfileId, kind: 'web' });
-    } else {
-      const ticket = ++navigation;
-      if (!await gate.setLocal(false) || disposed || ticket !== navigation) throw error('WORKSPACE_INPUT_GATE_FAILED');
-      if (sshRegistration !== registration) {
-        if (tabs.getSnapshot().activeId === 'local') await gate.setLocal(!overlayOpen);
-        throw error('SSH_COMPONENT_DISABLED');
-      }
-      wantedLocal = false;
-      try { id = tabs.open(spec); }
-      catch (cause) {
-        token?.fail(codeOf(cause));
-        if (tabs.getSnapshot().activeId === 'local') await restoreLocal();
-        throw cause;
-      }
-      if (id) tabProviders.set(id, 'ssh-web');
+    const connectMs = sshMetrics.get(target.id + ':connect'), openMs = sshMetrics.get(target.id + ':open'); if (Number.isFinite(connectMs)) token?.stage('connect', connectMs);
+    if (Number.isFinite(connectMs) && Number.isFinite(openMs)) token?.stage('instance', connectMs + openMs); else if (Number.isFinite(openMs)) token?.stage('instance', openMs);
+    const spec = { providerId: 'ssh-web', kind: 'profile-ui', key, title: `${specProfileId || 'Web'} ${sequence}`, ...(specProfileId ? { profileId: specProfileId } : {}),
+      remote: { url: parsed.href, registration }, hostId: target.id, hostName: target.name, ssh: true, instanceId };
+    let id; if (launcherId) id = await replaceLauncher(launcherId, spec, { profileId: specProfileId, kind: 'web' });
+    else {
+      const ticket = ++navigation; if (!await gate.setLocal(false) || disposed || ticket !== navigation) throw error('WORKSPACE_INPUT_GATE_FAILED');
+      if (sshRegistration !== registration) { if (tabs.getSnapshot().activeId === 'local') await gate.setLocal(!overlayOpen); throw error('SSH_COMPONENT_DISABLED'); } wantedLocal = false;
+      try { id = tabs.open(spec); } catch (cause) { token?.fail(codeOf(cause)); if (tabs.getSnapshot().activeId === 'local') { wantedLocal = true; await gate.setLocal(!overlayOpen); } throw cause; } if (id) tabProviders.set(id, 'ssh-web');
     }
-    if (!id) { token?.fail('TAB_OPEN_FAILED'); throw error('TAB_OPEN_FAILED'); }
-    sshTabs.set(id, Object.freeze({ hostId: target.id, name: target.name, profileId: specProfileId, instanceId }));
+    if (!id) { token?.fail('TAB_OPEN_FAILED'); throw error('TAB_OPEN_FAILED'); } sshTabs.set(id, Object.freeze({ hostId: target.id, name: target.name, profileId: specProfileId, instanceId }));
     // A launcher conversion keeps its slot; a direct SSH open follows the remembered order.
-    if (!launcherId) placeOrder(id, spec);
-    const openedTab = tabById(id);
-    if (openedTab) sshSpecs.set(openedTab.key, spec.remote);
-    if (sshRegistration !== registration) {
-      delete spec.remote.url;
-      await tabs.suspend(id, 'SSH_COMPONENT_DISABLED');
-    }
-    token?.mark('host');
-    return id;
+    if (!launcherId) placeOrder(id, spec); const openedTab = tabById(id); if (openedTab) sshSpecs.set(openedTab.key, spec.remote);
+    if (sshRegistration !== registration) { delete spec.remote.url; await tabs.suspend(id, 'SSH_COMPONENT_DISABLED'); } token?.mark('host'); return id;
   }
   // SSH panels show how many views of this window hold a Host for `hostId:profileId`.
   function sshViewCounts() {
-    const counts = {};
-    const live = tabs.getSnapshot().tabs;
-    for (const [id, source] of sshTabs) {
-      if (!source.profileId) continue;
-      if (!live.some((tab) => tab.id === id && tab.kind === 'profile-ui')) continue;
-      const key = source.hostId + ':' + source.profileId;
-      counts[key] = (counts[key] ?? 0) + 1;
-    }
+    const counts = {}, live = tabs.getSnapshot().tabs;
+    for (const [id, source] of sshTabs) { if (!source.profileId || !live.some((tab) => tab.id === id && tab.kind === 'profile-ui')) continue; const key = source.hostId + ':' + source.profileId; counts[key] = (counts[key] ?? 0) + 1; }
     return counts;
   }
   function getTabStatus(tab) {
-    const source = sshTabs.get(tab?.id);
-    if (!source) return null;
-    const connection = sshConnections.find((entry) => entry.id === source.hostId);
-    const name = connection?.name ?? source.name;
+    const source = sshTabs.get(tab?.id); if (!source) return null; const connection = sshConnections.find((entry) => entry.id === source.hostId), name = connection?.name ?? source.name;
     // `source` and `alias` are the Chrome strip contract; `name`/`label` stay for
     // other consumers. No remote URL ever enters this snapshot.
-    return Object.freeze({
-      source: 'ssh', alias: name, name,
-      connected: !!sshRegistration && connection?.connected === true,
-      label: `${name} · ${tab.title}`,
-    });
+    return Object.freeze({ source: 'ssh', alias: name, name, connected: !!sshRegistration && connection?.connected === true, label: `${name} · ${tab.title}` });
   }
   async function closeSshViews(hostId, instanceId) {
-    if (disposed) return 0;
-    const ids = [...sshTabs].filter(([, source]) => source.hostId === hostId && (!instanceId || source.instanceId === instanceId)).map(([id]) => id);
-    let closed = 0;
-    for (const id of ids) { try { if (await close(id)) closed += 1; } catch { /* Keep closing the remaining views. */ } }
-    return closed;
+    if (disposed) return 0; const ids = [...sshTabs].filter(([, source]) => source.hostId === hostId && (!instanceId || source.instanceId === instanceId)).map(([id]) => id); let closed = 0;
+    for (const id of ids) { try { if (await close(id)) closed += 1; } catch { /* Keep closing the remaining views. */ } } return closed;
   }
   async function stopRuntime(id) {
-    const runtime = infoValue.runtimes.find((item) => item.id === id);
-    const knownKeys = new Set([...webRuntimeIds].filter(([, runtimeId]) => runtimeId === id).map(([key]) => key));
+    const runtime = infoValue.runtimes.find((item) => item.id === id), knownKeys = new Set([...webRuntimeIds].filter(([, runtimeId]) => runtimeId === id).map(([key]) => key));
     await api('/runtime/stop', { runtimeId: id, ownerId });
     try {
       if (runtime?.kind !== 'web' && !knownKeys.size) return;
-      const views = tabs.getSnapshot().tabs.filter((tab) => tab.id !== 'local' && tab.kind === 'profile-ui'
-        && tabProviders.get(tab.id) === 'local-web' && (knownKeys.has(tab.key) || tab.profileId === runtime?.profileId));
+      const views = tabs.getSnapshot().tabs.filter((tab) => tab.id !== 'local' && tab.kind === 'profile-ui' && tabProviders.get(tab.id) === 'local-web' && (knownKeys.has(tab.key) || tab.profileId === runtime?.profileId));
       for (const view of views) await close(view.id);
-    } finally {
-      await refresh();
-    }
+    } finally { await refresh(); }
   }
   async function upgradeHost(runtimeId, profileId) {
-    if (disposed) throw error('WORKSPACE_DISPOSED');
-    const input = {
-      ownerId,
-      ...(typeof runtimeId === 'string' && runtimeId ? { runtimeId } : {}),
-      ...(typeof profileId === 'string' && profileId ? { profileId } : {}),
-    };
-    const result = await api('/hosts/upgrade', input);
-    return result ?? null;
+    if (disposed) throw error('WORKSPACE_DISPOSED'); const input = { ownerId, ...(typeof runtimeId === 'string' && runtimeId ? { runtimeId } : {}), ...(typeof profileId === 'string' && profileId ? { profileId } : {}) };
+    return (await api('/hosts/upgrade', input)) ?? null;
   }
   async function readDefaultCwd(tabId, localCwd) {
-    const snapshot = tabs.getSnapshot();
-    const source = snapshot.tabs.find((tab) => tab.id === tabId);
-    if (disposed || !source || snapshot.activeId !== tabId) return null;
-    const isCurrent = () => {
-      const latest = tabs.getSnapshot();
-      const tab = latest.tabs.find((item) => item.id === tabId);
-      return !disposed && latest.activeId === tabId && tab?.key === source.key && tab.identity === source.identity;
-    };
-    let value;
-    if (source.id === 'local') value = localCwd;
-    else if (source.kind === 'terminal') value = terminalCwds.get(source.key);
-    else if (source.kind === 'profile-ui') {
-      const read = webCwdReaders.get(source.key);
-      if (!read) return null;
-      try { value = await read(); } catch { return null; }
-    } else return null;
-    if (!isCurrent() || typeof value !== 'string' || !value.trim()) return null;
-    return value;
+    const snapshot = tabs.getSnapshot(), source = snapshot.tabs.find((tab) => tab.id === tabId); if (disposed || !source || snapshot.activeId !== tabId) return null;
+    const current = () => { const latest = tabs.getSnapshot(), tab = latest.tabs.find((item) => item.id === tabId); return !disposed && latest.activeId === tabId && tab?.key === source.key && tab.identity === source.identity; };
+    let value; if (source.id === 'local') value = localCwd; else if (source.kind === 'terminal') value = terminalCwds.get(source.key);
+    else if (source.kind === 'profile-ui') { const read = webCwdReaders.get(source.key); if (!read) return null; try { value = await read(); } catch { return null; } } else return null;
+    if (!current() || typeof value !== 'string' || !value.trim()) return null; return value;
   }
   const openWeb = (profileId, confirmed = false) => {
-    requireCatalog(profileId, 'web');
-    if (profileId === infoValue.currentProfile) return activate('local').then(() => 'local');
-    const sequence = ++instanceSequence;
+    requireCatalog(profileId, 'web'); if (profileId === infoValue.currentProfile) return activate('local').then(() => 'local'); const sequence = ++instanceSequence;
     return open({ providerId: 'local-web', key: webKey(profileId, sequence), title: webTitle(profileId, sequence), profileId, confirmIndependentHost: confirmed });
   };
   const openSessionHost = ({ instanceId, sessionId, profile }) => {
@@ -5030,48 +2326,30 @@ function createWorkspaceClient(deps) {
     return open({ providerId: 'local-web', key: `session:${uuid()}`, title: `${profile} · Web`, sessionHost: { instanceId, sessionId } });
   };
   const openTui = (profileId, cwd, confirmed = false, options = {}) => {
-    const profile = requireCatalog(profileId, 'tui');
-    const sequence = ++instanceSequence;
-    const key = tuiKey(profileId, sequence);
+    const profile = requireCatalog(profileId, 'tui'), sequence = ++instanceSequence, key = tuiKey(profileId, sequence);
     const command = typeof options?.command === 'string' && options.command.trim() ? options.command.trim() : undefined;
     return open({ providerId: 'local-tui', key, title: tuiTitle(profileId, sequence, profile.tuiFlavor), profileId, cwd, confirmIndependentHost: confirmed, ...(command ? { command } : {}) }).then((id) => {
-      const tab = tabById(id);
-      if (id && typeof cwd === 'string' && tab?.kind === 'terminal') terminalCwds.set(tab.key, cwd);
-      return id;
+      const tab = id ? tabById(id) : null; if (id && typeof cwd === 'string' && tab?.kind === 'terminal') terminalCwds.set(tab.key, cwd); return id;
     });
   };
   // The Guest owns the only navigation primitive; the Shell asks the exact view that
   // produced a notification to show one Session.
   function openSessionInTab(key, sessionId) {
-    if (disposed || typeof key !== 'string') return false;
-    const open = guestOpeners.get(key);
-    return typeof open === 'function' ? open(sessionId) === true : false;
+    if (disposed || typeof key !== 'string') return false; const open = guestOpeners.get(key); return typeof open === 'function' ? open(sessionId) === true : false;
   }
-  return Object.freeze({ tabs, info, connections, sshExtension, registerSshExtension, sessionNavigationExtension, registerSessionNavigation, sessionTabs, openSessionHost, openSessionInTab, timing, canWeb, canTui, refresh, registerProvider, open, activate, setOverlay, close, closeViews, readDefaultCwd, restartTab,
-    appearance, appearanceColors, getTabAppearance, canCustomizeTab, setTabAppearance,
-    openLauncher, launcherSource, readLauncherCwd, openLauncherWeb, openLauncherTui, moveTab,
+  return Object.freeze({
+    tabs, info, connections, sshExtension, registerSshExtension, sessionNavigationExtension, registerSessionNavigation, sessionTabs,
+    openSessionHost, openSessionInTab, timing, canWeb, canTui, refresh, registerProvider, open, activate, setOverlay, close, closeViews, readDefaultCwd, restartTab,
+    appearance, appearanceColors, getTabAppearance, canCustomizeTab, setTabAppearance, openLauncher, launcherSource, readLauncherCwd, openLauncherWeb, openLauncherTui, moveTab,
     openWeb, openTui, getTabStatus, sshRequest, reportSsh, openSshWeb, closeSshViews, sshViewCounts,
-    async retry(id) {
-      if (disposed) return false;
-      if (sshTabs.has(id) && !sshRegistration) throw error('SSH_COMPONENT_DISABLED');
-      if (!await activate(id)) return false;
-      return tabs.retry(id);
-    },
-    stopRuntime,
-    upgradeHost,
+    async retry(id) { if (disposed) return false; if (sshTabs.has(id) && !sshRegistration) throw error('SSH_COMPONENT_DISABLED'); if (!await activate(id)) return false; return tabs.retry(id); }, stopRuntime, upgradeHost,
     dispose() {
-      if (disposal) return disposal;
-      disposed = true; ++navigation; ++refreshGeneration; refreshAbort.abort();
-      clearOrderTimer(); orderDirty = false; orderKeys.clear();
-      try { orderMemory?.dispose(); } catch {}
-      appearanceReady = false; appearanceHydrated = true; appearanceListeners.clear();
-      try { appearanceMemory?.dispose(); } catch {}
+      if (disposal) return disposal; disposed = true; ++navigation; ++refreshGeneration; refreshAbort.abort(); clearOrderTimer(); orderDirty = false; orderKeys.clear(); try { orderMemory?.dispose(); } catch {}
+      appearanceReady = false; appearanceHydrated = true; appearanceListeners.clear(); try { appearanceMemory?.dispose(); } catch {}
       sessionTabTokens.clear(); guestOpeners.clear(); sessionNavigation = null; sessionNavigationListeners.clear();
       sshRegistration?.unsubscribe?.(); sshRegistration?.abort.abort(); sshRegistration = null; extensionListeners.clear(); sshSpecs.clear();
-      window.removeEventListener('pagehide', pagehide); offTabs(); listeners.clear(); connectionListeners.clear();
-      for (const [key] of timings) { try { timing.invalidate(key); } catch {} }
-      timings.clear(); launchers.clear(); sshTabs.clear(); sshMetrics.clear(); sshConnections = Object.freeze([]);
-      try { timing.dispose(); } catch {}
+      window.removeEventListener('pagehide', pagehide); offTabs(); listeners.clear(); connectionListeners.clear(); for (const [key] of timings) { try { timing.invalidate(key); } catch {} }
+      timings.clear(); launchers.clear(); sshTabs.clear(); sshMetrics.clear(); sshConnections = Object.freeze([]); try { timing.dispose(); } catch {}
       disposal = Promise.resolve().then(async () => { await tabs.dispose(); providers.clear(); tabProviders.clear(); terminalCwds.clear(); webCwdReaders.clear(); webRuntimeIds.clear(); await gate.dispose(); });
       disposal.catch(() => {}); return disposal;
     },
@@ -5093,304 +2371,135 @@ const m13 = (() => {
 const NOTIFICATION_EVENT = 'workspace-shell-notification';
 const OPEN_SESSION_EVENT = 'workspace-shell-open-session';
 const NOTIFICATION_VERSION = 1;
-const NOTIFICATION_KINDS = new Set(['turn-end', 'approval', 'question', 'plan-review', 'attention']);
+const NOTIFICATION_KINDS = new Set(['turn-end', 'approval', 'question', 'plan-review', 'attention']), PENDING_KINDS = new Set(['approval', 'question', 'plan-review']);
 // Why the Turn ended. "other" covers aborted, interrupted, blocked and future kinds.
 const NOTIFICATION_REASONS = new Set(['completed', 'error', 'max-tokens', 'aborted', 'interrupted', 'blocked', 'other']);
-const NOTIFICATION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const NOTIFICATION_REQUEST_ID = /^[A-Za-z0-9_-]{16,128}$/;
-const NOTIFICATION_FIELD_LIMIT = 1024;
-const NOTIFICATION_TEXT_LIMIT = 200;
-const NOTIFICATION_TAG = 'workspace-shell:';
+const NOTIFICATION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/, NOTIFICATION_REQUEST_ID = /^[A-Za-z0-9_-]{16,128}$/;
+const NOTIFICATION_FIELD_LIMIT = 1024, NOTIFICATION_TEXT_LIMIT = 200, NOTIFICATION_TAG = 'workspace-shell:', NOTIFICATION_TURN_END_WAIT = 1200;
+const attempt = (fn, fallback) => { try { return fn(); } catch { return fallback; } };
+const notificationObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null, textOf = (value) => typeof value === 'string' ? value : '';
+
 // Chromium drops control characters and collapses whitespace in notification copy;
 // normalize here so both the body layout and the tests see the same string.
 function notificationText(value, limit = NOTIFICATION_TEXT_LIMIT) {
-  if (typeof value !== 'string') return '';
-  const normalized = value.replace(/[\u0000-\u001F\u007F-\u009F]/gu, ' ').replace(/\s+/gu, ' ').trim();
+  const normalized = textOf(value).replace(/[\u0000-\u001F\u007F-\u009F]/gu, ' ').replace(/\s+/gu, ' ').trim();
   return normalized.length > limit ? normalized.slice(0, limit - 1).trimEnd() + '…' : normalized;
 }
-
-function notificationObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null;
-}
-
 // A malformed or oversized field rejects the whole frame: partial messages would
 // otherwise present a half-truth about which Session needs attention.
-function notificationField(data, name) {
-  const value = data[name];
-  if (value === undefined) return '';
-  if (typeof value !== 'string' || value.length > NOTIFICATION_FIELD_LIMIT) return null;
-  return notificationText(value);
-}
+const notificationField = (value) => value === undefined ? '' : typeof value === 'string' && value.length <= NOTIFICATION_FIELD_LIMIT ? notificationText(value) : null;
 
 function validNotificationEvent(data) {
-  const value = notificationObject(data);
-  if (!value || value.type !== NOTIFICATION_EVENT || value.version !== NOTIFICATION_VERSION) return null;
-  if (value.event !== 'turn-end' && value.event !== 'attention') return null;
-  if (typeof value.sessionId !== 'string' || !NOTIFICATION_ID.test(value.sessionId)) return null;
-  if (typeof value.kind !== 'string' || !NOTIFICATION_KINDS.has(value.kind)) return null;
-  if (value.event === 'turn-end' && value.kind !== 'turn-end') return null;
-  if (value.event === 'attention' && value.kind === 'turn-end') return null;
-  const title = notificationField(value, 'title');
-  const detail = notificationField(value, 'detail');
-  const error = notificationField(value, 'error');
-  if (title === null || detail === null || error === null) return null;
-  const reason = value.reason === undefined ? 'completed' : value.reason;
-  if (typeof reason !== 'string' || !NOTIFICATION_REASONS.has(reason)) return null;
+  const value = notificationObject(data); if (!value || value.type !== NOTIFICATION_EVENT || value.version !== NOTIFICATION_VERSION) return null;
+  const { event, kind, sessionId } = value;
+  if (!['turn-end', 'attention'].includes(event) || !NOTIFICATION_KINDS.has(kind) || (event === 'turn-end') !== (kind === 'turn-end') || typeof sessionId !== 'string' || !NOTIFICATION_ID.test(sessionId)) return null;
+  const fields = ['title', 'detail', 'error'].map((name) => notificationField(value[name])), reason = value.reason === undefined ? 'completed' : value.reason;
   // Whether the Host actually answered the Turn-end question. An older Guest has
   // no answer at all, which is not the same as "the Turn produced no reply".
   const textKnown = value.textKnown === undefined ? false : value.textKnown;
-  if (typeof textKnown !== 'boolean') return null;
-  if (typeof value.viewing !== 'boolean') return null;
-  return { event: value.event, kind: value.kind, sessionId: value.sessionId, title, detail, reason, error, textKnown, viewing: value.viewing };
+  if (fields.includes(null) || typeof reason !== 'string' || !NOTIFICATION_REASONS.has(reason) || typeof textKnown !== 'boolean' || typeof value.viewing !== 'boolean') return null;
+  const [title, detail, error] = fields;
+  return { event, kind, sessionId, title, detail, reason, error, textKnown, viewing: value.viewing };
 }
-
 function validOpenSessionRequest(data) {
-  const value = notificationObject(data);
-  if (!value || value.type !== OPEN_SESSION_EVENT || value.version !== NOTIFICATION_VERSION) return null;
-  if (typeof value.requestId !== 'string' || !NOTIFICATION_REQUEST_ID.test(value.requestId)) return null;
-  if (typeof value.sessionId !== 'string' || !NOTIFICATION_ID.test(value.sessionId)) return null;
-  return { requestId: value.requestId, sessionId: value.sessionId };
-}
-
-function notificationKindOf(pending) {
-  if (!pending || typeof pending !== 'object') return 'attention';
-  if (pending.kind === 'approval') return 'approval';
-  if (pending.kind === 'question') return 'question';
-  if (pending.kind === 'plan-review') return 'plan-review';
-  return 'attention';
-}
+  const value = notificationObject(data); if (!value || value.type !== OPEN_SESSION_EVENT || value.version !== NOTIFICATION_VERSION) return null;
+  if (typeof value.requestId !== 'string' || !NOTIFICATION_REQUEST_ID.test(value.requestId) || typeof value.sessionId !== 'string' || !NOTIFICATION_ID.test(value.sessionId)) return null;
+  return { requestId: value.requestId, sessionId: value.sessionId }; }
 
 // The detail line is the only line the body has, so a long reason must not push
 // the notification past a readable size. The count suffix is appended afterwards
 // and is never the part that gets cut.
 const NOTIFICATION_DETAIL_LIMIT = 120;
-const NOTIFICATION_DETAIL_COPY = {
-  zh: {
-    question: (index, count) => `第 ${index}/${count} 问`,
-    options: (count) => `${count} 个选项`,
-    wrap: (text) => '（' + text + '）',
-    tool: (name) => `工具「${name}」`,
-    sep: '：',
-  },
-  en: {
-    question: (index, count) => `${index}/${count}`,
-    options: (count) => `${count} options`,
-    wrap: (text) => ' (' + text + ')',
-    tool: (name) => `tool "${name}"`,
-    sep: ': ',
-  },
+const NOTIFICATION_COPY = {
+  zh: { session: '会话', turnEnd: '回合结束', approval: '等待你确认', question: '等待你回答', planReview: '计划等待你确认', attention: '需要你处理', approvalTitle: '正在申请权限', questionTitle: '模型在等你回答', planTitle: '计划待确认', attentionTitle: '需要你处理',
+    errorTitle: '生成失败', truncatedTitle: '输出被截断', error: '回合异常结束', truncated: '已达到输出 token 上限',
+    questionNo: (index, count) => `第 ${index}/${count} 问`, options: (count) => `${count} 个选项`, wrap: (text) => '（' + text + '）', tool: (name) => `工具「${name}」`, sep: '：' },
+  en: { session: 'Session', turnEnd: 'Turn finished', approval: 'Waiting for your approval', question: 'Waiting for your answer', planReview: 'Plan awaiting approval', attention: 'Needs your action', approvalTitle: 'Requesting permission', questionTitle: 'Waiting for your answer', planTitle: 'Plan awaiting review', attentionTitle: 'Needs your action',
+    errorTitle: 'Generation failed', truncatedTitle: 'Output truncated', error: 'The turn ended abnormally', truncated: 'Reached the output token limit',
+    questionNo: (index, count) => `${index}/${count}`, options: (count) => `${count} options`, wrap: (text) => ' (' + text + ')', tool: (name) => `tool "${name}"`, sep: ': ' },
 };
-
-function notificationLocale(localeOf) {
-  try {
-    const active = localeOf?.()?.active;
-    return typeof active === 'string' && /^zh/iu.test(active) ? 'zh' : 'en';
-  } catch {
-    return 'en';
-  }
-}
+const notificationLocale = (active) => typeof active === 'string' && /^zh/iu.test(active) ? 'zh' : 'en';
+const copyOf = (locale) => NOTIFICATION_COPY[notificationLocale(locale?.active)];
 
 // `displayReason` arrives as a localized text map and is rendered through the
 // page's locale service. A resolver that throws or answers with a non-string
 // leaves the field empty so the next fallback wins.
-function notificationResolved(value, resolveText) {
-  if (typeof value === 'string') return value;
-  if (value === null || typeof value !== 'object' || typeof resolveText !== 'function') return '';
-  try {
-    const resolved = resolveText(value);
-    return typeof resolved === 'string' ? resolved : '';
-  } catch {
-    return '';
-  }
-}
-
-function notificationFirstLine(value) {
-  if (typeof value !== 'string') return '';
-  for (const line of value.split(/\r?\n/u)) {
-    const trimmed = line.replace(/^#+\s*/u, '').trim();
-    if (trimmed) return trimmed;
-  }
-  return '';
-}
-
-// A question with several parts or options says so after the text. The suffix
-// is built from the first question only, matching what the text shows.
-function notificationQuestionSuffix(questions, localeKey) {
-  const copy = NOTIFICATION_DETAIL_COPY[localeKey] ?? NOTIFICATION_DETAIL_COPY.en;
-  const options = Array.isArray(questions[0]?.options) ? questions[0].options.length : 0;
-  const parts = [];
-  if (questions.length > 1) parts.push(copy.question(1, questions.length));
-  if (options > 0) parts.push(copy.options(options));
-  return parts.length > 0 ? copy.wrap(parts.join(' · ')) : '';
-}
-
-function notificationDetailOf(pending, kind, { resolveText, localeOf } = {}) {
+const notificationResolved = (value, resolveText) => typeof value === 'string' ? value : value === null || typeof value !== 'object' || typeof resolveText !== 'function' ? '' : textOf(attempt(() => resolveText(value), ''));
+const firstText = (first, keys) => keys.map((key) => first[key]).find((value) => typeof value === 'string' && value.trim()) ?? '';
+const DETAIL_BUILDERS = {
+  approval(pending, copy, { resolveText }) {
+    const reason = (notificationResolved(pending.displayReason, resolveText) || notificationResolved(pending.reason, resolveText)).trim(), tool = typeof pending.toolName === 'string' ? pending.toolName.trim() : '';
+    return notificationText([tool ? copy.tool(tool) : '', reason].filter(Boolean).join(copy.sep), NOTIFICATION_DETAIL_LIMIT); },
+  question(pending, copy) {
+    // A question with several parts or options says so after the text. The suffix
+    // is built from the first question only, matching what the text shows.
+    const questions = Array.isArray(pending.questions) ? pending.questions : [], first = questions[0] ?? {}, options = Array.isArray(first.options) ? first.options.length : 0;
+    const parts = [questions.length > 1 ? copy.questionNo(1, questions.length) : '', options > 0 ? copy.options(options) : ''].filter(Boolean);
+    return notificationText(firstText(first, ['question', 'header']), NOTIFICATION_DETAIL_LIMIT) + (parts.length > 0 ? copy.wrap(parts.join(' · ')) : ''); },
+  'plan-review'(pending) {
+    const first = (Array.isArray(pending.questions) ? pending.questions[0] : null) ?? {}, detail = typeof first.detail === 'string' ? first.detail : '';
+    const line = detail.split(/\r?\n/u).map((value) => value.replace(/^#+\s*/u, '').trim()).find(Boolean) ?? '';
+    return notificationText(line || firstText(first, ['header', 'question']), NOTIFICATION_DETAIL_LIMIT); },
+};
+function notificationDetailOf(pending, kind, options = {}) {
   if (!pending || typeof pending !== 'object') return '';
-  if (kind === 'approval') {
-    const reason = (notificationResolved(pending.displayReason, resolveText) || notificationResolved(pending.reason, resolveText)).trim();
-    const tool = typeof pending.toolName === 'string' ? pending.toolName.trim() : '';
-    const copy = NOTIFICATION_DETAIL_COPY[notificationLocale(localeOf)] ?? NOTIFICATION_DETAIL_COPY.en;
-    const label = tool ? copy.tool(tool) : '';
-    if (label && reason) return notificationText(label + copy.sep + reason, NOTIFICATION_DETAIL_LIMIT);
-    return notificationText(label || reason, NOTIFICATION_DETAIL_LIMIT);
-  }
-  const questions = Array.isArray(pending.questions) ? pending.questions : [];
-  if (kind === 'question') {
-    const first = questions[0] ?? {};
-    const text = [first.question, first.header].find((value) => typeof value === 'string' && value.trim()) ?? '';
-    return notificationText(text, NOTIFICATION_DETAIL_LIMIT) + notificationQuestionSuffix(questions, notificationLocale(localeOf));
-  }
-  if (kind === 'plan-review') {
-    const first = questions[0] ?? {};
-    const text = notificationFirstLine(first.detail) || [first.header, first.question].find((value) => typeof value === 'string' && value.trim()) || '';
-    return notificationText(text, NOTIFICATION_DETAIL_LIMIT);
-  }
-  return typeof pending.kind === 'string' ? pending.kind : '';
-}
+  const copy = kind === 'approval' || kind === 'question' ? NOTIFICATION_COPY[notificationLocale(attempt(() => options.localeOf?.()?.active, null))] : null;
+  return Object.hasOwn(DETAIL_BUILDERS, kind) ? DETAIL_BUILDERS[kind](pending, copy, options) : (typeof pending.kind === 'string' ? pending.kind : ''); }
 
 // Snapshot-driven transition detector. Any first snapshot seeds the baseline so a
 // page that opens long after a Turn ended does not replay history.
 function createSessionNotificationMonitor({ status, list, report, resolveText, localeOf, readTurnEnd }) {
-  const previous = new Map();
-  let seeded = false;
-  let disposed = false;
-  const rowOf = (sessionId) => {
-    try {
-      return list?.getSnapshot?.()?.byId?.[sessionId];
-    } catch {
-      return null;
-    }
-  };
-  const readTitle = (sessionId) => {
-    const row = rowOf(sessionId);
-    return typeof row?.displayTitle === 'string' ? row.displayTitle : '';
-  };
-  const isSubagent = (sessionId) => rowOf(sessionId)?.origin === 'subagent';
-  const isViewing = (sessionId) => (rowOf(sessionId)?.retainedBy?.mainView ?? 0) > 0;
-  const emit = (payload) => {
-    if (disposed || typeof report !== 'function') return;
-    try {
-      report({ ...payload, title: notificationText(payload.title), detail: notificationText(payload.detail), viewing: payload.viewing === true });
-    } catch {
-      // A framing Shell that cannot receive this event must not break the page.
-    }
-  };
+  let previous = new Map(), seeded = false, disposed = false;
+  const rowOf = (sessionId) => attempt(() => list?.getSnapshot?.()?.byId?.[sessionId], null);
+  const readTitle = (sessionId) => textOf(rowOf(sessionId)?.displayTitle), isViewing = (sessionId) => (rowOf(sessionId)?.retainedBy?.mainView ?? 0) > 0;
+  // A framing Shell that cannot receive this event must not break the page.
+  const emit = (payload) => { if (disposed || typeof report !== 'function') return; attempt(() => report({ ...payload, title: notificationText(payload.title), detail: notificationText(payload.detail), viewing: payload.viewing === true })); };
   // A settling Turn has no content in the status store; ask the Host for the last
   // reply text and the end reason, but never hold the notification hostage to it.
-  const NOTIFICATION_TURN_END_WAIT = 1200;
-  const emitTurnEnd = (sessionId, turn) => emit({
-    event: 'turn-end', kind: 'turn-end', sessionId, title: readTitle(sessionId),
-    detail: notificationText(typeof turn?.text === 'string' ? turn.text : '', NOTIFICATION_DETAIL_LIMIT),
-    reason: typeof turn?.reason === 'string' && NOTIFICATION_REASONS.has(turn.reason) ? turn.reason : 'completed',
-    error: notificationText(typeof turn?.error === 'string' ? turn.error : '', NOTIFICATION_DETAIL_LIMIT),
-    textKnown: turn !== null && typeof turn === 'object',
-    viewing: isViewing(sessionId),
-  });
+  const fieldText = (value) => notificationText(typeof value === 'string' ? value : '', NOTIFICATION_DETAIL_LIMIT);
+  const emitTurnEnd = (sessionId, turn) => emit({ event: 'turn-end', kind: 'turn-end', sessionId, title: readTitle(sessionId), detail: fieldText(turn?.text),
+    reason: typeof turn?.reason === 'string' && NOTIFICATION_REASONS.has(turn.reason) ? turn.reason : 'completed', error: fieldText(turn?.error), textKnown: turn !== null && typeof turn === 'object', viewing: isViewing(sessionId) });
   const reportTurnEnd = (sessionId) => {
-    if (typeof readTurnEnd !== 'function') {
-      emitTurnEnd(sessionId, null);
-      return;
-    }
-    let settled = false;
-    let timer = null;
-    const finish = (turn) => {
-      if (settled) return;
-      settled = true;
-      if (timer !== null) clearTimeout(timer);
-      emitTurnEnd(sessionId, turn);
-    };
-    try {
-      Promise.resolve(readTurnEnd(sessionId)).then(finish, () => finish(null));
-    } catch {
-      finish(null);
-    }
-    timer = setTimeout(() => finish(null), NOTIFICATION_TURN_END_WAIT);
-  };
+    if (typeof readTurnEnd !== 'function') return emitTurnEnd(sessionId, null);
+    let settled = false, timer;
+    const finish = (turn) => { if (settled) return; settled = true; if (timer !== undefined) clearTimeout(timer); emitTurnEnd(sessionId, turn); };
+    try { Promise.resolve(readTurnEnd(sessionId)).then(finish, () => finish(null)); } catch { finish(null); } timer = setTimeout(() => finish(null), NOTIFICATION_TURN_END_WAIT); };
   const sync = () => {
-    if (disposed) return;
-    let snapshot;
-    try {
-      snapshot = status?.getSnapshot?.();
-    } catch {
-      return;
-    }
+    if (disposed) return; const snapshot = attempt(() => status?.getSnapshot?.(), null);
     // Duck-typed so a page whose Map constructor differs from the Shell's still reports.
-    if (!snapshot || typeof snapshot.forEach !== 'function') return;
-    const next = new Map();
+    if (!snapshot || typeof snapshot.forEach !== 'function') return; const next = new Map();
     for (const [sessionId, value] of snapshot) {
-      if (typeof sessionId !== 'string' || !NOTIFICATION_ID.test(sessionId)) continue;
-      if (!value || typeof value !== 'object') continue;
-      const pending = value.pendingInteraction;
-      const pendingKey = typeof pending?.key === 'string' ? pending.key : null;
-      const running = value.running === true;
-      next.set(sessionId, { running, pendingKey });
-      if (!seeded) continue;
-      const before = previous.get(sessionId);
-      if (pending && pendingKey !== before?.pendingKey) {
-        const kind = notificationKindOf(pending);
-        emit({ event: 'attention', kind, sessionId, title: readTitle(sessionId), detail: notificationDetailOf(pending, kind, { resolveText, localeOf }), viewing: isViewing(sessionId) });
-        continue;
-      }
-      if (!pending && running === false && before?.running === true && !isSubagent(sessionId)) {
-        reportTurnEnd(sessionId);
-      }
+      if (typeof sessionId !== 'string' || !NOTIFICATION_ID.test(sessionId) || !value || typeof value !== 'object') continue;
+      const pending = value.pendingInteraction, pendingKey = typeof pending?.key === 'string' ? pending.key : null, running = value.running === true;
+      next.set(sessionId, { running, pendingKey }); if (!seeded) continue;
+      const before = previous.get(sessionId); if (pending && pendingKey !== before?.pendingKey) {
+        const kind = PENDING_KINDS.has(pending.kind) ? pending.kind : 'attention'; emit({ event: 'attention', kind, sessionId, title: readTitle(sessionId), detail: notificationDetailOf(pending, kind, { resolveText, localeOf }), viewing: isViewing(sessionId) });
+      } else if (!pending && running === false && before?.running === true && rowOf(sessionId)?.origin !== 'subagent') reportTurnEnd(sessionId);
     }
-    previous.clear();
-    for (const [sessionId, value] of next) previous.set(sessionId, value);
-    seeded = true;
-  };
-  let unsubscribe = () => {};
-  try {
-    if (typeof status?.subscribe === 'function') unsubscribe = status.subscribe(sync) ?? (() => {});
-  } catch {
-    unsubscribe = () => {};
-  }
-  try {
-    sync();
-  } catch {
-    // A failed baseline leaves the monitor unseeded and silent.
-  }
-  return {
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      try {
-        unsubscribe();
-      } catch {
-        // Detaching from a disposed status source is best effort.
-      }
-      previous.clear();
-    },
-  };
+    previous = next; seeded = true; };
+  const unsubscribe = attempt(() => typeof status?.subscribe === 'function' ? status.subscribe(sync) ?? (() => {}) : () => {}, () => {});
+  // A failed baseline leaves the monitor unseeded and silent.
+  attempt(sync);
+  return { dispose() { if (disposed) return; disposed = true;
+    // Detaching from a disposed status source is best effort.
+    attempt(() => unsubscribe()); previous.clear(); } };
 }
 
 // Login redirects drop the query but keep the fragment, so the framing Shell also
 // advertises its origin there. Only this exact parameter is read.
-function locationParts(window) {
-  return [window?.location?.search, (window?.location?.hash ?? '').slice(1)];
-}
-
+const locationParts = (window) => [window?.location?.search, (window?.location?.hash ?? '').slice(1)];
 function declaredParentOrigin(window) {
   const pattern = /^[a-z][a-z0-9+.-]{1,31}:\/\/[^\s/?#@]{1,255}$/u;
   for (const value of locationParts(window)) {
-    try {
-      if (typeof value !== 'string' || value.length === 0 || value.length > 8192) continue;
-      const origin = new URLSearchParams(value).get('workspaceShellParentOrigin');
-      if (typeof origin === 'string' && pattern.test(origin)) return origin;
-    } catch {
-      // The other source may still carry the parameter.
-    }
+    // The other source may still carry the parameter.
+    const origin = typeof value === 'string' && value.length > 0 && value.length <= 8192 ? attempt(() => new URLSearchParams(value).get('workspaceShellParentOrigin'), null) : null;
+    if (typeof origin === 'string' && pattern.test(origin)) return origin;
   }
   return null;
 }
-
-function embeddedWindow(window) {
-  try {
-    return window.parent !== window;
-  } catch {
-    return false;
-  }
-}
+const embeddedWindow = (window) => attempt(() => window.parent !== window, false);
+// Only a parseable location counts.
+const embeddedPage = (window) => embeddedWindow(window) || locationParts(window).some((value) => typeof value === 'string' && attempt(() => new URLSearchParams(value).get('workspaceShellEmbedded'), null) === '1');
 
 // A Desktop Web Guest is a <webview>: it is its own top-level document, so
 // `window.parent === window` and postMessage cannot reach the embedder. Both
@@ -5398,354 +2507,128 @@ function embeddedWindow(window) {
 // and drives navigation with executeJavaScript.
 const NOTIFICATION_CONSOLE_MARKER = '__workspace-shell-notification__';
 const OPEN_SESSION_GLOBAL = '__workspaceShellOpenSession';
-
-function embeddedPage(window) {
-  if (embeddedWindow(window)) return true;
-  for (const value of locationParts(window)) {
-    try {
-      if (typeof value === 'string' && new URLSearchParams(value).get('workspaceShellEmbedded') === '1') return true;
-    } catch {
-      // Only a parseable location counts.
-    }
-  }
-  return false;
-}
+const emptyBridge = () => Object.freeze({ dispose() {} });
 
 // Embedded side: report transitions and answer the framing Shell's open request.
 // An iframe uses postMessage in both directions; a webview reports through the
 // console marker and exposes one validated navigation entry point.
 function createGuestNotificationBridge({ window, ctx }) {
-  if (!embeddedPage(window)) return Object.freeze({ dispose() {} });
-  const parentOrigin = embeddedWindow(window) ? declaredParentOrigin(window) : null;
-  const post = (message) => {
-    try {
-      window.parent.postMessage(message, parentOrigin);
-    } catch {
-      // A parent that navigated away has no channel left.
-    }
-  };
-  const useConsole = !embeddedWindow(window);
-  if (!useConsole && !parentOrigin) return Object.freeze({ dispose() {} });
+  if (!embeddedPage(window)) return emptyBridge();
+  const embedded = embeddedWindow(window), parentOrigin = embedded ? declaredParentOrigin(window) : null;
+  if (embedded && !parentOrigin) return emptyBridge();
   // The Shell Client and the remote companion may both load in one page; only the
   // first one installs a bridge, so one transition is never reported twice.
   const marker = '__workspaceShellNotificationBridge';
-  try {
-    if (window[marker] === true) return Object.freeze({ dispose() {} });
-    window[marker] = true;
-  } catch {
-    // A window that refuses the marker still gets a working bridge.
-  }
+  // A window that refuses the marker still gets a working bridge.
+  let marked = false;
+  try { if (window[marker] === true) marked = true; else window[marker] = true; } catch {}
+  if (marked) return emptyBridge();
   let disposed = false;
   // Reading the dotted service before its injection throws in DSH 0.3, and a
   // caller that only owns the base service still gets a usable bridge.
-  const sessionStatus = (() => {
-    try { return ctx?.uiSession?.sessionStatus; } catch { return undefined; }
-  })();
-  const report = (payload) => {
-    if (disposed) return;
-    const message = { type: NOTIFICATION_EVENT, version: NOTIFICATION_VERSION, ...payload };
-    if (useConsole) {
-      try {
-        window.console?.log?.(NOTIFICATION_CONSOLE_MARKER + JSON.stringify(message));
-      } catch {
-        // A console that refuses the write has no other upward channel.
-      }
-    } else {
-      post(message);
-    }
-  };
-  const monitor = createSessionNotificationMonitor({
-    status: sessionStatus,
-    list: ctx?.sessions?.list,
-    report,
-  });
-  const seen = new Set();
-  const open = (sessionId) => {
-    if (disposed || typeof sessionId !== 'string' || !NOTIFICATION_ID.test(sessionId)) return false;
-    try {
-      ctx?.uiWorkspace?.openSession(sessionId);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  const onMessage = (event) => {
-    if (disposed) return;
-    try {
-      if (event.source !== window.parent) return;
-      if (event.origin !== parentOrigin) return;
+  const sessionStatus = attempt(() => ctx?.uiSession?.sessionStatus, undefined);
+  // A parent that navigated away has no channel left.
+  const post = (message) => attempt(() => window.parent.postMessage(message, parentOrigin));
+  const report = (payload) => { if (disposed) return;
+    if (embedded) return post({ type: NOTIFICATION_EVENT, version: NOTIFICATION_VERSION, ...payload });
+    // A console that refuses the write has no other upward channel.
+    attempt(() => window.console?.log?.(NOTIFICATION_CONSOLE_MARKER + JSON.stringify({ type: NOTIFICATION_EVENT, version: NOTIFICATION_VERSION, ...payload }))); };
+  const monitor = createSessionNotificationMonitor({ status: sessionStatus, list: ctx?.sessions?.list, report }), seen = new Set();
+  const open = (sessionId) => !(disposed || typeof sessionId !== 'string' || !NOTIFICATION_ID.test(sessionId)) && attempt(() => { ctx?.uiWorkspace?.openSession(sessionId); return true; }, false);
+  const onMessage = (event) => { if (disposed) return;
+    // Malformed frames and navigation races both leave the page usable.
+    attempt(() => {
+      if (event.source !== window.parent || event.origin !== parentOrigin) return;
       const request = validOpenSessionRequest(event.data);
       if (!request || seen.has(request.requestId)) return;
-      seen.add(request.requestId);
-      if (seen.size > 64) seen.delete(seen.values().next().value);
+      seen.add(request.requestId); if (seen.size > 64) seen.delete(seen.values().next().value);
       open(request.sessionId);
-    } catch {
-      // Malformed frames and navigation races both leave the page usable.
-    }
-  };
-  let listening = false;
-  if (!useConsole) {
-    try {
-      window.addEventListener('message', onMessage);
-      listening = true;
-    } catch {
-      listening = false;
-    }
-  }
+    }); };
   // The embedder calls this with executeJavaScript; the value never comes from a
   // frame or URL, and the identifier check keeps the call single-valued.
-  let exposed = false;
-  if (useConsole) {
-    try {
-      window[OPEN_SESSION_GLOBAL] = open;
-      exposed = window[OPEN_SESSION_GLOBAL] === open;
-    } catch {
-      exposed = false;
-    }
-  }
+  const exposed = !embedded && attempt(() => { window[OPEN_SESSION_GLOBAL] = open; return window[OPEN_SESSION_GLOBAL] === open; }, false);
+  let listening = embedded && attempt(() => { window.addEventListener('message', onMessage); return true; }, false);
   const remove = () => {
-    if (listening) {
-      listening = false;
-      try {
-        window.removeEventListener('message', onMessage);
-      } catch {
-        // Detaching from a torn-down window is best effort.
-      }
-    }
-    if (!exposed) return;
-    exposed = false;
-    try {
-      if (window[OPEN_SESSION_GLOBAL] === open) Reflect.deleteProperty(window, OPEN_SESSION_GLOBAL);
-    } catch {
-      // A foreign replacement is not removed.
-    }
-  };
-  return Object.freeze({
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      monitor.dispose();
-      remove();
-      seen.clear();
-      try {
-        if (window[marker] === true) Reflect.deleteProperty(window, marker);
-      } catch {
-        // The page is going away with the bridge.
-      }
-    },
-  });
-}
-
-const NOTIFICATION_COPY = {
-  zh: {
-    turnEnd: '回合结束', approval: '等待你确认', question: '等待你回答', planReview: '计划等待你确认', attention: '需要你处理', session: '会话',
-    titleApproval: '正在申请权限', titleQuestion: '模型在等你回答', titlePlan: '计划待确认', titleAttention: '需要你处理',
-    titleError: '生成失败', titleTruncated: '输出被截断', error: '回合异常结束', truncated: '已达到输出 token 上限',
-  },
-  en: {
-    turnEnd: 'Turn finished', approval: 'Waiting for your approval', question: 'Waiting for your answer', planReview: 'Plan awaiting approval', attention: 'Needs your action', session: 'Session',
-    titleApproval: 'Requesting permission', titleQuestion: 'Waiting for your answer', titlePlan: 'Plan awaiting review', titleAttention: 'Needs your action',
-    titleError: 'Generation failed', titleTruncated: 'Output truncated', error: 'The turn ended abnormally', truncated: 'Reached the output token limit',
-  },
-};
-
-function copyOf(locale) {
-  const active = typeof locale?.active === 'string' ? locale.active : '';
-  return /^zh/iu.test(active) ? NOTIFICATION_COPY.zh : NOTIFICATION_COPY.en;
+    // Detaching from a torn-down window is best effort.
+    if (listening) { listening = false; attempt(() => window.removeEventListener('message', onMessage)); }
+    // A foreign replacement is not removed.
+    if (exposed) attempt(() => window[OPEN_SESSION_GLOBAL] === open && Reflect.deleteProperty(window, OPEN_SESSION_GLOBAL)); };
+  return Object.freeze({ dispose() {
+    if (disposed) return; disposed = true; monitor.dispose(); remove(); seen.clear();
+    // The page is going away with the bridge.
+    attempt(() => window[marker] === true && Reflect.deleteProperty(window, marker));
+  } });
 }
 
 // Top-level side: decides whether the user is already looking at the Session, and
 // otherwise shows one native notification per Session. The tag keeps a burst of
 // events for one Session at a single notification.
 function createNotificationCenter({ window, document, workspace, localeOf, openLocalSession, NotificationCtor, log }) {
-  const Ctor = NotificationCtor ?? (typeof window?.Notification === 'function' ? window.Notification : null);
-  const live = new Map();
-  let windowFocused = true;
-  let disposed = false;
-  let warned = false;
-  const warn = (message, error) => {
-    try {
-      if (typeof log === 'function') log(message, error);
-      else console.warn('workspace-shell notifications: ' + message, error);
-    } catch {
-      // Diagnostics never change delivery.
-    }
-  };
-  const text = (value) => typeof value === 'string' ? value : '';
-  const isFocused = () => {
-    try {
-      if (windowFocused !== true) return false;
-      return document?.visibilityState !== 'hidden';
-    } catch {
-      return windowFocused === true;
-    }
-  };
+  const Ctor = NotificationCtor ?? (typeof window?.Notification === 'function' ? window.Notification : null), live = new Map();
+  let windowFocused = true, disposed = false, warned = false;
+  // Diagnostics never change delivery.
+  const warnOnce = (message, error) => { if (warned) return; warned = true; attempt(() => typeof log === 'function' ? log(message, error) : console.warn('workspace-shell notifications: ' + message, error)); };
+  const isFocused = () => windowFocused === true && attempt(() => document?.visibilityState !== 'hidden', true);
   // The framing page must not notify for the exact Session the user is reading.
   const suppressed = (entry) => isFocused() && workspace.tabs.getSnapshot().activeId === entry.tabId && entry.viewing;
   // The title is the Session name, plus what the notification is about. A Turn
   // that failed or was cut short says so in the title, matching the answer text
   // that would otherwise hide the failure.
   const titleOf = (entry, copy) => {
-    const base = text(entry.title).trim() || copy.session;
-    let suffix = '';
-    if (entry.kind === 'turn-end') {
-      if (entry.reason === 'error') suffix = copy.titleError;
-      else if (entry.reason === 'max-tokens') suffix = copy.titleTruncated;
-    } else if (entry.kind === 'approval') suffix = copy.titleApproval;
-    else if (entry.kind === 'question') suffix = copy.titleQuestion;
-    else if (entry.kind === 'plan-review') suffix = copy.titlePlan;
-    else suffix = copy.titleAttention;
-    return suffix ? base + ' · ' + suffix : base;
-  };
+    const suffix = entry.kind === 'turn-end' ? (entry.reason === 'error' ? copy.errorTitle : entry.reason === 'max-tokens' ? copy.truncatedTitle : '')
+      : entry.kind === 'approval' ? copy.approvalTitle : entry.kind === 'question' ? copy.questionTitle : entry.kind === 'plan-review' ? copy.planTitle : copy.attentionTitle;
+    return (textOf(entry.title).trim() || copy.session) + (suffix ? ' · ' + suffix : ''); };
   // The body carries the content itself: the final reply text for a finished
   // Turn, the failure for an errored one, and the ask for an interaction. The
   // scenario wording is only a fallback when there is nothing else to show.
   const bodyOf = (entry, copy) => {
-    const detail = text(entry.detail).trim();
-    if (entry.kind === 'turn-end') {
-      if (entry.reason === 'error') return text(entry.error).trim() || detail || copy.error;
-      if (entry.reason === 'max-tokens') return copy.truncated;
-      return detail || copy.turnEnd;
-    }
-    if (detail) return detail;
-    return {
-      approval: copy.approval, question: copy.question, 'plan-review': copy.planReview,
-    }[entry.kind] ?? copy.attention;
-  };
+    const detail = textOf(entry.detail).trim(); if (entry.kind === 'turn-end') return entry.reason === 'error' ? textOf(entry.error).trim() || detail || copy.error : entry.reason === 'max-tokens' ? copy.truncated : detail || copy.turnEnd;
+    return detail || (copy[{ approval: 'approval', question: 'question', 'plan-review': 'planReview' }[entry.kind]] ?? copy.attention); };
   // The click has to bring the tab forward first: a notification for a background
   // Session must land on the Session, not leave the user on whatever tab is active.
   const openTarget = (entry) => {
-    try {
-      window.focus?.();
-    } catch {
-      // Window activation is best effort and never blocks navigation.
-    }
+    // Window activation is best effort and never blocks navigation.
+    attempt(() => window.focus?.());
     Promise.resolve().then(() => workspace.activate(entry.tabId)).then((active) => {
-      if (active === false) return;
-      if (entry.tabId === 'local') {
-        try {
-          openLocalSession?.(entry.sessionId);
-        } catch {
-          // A Session that cannot open leaves the page where it was.
-        }
-        return;
-      }
-      workspace.openSessionInTab(entry.tabKey, entry.sessionId);
-    }, () => {});
-  };
-  const show = (entry) => {
-    if (disposed || !Ctor) return;
+      if (active === false) return; if (entry.tabId !== 'local') return workspace.openSessionInTab(entry.tabKey, entry.sessionId);
+      // A Session that cannot open leaves the page where it was.
+      attempt(() => openLocalSession?.(entry.sessionId));
+    }, () => {}); };
+  const show = (entry) => { if (disposed || !Ctor) return;
     // A finished Turn with nothing to quote has nothing to say. A bare "Turn
     // finished" box is noise; a failure still notifies without reply text.
-    if (entry.kind === 'turn-end' && entry.reason !== 'error' && entry.reason !== 'max-tokens'
-      && !text(entry.detail).trim() && entry.textKnown === true) return;
-    if (suppressed(entry)) return;
-    let permission;
-    try {
-      permission = Ctor.permission;
-    } catch {
-      permission = undefined;
-    }
-    if (permission === 'denied') {
-      if (!warned) {
-        warned = true;
-        warn('notification permission is denied');
-      }
-      return;
-    }
-    const copy = copyOf(localeOf?.());
-    const title = titleOf(entry, copy);
-    let notification;
-    try {
-      notification = new Ctor(title, { body: bodyOf(entry, copy), tag: NOTIFICATION_TAG + entry.sessionId });
-    } catch (error) {
-      if (!warned) {
-        warned = true;
-        warn('notification unavailable', error);
-      }
-      return;
-    }
-    const previous = live.get(entry.sessionId);
-    if (previous && previous !== notification) {
-      try {
-        previous.close();
-      } catch {
-        // A stale notification is already gone.
-      }
-    }
-    live.set(entry.sessionId, notification);
-    try {
-      notification.onclick = () => {
-        try {
-          notification.close();
-        } catch {
-          // Closing before navigation keeps the list tidy.
-        }
-        if (live.get(entry.sessionId) === notification) live.delete(entry.sessionId);
-        openTarget(entry);
-      };
-      notification.onclose = () => {
-        if (live.get(entry.sessionId) === notification) live.delete(entry.sessionId);
-      };
-    } catch {
-      // Some implementations expose read-only event slots; delivery already happened.
-    }
-  };
-  const resolveEntry = (tabKey, payload) => {
+    if (entry.kind === 'turn-end' && entry.reason !== 'error' && entry.reason !== 'max-tokens' && !textOf(entry.detail).trim() && entry.textKnown === true) return;
+    if (suppressed(entry)) return; if (attempt(() => Ctor.permission, undefined) === 'denied') return warnOnce('notification permission is denied');
+    const copy = copyOf(localeOf?.()); let notification; const title = titleOf(entry, copy);
+    try { notification = new Ctor(title, { body: bodyOf(entry, copy), tag: NOTIFICATION_TAG + entry.sessionId }); } catch (error) { return warnOnce('notification unavailable', error); }
+    // A stale notification is already gone.
+    const previous = live.get(entry.sessionId); if (previous && previous !== notification) attempt(() => previous.close());
+    live.set(entry.sessionId, notification); const forget = () => live.get(entry.sessionId) === notification && live.delete(entry.sessionId);
+    // Some implementations expose read-only event slots; delivery already happened.
+    // Closing before navigation keeps the list tidy.
+    attempt(() => {
+      notification.onclick = () => { attempt(() => notification.close()); forget(); openTarget(entry); };
+      notification.onclose = () => { forget(); }; }); };
+  const resolveEntry = (payload, tabKey) => {
     const tab = workspace.tabs.getSnapshot().tabs.find((candidate) => candidate.key === tabKey);
-    if (!tab) return null;
-    return { ...payload, tabId: tab.id, tabKey: tab.key };
-  };
+    return tab ? { ...payload, tabId: tab.id, tabKey: tab.key } : null; };
   const reportHost = (payload) => {
-    const value = notificationObject(payload);
-    if (!value) return;
-    show({ ...value, tabId: 'local', tabKey: 'local' });
-  };
+    const value = notificationObject(payload); if (value) show({ ...value, tabId: 'local', tabKey: 'local' }); };
   const reportGuest = (tabKey, data) => {
-    const payload = validNotificationEvent(data);
-    if (!payload || typeof tabKey !== 'string') return;
-    const entry = resolveEntry(tabKey, payload);
-    if (entry) show(entry);
-  };
-  const onFocus = () => { windowFocused = true; };
-  const onBlur = () => { windowFocused = false; };
-  try {
-    windowFocused = typeof document?.hasFocus === 'function' ? document.hasFocus() : true;
-  } catch {
-    windowFocused = true;
-  }
-  let listening = false;
-  try {
-    window?.addEventListener?.('focus', onFocus);
-    window?.addEventListener?.('blur', onBlur);
-    listening = true;
-  } catch {
-    listening = false;
-  }
-  return Object.freeze({
-    reportHost,
-    reportGuest,
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      if (listening) {
-        try {
-          window?.removeEventListener?.('focus', onFocus);
-          window?.removeEventListener?.('blur', onBlur);
-        } catch {
-          // A torn-down window has no listeners left to remove.
-        }
-      }
-      for (const notification of live.values()) {
-        try {
-          notification.close();
-        } catch {
-          // Each notification closes independently.
-        }
-      }
-      live.clear();
-    },
-  });
+    const payload = validNotificationEvent(data), entry = payload && typeof tabKey === 'string' ? resolveEntry(payload, tabKey) : null;
+    if (entry) show(entry); };
+  const onFocus = () => { windowFocused = true; }, onBlur = () => { windowFocused = false; };
+  windowFocused = attempt(() => typeof document?.hasFocus === 'function' ? document.hasFocus() : true, true);
+  let listening = attempt(() => { window?.addEventListener?.('focus', onFocus); window?.addEventListener?.('blur', onBlur); return true; }, false);
+  return Object.freeze({ reportHost, reportGuest, dispose() {
+    if (disposed) return; disposed = true;
+    if (listening) {
+      // A torn-down window has no listeners left to remove.
+      attempt(() => { window?.removeEventListener?.('focus', onFocus); window?.removeEventListener?.('blur', onBlur); });
+    }
+    // Each notification closes independently.
+    for (const notification of live.values()) attempt(() => notification.close());
+    live.clear(); } });
 }
 
 return { NOTIFICATION_EVENT, OPEN_SESSION_EVENT, NOTIFICATION_VERSION, validNotificationEvent, validOpenSessionRequest, createSessionNotificationMonitor, createGuestNotificationBridge, createNotificationCenter };
@@ -5770,130 +2653,60 @@ const FALLBACK_TIMING = Object.freeze({ getSnapshot: () => EMPTY_TIMING, subscri
 // obvious mistakes are rejected before a process is requested, and keeps the
 // input bounded (length, arguments, control characters).
 function parseTuiCommand(value) {
-  if (typeof value !== 'string' || !value.trim()) return { ok: false, code: 'TUI_COMMAND_EMPTY' };
-  if (value.length > MAX_COMMAND_LENGTH) return { ok: false, code: 'TUI_COMMAND_TOO_LONG' };
-  if (/[\0\r\n]/u.test(value)) return { ok: false, code: 'TUI_COMMAND_INVALID' };
-  const argv = [];
-  let part = '';
-  let started = false;
-  let quote = null;
-  for (let index = 0; index < value.length; index += 1) {
-    const character = value[index];
-    if (character === '\\' && quote !== "'") {
-      if (index + 1 >= value.length) return { ok: false, code: 'TUI_COMMAND_INVALID_ESCAPE' };
-      part += value[++index];
-      started = true;
-      continue;
-    }
-    if (quote) {
-      if (character === quote) quote = null;
-      else part += character;
-      started = true;
-      continue;
-    }
-    if (character === '"' || character === "'") {
-      quote = character;
-      started = true;
-      continue;
-    }
-    if (character === ' ' || character === '\t') {
-      if (!started) continue;
-      argv.push(part);
-      part = '';
-      started = false;
-      if (argv.length > MAX_COMMAND_ARGUMENTS) return { ok: false, code: 'TUI_COMMAND_TOO_MANY_ARGS' };
-      continue;
-    }
-    part += character;
-    started = true;
-  }
-  if (quote) return { ok: false, code: 'TUI_COMMAND_UNCLOSED_QUOTE' };
-  if (started) argv.push(part);
-  if (!argv.length) return { ok: false, code: 'TUI_COMMAND_EMPTY' };
-  if (argv.length > MAX_COMMAND_ARGUMENTS) return { ok: false, code: 'TUI_COMMAND_TOO_MANY_ARGS' };
-  return { ok: true, argv };
+  if (typeof value !== 'string' || !value.trim()) return { ok: false, code: 'TUI_COMMAND_EMPTY' }; if (value.length > MAX_COMMAND_LENGTH) return { ok: false, code: 'TUI_COMMAND_TOO_LONG' };
+  if (/[\0\r\n]/u.test(value)) return { ok: false, code: 'TUI_COMMAND_INVALID' }; const argv = []; let part = ''; let started = false; let quote = null;
+  for (let index = 0; index < value.length; index += 1) { const character = value[index]; if (character === '\\' && quote !== "'") {
+      if (index + 1 >= value.length) return { ok: false, code: 'TUI_COMMAND_INVALID_ESCAPE' }; part += value[++index]; started = true; continue; } if (quote) {
+      if (character === quote) quote = null; else part += character; started = true; continue; } if (character === '"' || character === "'") { quote = character; started = true; continue; }
+    if (character === ' ' || character === '\t') { if (!started) continue; argv.push(part); part = ''; started = false;
+      if (argv.length > MAX_COMMAND_ARGUMENTS) return { ok: false, code: 'TUI_COMMAND_TOO_MANY_ARGS' }; continue; } part += character; started = true; }
+  if (quote) return { ok: false, code: 'TUI_COMMAND_UNCLOSED_QUOTE' }; if (started) argv.push(part); if (!argv.length) return { ok: false, code: 'TUI_COMMAND_EMPTY' };
+  if (argv.length > MAX_COMMAND_ARGUMENTS) return { ok: false, code: 'TUI_COMMAND_TOO_MANY_ARGS' }; return { ok: true, argv };
 }
 
 function parseTuiCwd(value) {
-  if (typeof value !== 'string' || !value.trim()) return { ok: false, code: 'TUI_CWD_EMPTY' };
-  const cwd = value.trim();
+  if (typeof value !== 'string' || !value.trim()) return { ok: false, code: 'TUI_CWD_EMPTY' }; const cwd = value.trim();
   if (cwd.length > MAX_PATH_LENGTH || cwd.includes('\u0000') || /[\r\n]/u.test(cwd)) return { ok: false, code: 'TUI_CWD_INVALID' };
-  if (!ABSOLUTE_PATH.test(cwd)) return { ok: false, code: 'TUI_CWD_NOT_ABSOLUTE' };
-  return { ok: true, cwd };
+  if (!ABSOLUTE_PATH.test(cwd)) return { ok: false, code: 'TUI_CWD_NOT_ABSOLUTE' }; return { ok: true, cwd };
 }
 
 function launcherCopy(english) {
-  return english ? {
-    title: 'New workspace', sources: 'Sources', local: 'This device', sshGroup: 'SSH connections',
-    sshEmpty: 'No saved SSH connections.', connected: 'Connected', disconnected: 'Not connected', profiles: 'Local profiles', profileLoading: 'Reading local profiles…',
-    profileEmpty: 'No other usable local profile.', profileError: 'The profile list could not be refreshed. Showing the last known list.',
-    profileUnknown: 'Unrecognized', profileMixed: 'Web/TUI',
-    refresh: 'Refresh', open: 'Open workspace', web: 'Web', tui: 'TUI', browser: 'Browser', browserSoon: 'Not available yet',
-    chooseKind: 'Workspace type', cwd: 'Working directory', cwdPlaceholder: 'Absolute project directory',
-    command: 'Launch command', commandHint: 'Parsed into an executable and arguments; it never goes through a shell.',
-    hosts: 'Web Hosts', hostsEmpty: 'No Web Host is running.', hostsStale: 'This list may be out of date.', stopped: 'Not running',
-    current: 'Current', versionUnknown: 'Unknown', upgrade: 'Upgrade', syncUpgrade: 'Sync & upgrade',
-    upgradeStepBackup: 'Backing up', upgradeStepDsh: 'Upgrading DSH', upgradeStepStop: 'Stopping Host',
-    upgradeStepWrite: 'Writing config', upgradeStepInstall: 'Installing plugins', upgradeStepValidate: 'Validating config',
-    upgradeRunning: 'Upgrading…', upgradeDoneRestart: 'Upgraded. Restart the Host to apply.',
-    upgradeDoneReopen: 'Upgraded. Reopen the tab.', upgradeFailed: 'Upgrade failed', checkingUpdates: 'Checking for updates…',
-    upgradeBuildsPending: (count) => `${count} dependency build script${count === 1 ? '' : 's'} still need approval.`,
-    views: 'views', newView: 'New view', waitStart: 'Waiting for the Host to start', stopping: 'Stopping',
-    heldByOther: 'Owned by another window', stop: 'Stop Host', status: 'Status', source: 'Source',
-    confirmStop: 'Stopping this Host interrupts its Agents, terminals, and background tasks. Web views sharing this Host close; other Hosts are unaffected. Stop it?',
-    cancel: 'Cancel',
-    close: 'Close tab', timing: 'Recent open timings', timingEmpty: 'No measurement yet.', timingReused: 'reused Host',
-    timingNew: 'new Host', stageInput: 'input', stageConnect: 'SSH connect', stageInstance: 'instance', stageForward: 'forward',
-    stageHost: 'Host wait', stageLease: 'lease', stageLoad: 'load', total: 'total', failed: 'failed',
-    busyOpening: 'Opening…', busyClosing: 'Closing views…', staleTab: 'This launcher tab was replaced. Retry or close it.',
-    tuiEmptyCwd: 'Enter the project directory used for this terminal.', tuiEmptyCommand: 'Enter a launch command.',
-    tuiBadCommand: 'The command is invalid: check quotes, escapes, line breaks, and length.',
-    tuiBadCwd: 'Enter an absolute directory without line breaks.', dismiss: 'Dismiss',
-    unavailableWeb: 'Web workspaces need the Native window or a browser Guest.',
-    unavailableTui: 'The terminal input-isolation contract is unavailable.',
-    reuse: 'Reuses the Web Host started by this window.', closeNote: 'Closing a Web tab releases only its view. Closing a TUI tab stops that instance.',
-    emptyTitle: 'Choose a source', emptyBody: 'Pick a local profile or an SSH connection to open a workspace.',
-    sshHint: 'SSH only supports Web workspaces on loopback forwarding.', loading: 'Loading…',
-  } : {
-    title: '新建工作区', sources: '来源', local: '本机', sshGroup: 'SSH 连接',
-    sshEmpty: '还没有保存的 SSH 连接。', connected: '已连接', disconnected: '未连接', profiles: '本机 profile', profileLoading: '正在读取本机 profile…',
-    profileEmpty: '没有其它可用的本机 profile。', profileError: 'profile 列表读取失败，显示的是上次结果。',
-    profileUnknown: '未识别', profileMixed: 'Web/TUI',
-    refresh: '刷新', open: '打开工作区', web: 'Web', tui: 'TUI', browser: 'Browser', browserSoon: '暂未开放',
-    chooseKind: '工作区类型', cwd: '工作目录', cwdPlaceholder: '输入项目目录的绝对路径',
-    command: '启动命令', commandHint: '命令会解析为可执行文件和参数，不经过 shell。',
-    hosts: 'Web Host', hostsEmpty: '当前没有运行中的 Web Host。', hostsStale: '可能不是最新。', stopped: '未运行',
-    current: '当前', versionUnknown: '未知', upgrade: '升级', syncUpgrade: '同步并升级',
-    upgradeStepBackup: '正在备份', upgradeStepDsh: '正在升级 DSH', upgradeStepStop: '正在停止 Host',
-    upgradeStepWrite: '正在写入配置', upgradeStepInstall: '正在安装插件', upgradeStepValidate: '正在校验配置',
-    upgradeRunning: '正在升级…', upgradeDoneRestart: '升级完成，重启 Host 生效',
-    upgradeDoneReopen: '升级完成，请重新打开页签', upgradeFailed: '升级失败', checkingUpdates: '正在检查更新…',
-    upgradeBuildsPending: (count) => `另有 ${count} 个依赖的构建脚本待批准。`,
-    views: '个视图', newView: '新建视图', waitStart: '等待 Host 启动', stopping: '正在停止',
-    heldByOther: '由其它窗口持有', stop: '停止 Host', status: '状态', source: '来源',
-    confirmStop: '停止所选 Host 实例会中断该实例内的 Agent、终端和后台任务；共用此 Host 的 Web 视图会关闭，其它 Host 不受影响。确认停止？',
-    cancel: '取消',
-    close: '关闭页签', timing: '最近打开耗时', timingEmpty: '还没有测量记录。', timingReused: '复用 Host',
-    timingNew: '新建 Host', stageInput: '输入', stageConnect: 'SSH 连接', stageInstance: '实例', stageForward: '转发',
-    stageHost: 'Host 等待', stageLease: 'lease', stageLoad: '加载', total: '总耗时', failed: '失败',
-    busyOpening: '正在打开…', busyClosing: '正在关闭视图…', staleTab: '该 launcher 页签已被替换，请重试或关闭。',
-    tuiEmptyCwd: '请输入该终端使用的工作目录。', tuiEmptyCommand: '请输入启动命令。',
-    tuiBadCommand: '命令无效：请检查引号、转义、换行和长度。',
-    tuiBadCwd: '请输入不含换行的绝对路径。', dismiss: '关闭提示',
-    unavailableWeb: 'Web 工作区需要 Native 主窗口或浏览器 Guest。',
-    unavailableTui: 'TUI 输入隔离契约当前不可用。',
-    reuse: '复用本窗口已启动的 Web Host。', closeNote: 'Web 关闭页签只关闭视图，Host 继续运行；TUI 关闭页签会同时停止其实例。',
-    emptyTitle: '选择来源', emptyBody: '选择本机 profile 或 SSH 连接来打开工作区。',
-    sshHint: 'SSH 只支持回环转发上的 Web 工作区。', loading: '正在加载…',
-  };
+  const index = english ? 0 : 1; const pairs = {
+    title: ['New workspace', '新建工作区'], sources: ['Sources', '来源'], local: ['This device', '本机'], sshGroup: ['SSH connections', 'SSH 连接'], sshEmpty: ['No saved SSH connections.', '还没有保存的 SSH 连接。'],
+    connected: ['Connected', '已连接'], disconnected: ['Not connected', '未连接'], profiles: ['Local profiles', '本机 profile'], profileLoading: ['Reading local profiles…', '正在读取本机 profile…'],
+    profileEmpty: ['No other usable local profile.', '没有其它可用的本机 profile。'], profileError: ['The profile list could not be refreshed. Showing the last known list.', 'profile 列表读取失败，显示的是上次结果。'],
+    profileUnknown: ['Unrecognized', '未识别'], profileMixed: ['Web/TUI', 'Web/TUI'], refresh: ['Refresh', '刷新'], open: ['Open workspace', '打开工作区'], web: ['Web', 'Web'], tui: ['TUI', 'TUI'],
+    browser: ['Browser', 'Browser'], browserSoon: ['Not available yet', '暂未开放'], chooseKind: ['Workspace type', '工作区类型'], cwd: ['Working directory', '工作目录'],
+    cwdPlaceholder: ['Absolute project directory', '输入项目目录的绝对路径'], command: ['Launch command', '启动命令'],
+    commandHint: ['Parsed into an executable and arguments; it never goes through a shell.', '命令会解析为可执行文件和参数，不经过 shell。'], hosts: ['Web Hosts', 'Web Host'],
+    hostsEmpty: ['No Web Host is running.', '当前没有运行中的 Web Host。'], hostsStale: ['This list may be out of date.', '可能不是最新。'], stopped: ['Not running', '未运行'], current: ['Current', '当前'],
+    versionUnknown: ['Unknown', '未知'], upgrade: ['Upgrade', '升级'], syncUpgrade: ['Sync & upgrade', '同步并升级'], upgradeStepBackup: ['Backing up', '正在备份'], upgradeStepDsh: ['Upgrading DSH', '正在升级 DSH'],
+    upgradeStepStop: ['Stopping Host', '正在停止 Host'], upgradeStepWrite: ['Writing config', '正在写入配置'], upgradeStepInstall: ['Installing plugins', '正在安装插件'],
+    upgradeStepValidate: ['Validating config', '正在校验配置'], upgradeRunning: ['Upgrading…', '正在升级…'], upgradeDoneRestart: ['Upgraded. Restart the Host to apply.', '升级完成，重启 Host 生效'],
+    upgradeDoneReopen: ['Upgraded. Reopen the tab.', '升级完成，请重新打开页签'], upgradeFailed: ['Upgrade failed', '升级失败'], checkingUpdates: ['Checking for updates…', '正在检查更新…'],
+    upgradeBuildsPending: [(count) => `${count} dependency build script${count === 1 ? '' : 's'} still need approval.`, (count) => `另有 ${count} 个依赖的构建脚本待批准。`], views: ['views', '个视图'],
+    newView: ['New view', '新建视图'], waitStart: ['Waiting for the Host to start', '等待 Host 启动'], stopping: ['Stopping', '正在停止'], heldByOther: ['Owned by another window', '由其它窗口持有'],
+    stop: ['Stop Host', '停止 Host'], status: ['Status', '状态'], source: ['Source', '来源'],
+    confirmStop: ['Stopping this Host interrupts its Agents, terminals, and background tasks. Web views sharing this Host close; other Hosts are unaffected. Stop it?', '停止所选 Host 实例会中断该实例内的 Agent、终端和后台任务；共用此 Host 的 Web 视图会关闭，其它 Host 不受影响。确认停止？'],
+    cancel: ['Cancel', '取消'], close: ['Close tab', '关闭页签'], timing: ['Recent open timings', '最近打开耗时'], timingEmpty: ['No measurement yet.', '还没有测量记录。'], timingReused: ['reused Host', '复用 Host'],
+    timingNew: ['new Host', '新建 Host'], stageInput: ['input', '输入'], stageConnect: ['SSH connect', 'SSH 连接'], stageInstance: ['instance', '实例'], stageForward: ['forward', '转发'],
+    stageHost: ['Host wait', 'Host 等待'], stageLease: ['lease', 'lease'], stageLoad: ['load', '加载'], total: ['total', '总耗时'], failed: ['failed', '失败'], busyOpening: ['Opening…', '正在打开…'],
+    busyClosing: ['Closing views…', '正在关闭视图…'], staleTab: ['This launcher tab was replaced. Retry or close it.', '该 launcher 页签已被替换，请重试或关闭。'],
+    tuiEmptyCwd: ['Enter the project directory used for this terminal.', '请输入该终端使用的工作目录。'], tuiEmptyCommand: ['Enter a launch command.', '请输入启动命令。'],
+    tuiBadCommand: ['The command is invalid: check quotes, escapes, line breaks, and length.', '命令无效：请检查引号、转义、换行和长度。'], tuiBadCwd: ['Enter an absolute directory without line breaks.', '请输入不含换行的绝对路径。'],
+    dismiss: ['Dismiss', '关闭提示'], unavailableWeb: ['Web workspaces need the Native window or a browser Guest.', 'Web 工作区需要 Native 主窗口或浏览器 Guest。'],
+    unavailableTui: ['The terminal input-isolation contract is unavailable.', 'TUI 输入隔离契约当前不可用。'], reuse: ['Reuses the Web Host started by this window.', '复用本窗口已启动的 Web Host。'],
+    closeNote: ['Closing a Web tab releases only its view. Closing a TUI tab stops that instance.', 'Web 关闭页签只关闭视图，Host 继续运行；TUI 关闭页签会同时停止其实例。'], emptyTitle: ['Choose a source', '选择来源'],
+    emptyBody: ['Pick a local profile or an SSH connection to open a workspace.', '选择本机 profile 或 SSH 连接来打开工作区。'],
+    sshHint: ['SSH only supports Web workspaces on loopback forwarding.', 'SSH 只支持回环转发上的 Web 工作区。'], loading: ['Loading…', '正在加载…'], };
+  return Object.fromEntries(Object.entries(pairs).map(([key, pair]) => [key, pair[index]]));
 }
 
 const launcherCss = [
   '.wsh-launcher{position:relative;z-index:1;display:flex;flex-direction:column;gap:12px;height:100%;min-height:0;min-width:0;padding:16px 20px;box-sizing:border-box;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);overflow:hidden}',
   '.wsh-launcher-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex:none;min-width:0}',
   '.wsh-launcher-heading-wrap{display:flex;flex-direction:column;gap:2px;min-width:0}',
-  '.wsh-launcher-title{font-size:18px;line-height:1.3;margin:0;font-weight:600;color:var(--dsw-alias-label-primary)}',
-  '.wsh-launcher-subtitle{font-size:11px}',
+  '.wsh-launcher-title{font-size:18px;line-height:1.3;margin:0;font-weight:600;color:var(--dsw-alias-label-primary)}', '.wsh-launcher-subtitle{font-size:11px}',
   '.wsh-launcher-header-actions{display:flex;gap:6px;flex:none}',
   '.wsh-launcher-status{display:flex;align-items:center;justify-content:space-between;gap:8px;flex:none;padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;font-size:12px;background:var(--dsw-alias-bg-layer-1)}',
   '.wsh-launcher-status[data-status-kind=error]{border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-state-error-primary)}',
@@ -5909,46 +2722,31 @@ const launcherCss = [
   '.wsh-launcher-source-detail{flex:none;font-size:11px;color:var(--dsw-alias-label-secondary)}',
   '.wsh-launcher-source-dot{align-self:center;width:8px;height:8px;flex:0 0 8px;border-radius:50%;background:var(--dsw-alias-label-tertiary)}',
   '.wsh-launcher-source-dot[data-connected=true]{background:var(--dsw-alias-state-success-primary)}',
-  '.wsh-launcher-content{min-width:0;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:14px}',
-  '.wsh-launcher-pane{display:flex;flex-direction:column;gap:12px;min-width:0}',
-  '.wsh-launcher-section-title{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}',
-  '.wsh-launcher-section-heading{font-size:13px;font-weight:600;margin:0}',
+  '.wsh-launcher-content{min-width:0;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:14px}', '.wsh-launcher-pane{display:flex;flex-direction:column;gap:12px;min-width:0}',
+  '.wsh-launcher-section-title{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}', '.wsh-launcher-section-heading{font-size:13px;font-weight:600;margin:0}',
   '.wsh-launcher-profile-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:6px;min-width:0}',
-  '.wsh-launcher-profile{display:flex;flex-direction:column;gap:2px;align-items:flex-start;text-align:left}',
-  '.wsh-launcher-profile-name{font-size:12px;font-weight:500}',
+  '.wsh-launcher-profile{display:flex;flex-direction:column;gap:2px;align-items:flex-start;text-align:left}', '.wsh-launcher-profile-name{font-size:12px;font-weight:500}',
   '.wsh-launcher-profile-kind{font-size:11px}',
   '.wsh-launcher-panel-host{display:flex;flex-direction:column;gap:10px;min-width:0;padding:12px;border:1px solid var(--dsw-alias-border-l3);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}',
   '.wsh-launcher-badge{align-self:center;font-size:11px;padding:2px 7px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary)}',
-  '.wsh-launcher-panel{display:flex;flex-direction:column;gap:8px;min-width:0}',
-  '.wsh-launcher-field{max-width:560px}',
-  '.wsh-launcher-actions{display:flex;justify-content:flex-end;gap:8px}',
-  '.wsh-launcher-actions .wsh-primary{font-weight:600;border-color:var(--dsw-alias-brand-primary)}',
-  '.wsh-launcher-kind{display:flex;align-items:center;gap:6px;min-width:96px}',
-  '.wsh-kind-choice{display:flex;flex-wrap:wrap;gap:6px}',
-  '.wsh-launcher-hosts{display:flex;flex-direction:column;gap:8px;min-width:0}',
-  '.wsh-host-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;min-width:0}',
+  '.wsh-launcher-panel{display:flex;flex-direction:column;gap:8px;min-width:0}', '.wsh-launcher-field{max-width:560px}',
+  '.wsh-launcher-actions{display:flex;justify-content:flex-end;gap:8px}', '.wsh-launcher-actions .wsh-primary{font-weight:600;border-color:var(--dsw-alias-brand-primary)}',
+  '.wsh-launcher-kind{display:flex;align-items:center;gap:6px;min-width:96px}', '.wsh-kind-choice{display:flex;flex-wrap:wrap;gap:6px}',
+  '.wsh-launcher-hosts{display:flex;flex-direction:column;gap:8px;min-width:0}', '.wsh-host-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;min-width:0}',
   '.wsh-host-row{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0;padding:8px 10px;border:1px solid var(--dsw-alias-border-l3);border-radius:8px;background:var(--dsw-alias-bg-layer-1)}',
-  '.wsh-host-main{display:flex;flex-direction:column;gap:2px;min-width:0}',
-  '.wsh-host-title{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-  '.wsh-host-title .wsh-launcher-badge{margin-left:6px}',
-  '.wsh-host-meta{font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+  '.wsh-host-main{display:flex;flex-direction:column;gap:2px;min-width:0}', '.wsh-host-title{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+  '.wsh-host-title .wsh-launcher-badge{margin-left:6px}', '.wsh-host-meta{font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
   '.wsh-host-actions{display:flex;gap:6px;flex:none}',
   '.wsh-launcher-empty{display:flex;align-items:center;gap:10px;padding:16px;border:1px dashed var(--dsw-alias-border-l2);border-radius:10px;color:var(--dsw-alias-label-secondary);font-size:12px}',
   '.wsh-launcher-spinner{width:12px;height:12px;border-radius:50%;border:2px solid var(--dsw-alias-border-l2);border-top-color:var(--dsw-alias-brand-primary);animation:wsh-launcher-spin 900ms linear infinite}',
-  '@keyframes wsh-launcher-spin{to{transform:rotate(360deg)}}',
-  '.wsh-launcher-empty-message{margin:0}',
-  '.wsh-timing{flex:none;min-width:0;font-size:11px;color:var(--dsw-alias-label-secondary)}',
-  '.wsh-timing>summary{cursor:pointer;padding:4px 0;color:var(--dsw-alias-label-primary)}',
+  '@keyframes wsh-launcher-spin{to{transform:rotate(360deg)}}', '.wsh-launcher-empty-message{margin:0}',
+  '.wsh-timing{flex:none;min-width:0;font-size:11px;color:var(--dsw-alias-label-secondary)}', '.wsh-timing>summary{cursor:pointer;padding:4px 0;color:var(--dsw-alias-label-primary)}',
   '.wsh-timing-list{list-style:none;margin:0;padding:4px 0 0;display:flex;flex-direction:column;gap:3px;max-height:140px;overflow:auto;min-width:0}',
-  '.wsh-timing-row{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;min-width:0}',
-  '.wsh-timing-row[data-status=failed]{color:var(--dsw-alias-state-error-primary)}',
-  '.wsh-timing-stages{display:inline-flex;flex-wrap:wrap;gap:6px}',
-  '.wsh-timing-stage{white-space:nowrap}',
+  '.wsh-timing-row{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;min-width:0}', '.wsh-timing-row[data-status=failed]{color:var(--dsw-alias-state-error-primary)}',
+  '.wsh-timing-stages{display:inline-flex;flex-wrap:wrap;gap:6px}', '.wsh-timing-stage{white-space:nowrap}',
   '.wsh-timing-total{font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-primary)}',
-  '.wsh-launcher-field input[aria-invalid=true]{border-color:var(--dsw-alias-state-error-primary)}',
-  '.wsh-field-error{color:var(--dsw-alias-state-error-primary);font-size:11px}',
-  '.wsh-error-slot{display:flex;align-items:center;gap:4px;min-width:0;flex:none}',
-  '.wsh-error-dismiss{padding:1px 6px}',
+  '.wsh-launcher-field input[aria-invalid=true]{border-color:var(--dsw-alias-state-error-primary)}', '.wsh-field-error{color:var(--dsw-alias-state-error-primary);font-size:11px}',
+  '.wsh-error-slot{display:flex;align-items:center;gap:4px;min-width:0;flex:none}', '.wsh-error-dismiss{padding:1px 6px}',
   '.wsh-tabstrip-host{display:flex;flex:1 1 auto;min-width:0;height:100%}',
   '@media(max-width:820px){.wsh-launcher{padding:12px 14px}.wsh-launcher-body{grid-template-columns:minmax(140px,200px) minmax(0,1fr);gap:12px}}',
   '@media(max-width:640px){.wsh-launcher-body{grid-template-columns:minmax(0,1fr)}.wsh-launcher-sidebar{border-right:0;border-bottom:1px solid var(--dsw-alias-border-l3);padding:0 0 8px;max-height:180px}.wsh-launcher-header-actions{flex-wrap:wrap}.wsh-launcher-profile-list{grid-template-columns:minmax(0,1fr)}.wsh-host-row{flex-direction:column;align-items:flex-start}.wsh-host-actions{width:100%;justify-content:flex-end}}',
@@ -5956,525 +2754,241 @@ const launcherCss = [
 ].join('\n');
 
 function createLauncher(React, deps = {}) {
-  if (!React || typeof React.createElement !== 'function') throw new TypeError('createLauncher requires React');
-  const h = React.createElement;
-  const document = deps.document ?? globalThis.document;
-  const window = deps.window ?? globalThis.window;
-  const initialLocale = deps.locale || document?.documentElement?.lang || 'zh';
+  if (!React || typeof React.createElement !== 'function') throw new TypeError('createLauncher requires React'); const h = React.createElement;
+  const document = deps.document ?? globalThis.document; const window = deps.window ?? globalThis.window; const initialLocale = deps.locale || document?.documentElement?.lang || 'zh';
   const copy = launcherCopy(!String(initialLocale).toLowerCase().startsWith('zh'));
-  const pollIntervalMs = Number.isInteger(deps.pollIntervalMs) && deps.pollIntervalMs > 0 ? deps.pollIntervalMs : 1500;
-  const safeCode = (value) => {
-    let code;
-    try { code = typeof value === 'string' ? value : value?.code; } catch {}
-    return SAFE_CODE.test(code ?? '') ? code : 'WORKSPACE_ACTION_FAILED';
-  };
-  const describe = (code) => {
-    const safe = safeCode(code);
-    const known = {
-      'TUI_COMMAND_EMPTY': copy.tuiEmptyCommand, 'TUI_COMMAND_INVALID': copy.tuiBadCommand,
+  const pollIntervalMs = Number.isInteger(deps.pollIntervalMs) && deps.pollIntervalMs > 0 ? deps.pollIntervalMs : 1500; const safeCode = (value) => { let code;
+    try { code = typeof value === 'string' ? value : value?.code; } catch {} return SAFE_CODE.test(code ?? '') ? code : 'WORKSPACE_ACTION_FAILED'; }; const describe = (code) => {
+    const safe = safeCode(code); const known = { 'TUI_COMMAND_EMPTY': copy.tuiEmptyCommand, 'TUI_COMMAND_INVALID': copy.tuiBadCommand,
       'TUI_COMMAND_INVALID_ESCAPE': copy.tuiBadCommand, 'TUI_COMMAND_UNCLOSED_QUOTE': copy.tuiBadCommand,
       'TUI_COMMAND_TOO_LONG': copy.tuiBadCommand, 'TUI_COMMAND_TOO_MANY_ARGS': copy.tuiBadCommand,
       'TUI_CWD_EMPTY': copy.tuiEmptyCwd, 'TUI_CWD_INVALID': copy.tuiBadCwd, 'TUI_CWD_NOT_ABSOLUTE': copy.tuiBadCwd,
-      'INVALID_TUI_CWD': copy.tuiBadCwd, 'INVALID_TUI_COMMAND': copy.tuiBadCommand,
-      'WORKSPACE_LAUNCHER_STALE': copy.staleTab,
-    };
-    return known[safe] ? `${known[safe]} [${safe}]` : safe;
-  };
-  const stageLabel = (stage) => {
-    const names = {
-      input: copy.stageInput, connect: copy.stageConnect, instance: copy.stageInstance, forward: copy.stageForward,
-      host: copy.stageHost, lease: copy.stageLease, load: copy.stageLoad,
-    };
-    return Object.hasOwn(names, stage) ? names[stage] : null;
-  };
+      'INVALID_TUI_CWD': copy.tuiBadCwd, 'INVALID_TUI_COMMAND': copy.tuiBadCommand, 'WORKSPACE_LAUNCHER_STALE': copy.staleTab, }; return known[safe] ? `${known[safe]} [${safe}]` : safe; };
+  const stageLabel = (stage) => { const names = { input: copy.stageInput, connect: copy.stageConnect, instance: copy.stageInstance, forward: copy.stageForward,
+      host: copy.stageHost, lease: copy.stageLease, load: copy.stageLoad, }; return Object.hasOwn(names, stage) ? names[stage] : null; };
   const duration = (value) => `${Math.max(0, Math.round(Number(value) || 0))}ms`;
-  const flavorLabel = (flavor) => flavor === 'pi-tui' ? 'Pi TUI' : flavor === 'dsh-tui' ? 'DSH TUI' : copy.tui;
-  const defaultCommand = (id) => `dsh --profile ${id}`;
-  const profileLabel = (profile) => {
-    if (!profile) return '';
-    if (profile.web && !profile.tui) return copy.web;
-    if (profile.tui && !profile.web) return flavorLabel(profile.tuiFlavor);
-    if (profile.web && profile.tui) return copy.profileMixed;
-    return copy.profileUnknown;
-  };
-  const sortProfiles = (profiles) => profiles.slice().sort((left, right) => {
-    const rank = (item) => item.web ? 0 : item.tui ? 1 : 2;
-    return rank(left) - rank(right) || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
-  });
-  const focus = (node) => {
-    try { node?.focus?.({ preventScroll: true }); } catch { /* Focus is best effort. */ }
-  };
+  const flavorLabel = (flavor) => flavor === 'pi-tui' ? 'Pi TUI' : flavor === 'dsh-tui' ? 'DSH TUI' : copy.tui; const defaultCommand = (id) => `dsh --profile ${id}`;
+  const profileLabel = (profile) => { if (!profile) return ''; if (profile.web && !profile.tui) return copy.web; if (profile.tui && !profile.web) return flavorLabel(profile.tuiFlavor);
+    if (profile.web && profile.tui) return copy.profileMixed; return copy.profileUnknown; }; const sortProfiles = (profiles) => profiles.slice().sort((left, right) => {
+    const rank = (item) => item.web ? 0 : item.tui ? 1 : 2; return rank(left) - rank(right) || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0); }); const focus = (node) => {
+    try { node?.focus?.({ preventScroll: true }); } catch { /* Focus is best effort. */ } }; const trapFocus = (section, selector, onEscape) => (event) => { event.stopPropagation?.();
+    if (event.key === 'Escape') { event.preventDefault?.(); onEscape(); return; } if (event.key !== 'Tab') return; const items = [...(section.current?.querySelectorAll?.(selector) ?? [])];
+    if (!items.length) return; const index = items.indexOf(document?.activeElement); const next = event.shiftKey ? (index <= 0 ? items.length - 1 : index - 1)
+      : (index === items.length - 1 || index < 0 ? 0 : index + 1); event.preventDefault?.(); focus(items[next]); };
+  const button = (props, children) => h('button', { type: 'button', className: 'wsh-button', ...props }, children);
 
-  function Modal({ title, message, confirmLabel, busy, onCancel, onConfirm, confirmDisabled }) {
-    const section = React.useRef(null);
-    const confirmRef = React.useRef(null);
-    React.useEffect(() => {
-      const previous = document?.activeElement;
-      focus(confirmRef.current);
-      return () => {
-        try { if (previous?.isConnected) previous.focus?.({ preventScroll: true }); } catch { /* Never steal focus from a newer dialog. */ }
-      };
-    }, []);
-    const onKeyDown = (event) => {
-      event.stopPropagation?.();
-      if (event.key === 'Escape') { event.preventDefault?.(); onCancel(); return; }
-      if (event.key !== 'Tab') return;
-      const items = [...(section.current?.querySelectorAll?.('button:not([disabled])') ?? [])];
-      if (!items.length) return;
-      const active = document?.activeElement;
-      const index = items.indexOf(active);
-      const next = event.shiftKey
-        ? (index <= 0 ? items.length - 1 : index - 1)
-        : (index === items.length - 1 || index < 0 ? 0 : index + 1);
-      event.preventDefault?.();
-      items[next]?.focus?.({ preventScroll: true });
-    };
-    return h('div', { className: 'wsh-sheet-backdrop' },
+  function Modal({ title, message, confirmLabel, busy, onCancel, onConfirm, confirmDisabled }) { const section = React.useRef(null); const confirmRef = React.useRef(null);
+    React.useEffect(() => { const previous = document?.activeElement; focus(confirmRef.current); return () => {
+        try { if (previous?.isConnected) previous.focus?.({ preventScroll: true }); } catch { /* Never steal focus from a newer dialog. */ } }; }, []);
+    const onKeyDown = trapFocus(section, 'button:not([disabled])', onCancel); return h('div', { className: 'wsh-sheet-backdrop' },
       h('section', { ref: section, className: 'wsh-sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabIndex: -1, onKeyDown },
-        h('div', { className: 'wsh-sheet-title' }, h('strong', null, title),
-          h('button', { type: 'button', className: 'wsh-button', onClick: onCancel }, copy.cancel)),
-        h('p', { className: 'wsh-warning' }, message),
-        h('div', { className: 'wsh-sheet-actions' },
-          h('button', { type: 'button', className: 'wsh-button', onClick: onCancel }, copy.cancel),
-          h('button', { ref: confirmRef, type: 'button', className: 'wsh-button wsh-danger', disabled: Boolean(busy) || confirmDisabled === true, onClick: onConfirm }, confirmLabel))));
-  }
+        h('div', { className: 'wsh-sheet-title' }, h('strong', null, title), button({ onClick: onCancel }, copy.cancel)), h('p', { className: 'wsh-warning' }, message),
+        h('div', { className: 'wsh-sheet-actions' }, button({ onClick: onCancel }, copy.cancel),
+          button({ ref: confirmRef, className: 'wsh-button wsh-danger', disabled: Boolean(busy) || confirmDisabled === true, onClick: onConfirm }, confirmLabel)))); }
 
-  function Sources({ sources, selected, onSelect }) {
-    const nodes = React.useRef(new Map());
-    const select = (key) => {
-      onSelect(key);
-      focus(nodes.current.get(key));
-    };
-    const onKeyDown = (event, index) => {
-      if (event.key === 'ArrowDown') { event.preventDefault?.(); if (sources.length) select(sources[(index + 1) % sources.length].key); }
-      else if (event.key === 'ArrowUp') { event.preventDefault?.(); if (sources.length) select(sources[(index - 1 + sources.length) % sources.length].key); }
-      else if (event.key === 'Home') { event.preventDefault?.(); if (sources.length) select(sources[0].key); }
-      else if (event.key === 'End') { event.preventDefault?.(); if (sources.length) select(sources[sources.length - 1].key); }
-    };
+  function Sources({ sources, selected, onSelect }) { const nodes = React.useRef(new Map()); const select = (key) => { onSelect(key); focus(nodes.current.get(key)); };
+    const onKeyDown = (event, index) => { const targets = { ArrowDown: () => (index + 1) % sources.length, ArrowUp: () => (index - 1 + sources.length) % sources.length, Home: () => 0,
+        End: () => sources.length - 1, }; if (!Object.hasOwn(targets, event.key)) return; event.preventDefault?.(); if (sources.length) select(sources[targets[event.key]()].key); };
     return h('div', { className: 'wsh-launcher-sources', role: 'listbox', 'aria-label': copy.sources, 'data-launcher-sources': '' },
       sources.map((item, index) => h('div', { key: item.key, className: 'wsh-launcher-source-group', 'data-source-group': item.group },
-        item.group === 'ssh' && index === sources.findIndex((entry) => entry.group === 'ssh')
-          ? h('p', { className: 'wsh-launcher-source-caption' }, copy.sshGroup) : null,
-        h('button', {
-          type: 'button', role: 'option', className: 'wsh-launcher-source',
-          ref: (node) => { if (node) nodes.current.set(item.key, node); else nodes.current.delete(item.key); },
-          id: `wsh-launcher-source-${encodeURIComponent(item.key)}`,
-          'aria-selected': item.key === selected, 'data-source-key': item.key, 'data-source-kind': item.kind,
-          tabIndex: item.key === selected ? 0 : -1,
-          onClick: () => onSelect(item.key),
-          onKeyDown: (event) => onKeyDown(event, index),
-        },
-          h('span', { className: 'wsh-launcher-source-label' }, item.label),
-          typeof item.connected === 'boolean' ? h('span', { className: 'wsh-launcher-source-dot',
-            'data-connected': String(item.connected), role: 'img',
-            'aria-label': item.connected ? copy.connected : copy.disconnected,
-            title: item.connected ? copy.connected : copy.disconnected }) : null,
-          item.detail ? h('span', { className: 'wsh-launcher-source-detail' }, item.detail) : null))));
-  }
+        item.group === 'ssh' && index === sources.findIndex((entry) => entry.group === 'ssh') ? h('p', { className: 'wsh-launcher-source-caption' }, copy.sshGroup) : null, h('button', {
+          type: 'button', role: 'option', className: 'wsh-launcher-source', ref: (node) => { if (node) nodes.current.set(item.key, node); else nodes.current.delete(item.key); },
+          id: `wsh-launcher-source-${encodeURIComponent(item.key)}`, 'aria-selected': item.key === selected, 'data-source-key': item.key, 'data-source-kind': item.kind,
+          tabIndex: item.key === selected ? 0 : -1, onClick: () => onSelect(item.key), onKeyDown: (event) => onKeyDown(event, index), },
+          h('span', { className: 'wsh-launcher-source-label' }, item.label), typeof item.connected === 'boolean' ? h('span', { className: 'wsh-launcher-source-dot',
+            'data-connected': String(item.connected), role: 'img', 'aria-label': item.connected ? copy.connected : copy.disconnected,
+            title: item.connected ? copy.connected : copy.disconnected }) : null, item.detail ? h('span', { className: 'wsh-launcher-source-detail' }, item.detail) : null)))); }
 
-  function KindChoice({ value, canWeb, canTui, onChange }) {
-    const options = [
-      { key: 'web', label: copy.web, disabled: !canWeb, note: canWeb ? null : copy.unavailableWeb },
-      { key: 'tui', label: copy.tui, disabled: !canTui, note: canTui ? null : copy.unavailableTui },
-      { key: 'browser', label: copy.browser, disabled: true, note: copy.browserSoon },
-    ];
-    return h('div', { className: 'wsh-kind-choice', role: 'radiogroup', 'aria-label': copy.chooseKind, 'data-launcher-kinds': '' },
-      options.map((option) => h('button', {
+  function KindChoice({ value, canWeb, canTui, onChange }) { const options = [ { key: 'web', label: copy.web, disabled: !canWeb, note: canWeb ? null : copy.unavailableWeb },
+      { key: 'tui', label: copy.tui, disabled: !canTui, note: canTui ? null : copy.unavailableTui }, { key: 'browser', label: copy.browser, disabled: true, note: copy.browserSoon }, ];
+    return h('div', { className: 'wsh-kind-choice', role: 'radiogroup', 'aria-label': copy.chooseKind, 'data-launcher-kinds': '' }, options.map((option) => button({
         key: option.key, type: 'button', role: 'radio', className: 'wsh-choice wsh-launcher-kind',
-        'aria-checked': value === option.key ? 'true' : 'false', disabled: option.disabled, 'data-kind': option.key,
-        onClick: () => { if (!option.disabled) onChange(option.key); },
-      }, h('span', null, option.label), option.note ? h('small', { className: 'wsh-muted' }, option.note) : null)));
-  }
+        'aria-checked': value === option.key ? 'true' : 'false', disabled: option.disabled, 'data-kind': option.key, onClick: () => { if (!option.disabled) onChange(option.key); },
+      }, [h('span', { key: 'label' }, option.label), option.note ? h('small', { key: 'note', className: 'wsh-muted' }, option.note) : null]))); }
 
-  function WebForm({ reusable, busy, canOpen, onOpen }) {
-    return h('div', { className: 'wsh-launcher-panel', 'data-launcher-panel': 'web' },
-      reusable ? h('p', { className: 'wsh-muted', 'data-launcher-reuse': '' }, copy.reuse) : null,
-      h('p', { className: 'wsh-muted' }, copy.closeNote),
-      h('div', { className: 'wsh-launcher-actions' },
-        h('button', { type: 'button', className: 'wsh-button wsh-primary', disabled: busy || !canOpen,
-          'data-launcher-action': 'open-web', onClick: onOpen }, busy ? copy.busyOpening : copy.open)));
-  }
+  function WebForm({ reusable, busy, canOpen, onOpen }) { return h('div', { className: 'wsh-launcher-panel', 'data-launcher-panel': 'web' },
+      reusable ? h('p', { className: 'wsh-muted', 'data-launcher-reuse': '' }, copy.reuse) : null, h('p', { className: 'wsh-muted' }, copy.closeNote),
+      h('div', { className: 'wsh-launcher-actions' }, button({ className: 'wsh-button wsh-primary', disabled: busy || !canOpen,
+          'data-launcher-action': 'open-web', onClick: onOpen }, busy ? copy.busyOpening : copy.open))); }
 
-  function TuiForm({ cwd, command, cwdText, commandText, busy, onCwd, onCommand, onOpen }) {
-    return h('form', {
-      className: 'wsh-launcher-panel', 'data-launcher-panel': 'tui',
-      onSubmit: (event) => { event.preventDefault?.(); onOpen(); },
-    },
-      h('label', { className: 'wsh-field wsh-launcher-field' }, copy.cwd,
-        h('input', { value: cwd, required: true, spellCheck: false, autoComplete: 'off', placeholder: copy.cwdPlaceholder,
-          'aria-invalid': cwdText ? 'true' : 'false', 'data-field': 'cwd',
-          onChange: (event) => onCwd(event.target.value) }),
-        cwdText ? h('small', { className: 'wsh-field-error', role: 'alert' }, cwdText) : null),
-      h('label', { className: 'wsh-field wsh-launcher-field' }, copy.command,
-        h('input', { value: command, required: true, spellCheck: false, autoComplete: 'off',
-          'aria-invalid': commandText ? 'true' : 'false', 'data-field': 'command',
-          onChange: (event) => onCommand(event.target.value) }),
-        h('small', { className: 'wsh-muted' }, copy.commandHint),
-        commandText ? h('small', { className: 'wsh-field-error', role: 'alert' }, commandText) : null),
-      h('div', { className: 'wsh-launcher-actions' },
-        h('button', { type: 'submit', className: 'wsh-button wsh-primary', disabled: busy || Boolean(cwdText) || Boolean(commandText),
-          'data-launcher-action': 'open-tui' }, busy ? copy.busyOpening : copy.open)));
-  }
+  function TuiField({ name, label, value, error, hint, placeholder, onChange }) { return h('label', { className: 'wsh-field wsh-launcher-field' }, label, h('input', {
+        value, placeholder, required: true, spellCheck: false, autoComplete: 'off', 'data-field': name,
+        'aria-invalid': error ? 'true' : 'false', onChange: (event) => onChange(event.target.value), }), hint ? h('small', { className: 'wsh-muted' }, hint) : null,
+      error ? h('small', { className: 'wsh-field-error', role: 'alert' }, error) : null); }
 
-  function ProfilePanel({ profile, choice, canWeb, canTui, info, busy, error, cwd, command, cwdText, commandText,
-    onKind, onCwd, onCommand, onOpen, onRetry }) {
-    const recognized = profile.web !== profile.tui;
-    const kind = choice ?? (profile.web ? 'web' : profile.tui ? 'tui' : 'web');
-    const choose = !recognized && (canWeb || canTui);
+  function TuiForm({ cwd, command, cwdText, commandText, busy, onCwd, onCommand, onOpen }) { return h('form', { className: 'wsh-launcher-panel', 'data-launcher-panel': 'tui',
+      onSubmit: (event) => { event.preventDefault?.(); onOpen(); }, },
+      h(TuiField, { name: 'cwd', label: copy.cwd, value: cwd, error: cwdText, placeholder: copy.cwdPlaceholder, onChange: onCwd }),
+      h(TuiField, { name: 'command', label: copy.command, value: command, error: commandText, hint: copy.commandHint, onChange: onCommand }), h('div', { className: 'wsh-launcher-actions' },
+        button({ type: 'submit', className: 'wsh-button wsh-primary', disabled: busy || Boolean(cwdText) || Boolean(commandText),
+          'data-launcher-action': 'open-tui' }, busy ? copy.busyOpening : copy.open))); }
+
+  function ProfilePanel({ profile, choice, canWeb, canTui, info, busy, error, cwd, command, cwdText, commandText, onKind, onCwd, onCommand, onOpen, onRetry }) {
+    const recognized = profile.web !== profile.tui; const kind = choice ?? (profile.web ? 'web' : profile.tui ? 'tui' : 'web'); const choose = !recognized && (canWeb || canTui);
     const usable = kind === 'web' ? canWeb : kind === 'tui' ? canTui : false;
     const reusable = kind === 'web' && (Array.isArray(info.runtimes) ? info.runtimes : []).some((runtime) => runtime.kind === 'web'
-      && runtime.source !== 'ssh' && runtime.profileId === profile.id && ['running', 'starting'].includes(runtime.phase));
-    const hasError = Boolean(error);
+      && runtime.source !== 'ssh' && runtime.profileId === profile.id && ['running', 'starting'].includes(runtime.phase)); const hasError = Boolean(error);
+    const unavailable = !choose && kind === 'web' && !canWeb ? copy.unavailableWeb : !choose && kind === 'tui' && !canTui ? copy.unavailableTui : null;
     return h('section', { className: 'wsh-launcher-panel-host', 'data-launcher-profile': profile.id, 'data-recognized': recognized ? 'true' : 'false' },
-      h('div', { className: 'wsh-launcher-section-title' },
-        h('strong', null, profile.id),
-        h('span', { className: 'wsh-launcher-badge' }, profileLabel(profile))),
-      hasError ? h('p', { className: 'wsh-warning', role: 'alert', 'data-launcher-error': safeCode(error) },
-        describe(error),
-        h('button', { type: 'button', className: 'wsh-button', 'data-launcher-action': 'retry', onClick: onRetry }, copy.retry)) : null,
-      !recognized && !canWeb && !canTui ? h('p', { className: 'wsh-muted' }, copy.unavailableWeb) : null,
-      choose ? h(KindChoice, { value: kind, canWeb, canTui, onChange: onKind }) : null,
-      !choose && kind === 'web' && !canWeb ? h('p', { className: 'wsh-muted' }, copy.unavailableWeb) : null,
-      !choose && kind === 'tui' && !canTui ? h('p', { className: 'wsh-muted' }, copy.unavailableTui) : null,
+      h('div', { className: 'wsh-launcher-section-title' }, h('strong', null, profile.id), h('span', { className: 'wsh-launcher-badge' }, profileLabel(profile))),
+      hasError ? h('p', { className: 'wsh-warning', role: 'alert', 'data-launcher-error': safeCode(error) }, describe(error),
+        button({ 'data-launcher-action': 'retry', onClick: onRetry }, copy.retry)) : null, !recognized && !canWeb && !canTui ? h('p', { className: 'wsh-muted' }, copy.unavailableWeb) : null,
+      choose ? h(KindChoice, { value: kind, canWeb, canTui, onChange: onKind }) : null, unavailable ? h('p', { className: 'wsh-muted' }, unavailable) : null,
       usable && kind === 'web' ? h(WebForm, { reusable, busy, canOpen: true, onOpen: () => onOpen('web') }) : null,
-      usable && kind === 'tui' ? h(TuiForm, { cwd, command, cwdText, commandText, busy, onCwd, onCommand, onOpen: () => onOpen('tui') }) : null);
-  }
+      usable && kind === 'tui' ? h(TuiForm, { cwd, command, cwdText, commandText, busy, onCwd, onCommand, onOpen: () => onOpen('tui') }) : null); }
 
-  const UPGRADE_STEPS = {
-    backup: copy.upgradeStepBackup, dsh: copy.upgradeStepDsh, stop: copy.upgradeStepStop,
-    write: copy.upgradeStepWrite, install: copy.upgradeStepInstall, validate: copy.upgradeStepValidate,
-  };
+  const UPGRADE_STEPS = { backup: copy.upgradeStepBackup, dsh: copy.upgradeStepDsh, stop: copy.upgradeStepStop,
+    write: copy.upgradeStepWrite, install: copy.upgradeStepInstall, validate: copy.upgradeStepValidate, };
 
-  function upgradeStepLabel(step) {
-    return Object.hasOwn(UPGRADE_STEPS, step) ? UPGRADE_STEPS[step] : copy.upgradeRunning;
-  }
+  function upgradeStepLabel(step) { return Object.hasOwn(UPGRADE_STEPS, step) ? UPGRADE_STEPS[step] : copy.upgradeRunning; }
 
-  function upgradeStatus(upgrade, current) {
-    if (!upgrade) return null;
-    if (upgrade.phase === 'running') return upgradeStepLabel(upgrade.step);
-    if (upgrade.phase === 'done') {
-      const done = current ? copy.upgradeDoneRestart : copy.upgradeDoneReopen;
-      const pending = Array.isArray(upgrade.ignoredBuilds) ? upgrade.ignoredBuilds.length : 0;
-      return pending ? `${done} ${copy.upgradeBuildsPending(pending)}` : done;
-    }
-    if (upgrade.phase === 'failed') return `${copy.upgradeFailed} ${upgrade.error ?? ''}`.trim();
-    return null;
-  }
+  function upgradeStatus(upgrade, current) { if (!upgrade) return null; if (upgrade.phase === 'running') return upgradeStepLabel(upgrade.step); if (upgrade.phase === 'done') {
+      const done = current ? copy.upgradeDoneRestart : copy.upgradeDoneReopen; const pending = Array.isArray(upgrade.ignoredBuilds) ? upgrade.ignoredBuilds.length : 0;
+      return pending ? `${done} ${copy.upgradeBuildsPending(pending)}` : done; } if (upgrade.phase === 'failed') return `${copy.upgradeFailed} ${upgrade.error ?? ''}`.trim(); return null; }
 
   const VERSION_PREFIX = 'DSH ';
 
-  function HostList({ info, busy, onNewView, onStop, onUpgrade, onRefresh }) {
-    const runtimes = (Array.isArray(info.runtimes) ? info.runtimes : []).filter((runtime) => runtime.kind === 'web'
+  function HostList({ info, busy, onNewView, onStop, onUpgrade, onRefresh }) { const runtimes = (Array.isArray(info.runtimes) ? info.runtimes : []).filter((runtime) => runtime.kind === 'web'
       && runtime.source !== 'ssh' && (ACTIVE_PHASES.includes(runtime.phase) || runtime.phase === 'stopped'));
     const currentProfile = (Array.isArray(info.profiles) ? info.profiles : EMPTY_LIST).find((profile) => profile.isCurrent === true) ?? null;
-    const currentHost = currentProfile?.web && info.currentHost ? info.currentHost : null;
-    const rows = [
+    const currentHost = currentProfile?.web && info.currentHost ? info.currentHost : null; const rows = [
       ...(currentHost ? [{ key: 'current', current: true, profileId: currentHost.profileId ?? info.currentProfile, phase: 'running', state: currentHost }] : []),
-      ...runtimes.map((runtime) => ({ key: runtime.id, current: false, profileId: runtime.profileId, phase: runtime.phase, runtime, state: runtime })),
-    ];
-    const stale = info.phase === 'error';
-    return h('section', { className: 'wsh-launcher-hosts', 'data-launcher-hosts': '', 'aria-label': copy.hosts },
-      h('div', { className: 'wsh-launcher-section-title' },
-        h('strong', null, copy.hosts),
-        h('button', { type: 'button', className: 'wsh-button', 'data-launcher-action': 'refresh', disabled: busy, onClick: onRefresh }, copy.refresh)),
-      stale ? h('p', { className: 'wsh-warning', role: 'status', 'data-launcher-stale': '' }, copy.hostsStale) : null,
-      rows.length
-        ? h('ul', { className: 'wsh-host-list' }, rows.map((row) => {
-          const state = row.state;
-          const upgrade = state.upgrade ?? null;
-          const status = upgradeStatus(upgrade, row.current);
-          const running = upgrade?.phase === 'running';
-          const canUpgrade = state.upgradeAvailable === true && !running;
-          const stopped = !row.current && row.phase === 'stopped';
-          const owned = row.runtime?.canStop === true;
-          const canOpen = !stopped && row.runtime?.phase === 'running' && owned;
+      ...runtimes.map((runtime) => ({ key: runtime.id, current: false, profileId: runtime.profileId, phase: runtime.phase, runtime, state: runtime })), ];
+    const stale = info.phase === 'error'; return h('section', { className: 'wsh-launcher-hosts', 'data-launcher-hosts': '', 'aria-label': copy.hosts },
+      h('div', { className: 'wsh-launcher-section-title' }, h('strong', null, copy.hosts), button({ 'data-launcher-action': 'refresh', disabled: busy, onClick: onRefresh }, copy.refresh)),
+      stale ? h('p', { className: 'wsh-warning', role: 'status', 'data-launcher-stale': '' }, copy.hostsStale) : null, rows.length
+        ? h('ul', { className: 'wsh-host-list' }, rows.map((row) => { const state = row.state; const upgrade = state.upgrade ?? null; const status = upgradeStatus(upgrade, row.current);
+          const running = upgrade?.phase === 'running'; const canUpgrade = state.upgradeAvailable === true && !running; const stopped = !row.current && row.phase === 'stopped';
+          const owned = row.runtime?.canStop === true; const canOpen = !stopped && row.runtime?.phase === 'running' && owned;
           const reason = row.runtime?.phase === 'starting' ? copy.waitStart : row.runtime?.phase === 'stopping' ? copy.stopping : !owned ? copy.heldByOther : copy.newView;
-          const version = typeof state.dshVersion === 'string' && state.dshVersion ? state.dshVersion : copy.versionUnknown;
-          const meta = [copy.web, `${copy.source} ${copy.local}`];
-          meta.push(row.current ? `${copy.status} ${copy.current}` : stopped ? copy.stopped : `${copy.status} ${row.phase}`);
-          meta.push(`${VERSION_PREFIX}${version}`);
-          if (!row.current) meta.push(`${row.runtime?.views ?? 0} ${copy.views}`);
-          return h('li', {
-            key: row.key, className: 'wsh-host-row', 'data-runtime-id': row.current ? 'current' : row.key,
-            'data-phase': row.current ? 'running' : row.phase,
-            ...(row.current ? { 'data-current-host': 'true' } : {}),
-            ...(upgrade ? { 'data-upgrade-phase': upgrade.phase } : {}),
-            ...(state.upgradeAvailable === true ? { 'data-upgrade-available': 'true' } : {}),
-          },
-            h('div', { className: 'wsh-host-main' },
-              h('strong', { className: 'wsh-host-title' }, row.profileId,
-                row.current ? h('span', { className: 'wsh-launcher-badge', 'data-host-current': '' }, copy.current) : null),
+          const version = typeof state.dshVersion === 'string' && state.dshVersion ? state.dshVersion : copy.versionUnknown; const meta = [copy.web, `${copy.source} ${copy.local}`];
+          meta.push(row.current ? `${copy.status} ${copy.current}` : stopped ? copy.stopped : `${copy.status} ${row.phase}`); meta.push(`${VERSION_PREFIX}${version}`);
+          if (!row.current) meta.push(`${row.runtime?.views ?? 0} ${copy.views}`); return h('li', {
+            key: row.key, className: 'wsh-host-row', 'data-runtime-id': row.current ? 'current' : row.key, 'data-phase': row.current ? 'running' : row.phase,
+            ...(row.current ? { 'data-current-host': 'true' } : {}), ...(upgrade ? { 'data-upgrade-phase': upgrade.phase } : {}),
+            ...(state.upgradeAvailable === true ? { 'data-upgrade-available': 'true' } : {}), }, h('div', { className: 'wsh-host-main' },
+              h('strong', { className: 'wsh-host-title' }, row.profileId, row.current ? h('span', { className: 'wsh-launcher-badge', 'data-host-current': '' }, copy.current) : null),
               h('span', { className: 'wsh-muted wsh-host-meta' }, meta.join(' · ')),
               state.checking && !status ? h('span', { className: 'wsh-muted wsh-host-meta', 'data-upgrade-checking': '' }, copy.checkingUpdates) : null,
               status ? h('span', { className: running ? 'wsh-muted wsh-host-meta' : 'wsh-warning wsh-host-meta', role: 'status', 'data-upgrade-status': '' }, status) : null),
-            h('div', { className: 'wsh-host-actions' },
-              canUpgrade || running
-                ? h('button', {
-                  type: 'button', className: 'wsh-button', disabled: busy || running,
-                  'data-launcher-action': 'upgrade-host',
-                  'data-upgrade-target': row.current ? 'current' : row.key,
-                  onClick: () => onUpgrade({ runtime: row.current || stopped ? null : row.runtime, profileId: row.profileId }),
-                }, running ? upgradeStepLabel(upgrade.step) : row.profileId === 'web' ? copy.syncUpgrade : copy.upgrade)
-                : null,
-              row.current || stopped ? null : h('button', { type: 'button', className: 'wsh-button', disabled: busy || !canOpen, title: reason,
-                'data-launcher-action': 'new-view', onClick: () => onNewView(row.runtime) }, copy.newView),
-              row.current || stopped ? null : h('button', { type: 'button', className: 'wsh-button wsh-danger', disabled: busy || !owned, title: owned ? copy.stop : copy.heldByOther,
-                'data-launcher-action': 'stop-host', onClick: () => onStop(row.runtime) }, copy.stop)));
-        }))
-        : h('p', { className: 'wsh-muted', 'data-launcher-empty': 'hosts' }, copy.hostsEmpty));
-  }
+            h('div', { className: 'wsh-host-actions' }, canUpgrade || running ? button({ 'data-launcher-action': 'upgrade-host', disabled: busy || running,
+                  'data-upgrade-target': row.current ? 'current' : row.key, onClick: () => onUpgrade({ runtime: row.current || stopped ? null : row.runtime, profileId: row.profileId }),
+                }, running ? upgradeStepLabel(upgrade.step) : row.profileId === 'web' ? copy.syncUpgrade : copy.upgrade) : null,
+              row.current || stopped ? null : button({ 'data-launcher-action': 'new-view', disabled: busy || !canOpen, title: reason, onClick: () => onNewView(row.runtime) }, copy.newView),
+              row.current || stopped ? null : button({ 'data-launcher-action': 'stop-host', className: 'wsh-button wsh-danger',
+                disabled: busy || !owned, title: owned ? copy.stop : copy.heldByOther, onClick: () => onStop(row.runtime) }, copy.stop))); }))
+        : h('p', { className: 'wsh-muted', 'data-launcher-empty': 'hosts' }, copy.hostsEmpty)); }
 
-  function Timing({ store }) {
-    const snapshot = React.useSyncExternalStore(store.subscribe, store.getSnapshot);
-    const entries = Array.isArray(snapshot?.entries) ? snapshot.entries : [];
-    return h('details', { className: 'wsh-timing', 'data-launcher-timing': '' },
-      h('summary', null, copy.timing),
-      entries.length
+  function Timing({ store }) { const snapshot = React.useSyncExternalStore(store.subscribe, store.getSnapshot); const entries = Array.isArray(snapshot?.entries) ? snapshot.entries : [];
+    const stage = (entry) => (entry.stages ?? []).map((item) => { const label = stageLabel(item.stage);
+      return label ? h('span', { key: item.stage, className: 'wsh-timing-stage', 'data-stage': item.stage }, `${label} ${duration(item.at)}`) : null; });
+    return h('details', { className: 'wsh-timing', 'data-launcher-timing': '' }, h('summary', null, copy.timing), entries.length
         ? h('ul', { className: 'wsh-timing-list' }, entries.map((entry) => h('li', {
           key: entry.id, className: 'wsh-timing-row', 'data-status': entry.status === 'failed' ? 'failed' : 'ready',
-          'data-reused': entry.reused ? 'true' : 'false', 'data-measurement': entry.id,
-        },
-          h('span', { className: 'wsh-timing-source' }, entry.source === 'ssh' ? copy.sshGroup : copy.local),
+          'data-reused': entry.reused ? 'true' : 'false', 'data-measurement': entry.id, }, h('span', { className: 'wsh-timing-source' }, entry.source === 'ssh' ? copy.sshGroup : copy.local),
           entry.profile ? h('span', { className: 'wsh-timing-profile' }, entry.profile) : null,
-          entry.status === 'failed' ? h('span', { className: 'wsh-warning' }, `${copy.failed} ${safeCode(entry.code)}`) : null,
-          h('span', { className: 'wsh-timing-stages' }, (entry.stages ?? []).map((stage) => {
-            const label = stageLabel(stage.stage);
-            return label ? h('span', { key: stage.stage, className: 'wsh-timing-stage', 'data-stage': stage.stage }, `${label} ${duration(stage.at)}`) : null;
-          })),
+          entry.status === 'failed' ? h('span', { className: 'wsh-warning' }, `${copy.failed} ${safeCode(entry.code)}`) : null, h('span', { className: 'wsh-timing-stages' }, stage(entry)),
           h('span', { className: 'wsh-timing-total' }, `${copy.total} ${duration(entry.totalMs)}`),
-          entry.kind === 'web' ? h('span', { className: 'wsh-muted' }, entry.reused ? copy.timingReused : copy.timingNew) : null)))
-        : h('p', { className: 'wsh-muted' }, copy.timingEmpty));
-  }
+          entry.kind === 'web' ? h('span', { className: 'wsh-muted' }, entry.reused ? copy.timingReused : copy.timingNew) : null))) : h('p', { className: 'wsh-muted' }, copy.timingEmpty)); }
 
-  function Launcher(props) {
-    const { tabId, workspace, info, connections, ssh, localCwd, onClose, onError, onModalChange } = props;
-    const [source, setSource] = React.useState('local');
-    const [profileId, setProfileId] = React.useState('');
-    const [choice, setChoice] = React.useState(null);
-    const [cwd, setCwd] = React.useState('');
-    const [command, setCommand] = React.useState('');
-    const [busy, setBusy] = React.useState(false);
-    const [error, setError] = React.useState(null);
-    const [notice, setNotice] = React.useState(null);
-    const [confirm, setConfirm] = React.useState(null);
-    const cwdDirty = React.useRef(false);
-    const commandDirty = React.useRef(false);
-    const live = React.useRef(true);
-    React.useEffect(() => () => { live.current = false; }, []);
+  function Launcher(props) { const { tabId, workspace, info, connections, ssh, localCwd, onClose, onError, onModalChange } = props; const [source, setSource] = React.useState('local');
+    const [profileId, setProfileId] = React.useState(''); const [choice, setChoice] = React.useState(null); const [cwd, setCwd] = React.useState('');
+    const [command, setCommand] = React.useState(''); const [busy, setBusy] = React.useState(false); const [error, setError] = React.useState(null);
+    const [notice, setNotice] = React.useState(null); const [confirm, setConfirm] = React.useState(null); const cwdDirty = React.useRef(false); const commandDirty = React.useRef(false);
+    const live = React.useRef(true); React.useEffect(() => () => { live.current = false; }, []);
     // Report modal ownership without re-running on every parent render: only a
     // real change (dialog opened/closed or the callback identity moved) fires.
-    const modalOpen = Boolean(confirm);
-    const reportedModal = React.useRef(null);
-    React.useEffect(() => {
-      if (reportedModal.current === onModalChange && modalOpen === reportedModal.open) return undefined;
-      reportedModal.current = onModalChange; reportedModal.open = modalOpen;
-      onModalChange?.(modalOpen);
-      return () => { if (reportedModal.current === onModalChange) reportedModal.current = null; };
-    }, [modalOpen, onModalChange]);
+    const modalOpen = Boolean(confirm); const reportedModal = React.useRef(null); React.useEffect(() => {
+      if (reportedModal.current === onModalChange && modalOpen === reportedModal.open) return undefined; reportedModal.current = onModalChange; reportedModal.open = modalOpen;
+      onModalChange?.(modalOpen); return () => { if (reportedModal.current === onModalChange) reportedModal.current = null; }; }, [modalOpen, onModalChange]);
     // The Host returns cached version state only: while a probe or upgrade is
     // running the launcher re-reads the catalog until it settles.
-    const polling = React.useMemo(() => {
-      const current = info.currentHost;
-      const runtimes = Array.isArray(info.runtimes) ? info.runtimes : EMPTY_LIST;
-      return Boolean(current?.checking || current?.upgrade?.phase === 'running'
-        || runtimes.some((runtime) => runtime.checking || runtime.upgrade?.phase === 'running'));
-    }, [info]);
-    React.useEffect(() => {
-      if (!polling || !workspace || typeof workspace.refresh !== 'function') return undefined;
-      if (typeof window?.setInterval !== 'function') return undefined;
-      const timer = window.setInterval(() => { Promise.resolve(workspace.refresh()).catch(() => {}); }, pollIntervalMs);
-      return () => { window.clearInterval(timer); };
+    const polling = React.useMemo(() => { const current = info.currentHost; const runtimes = Array.isArray(info.runtimes) ? info.runtimes : EMPTY_LIST;
+      return Boolean(current?.checking || current?.upgrade?.phase === 'running' || runtimes.some((runtime) => runtime.checking || runtime.upgrade?.phase === 'running')); }, [info]);
+    React.useEffect(() => { if (!polling || !workspace || typeof workspace.refresh !== 'function') return undefined; if (typeof window?.setInterval !== 'function') return undefined;
+      const timer = window.setInterval(() => { Promise.resolve(workspace.refresh()).catch(() => {}); }, pollIntervalMs); return () => { window.clearInterval(timer); };
     }, [polling, workspace]);
     // A managed Host row disappears as soon as the upgrade stops it, so its
     // final state is surfaced as a toast instead of an invisible row update.
-    const finishedUpgrades = React.useRef(new Set());
-    React.useEffect(() => {
-      const runtimes = Array.isArray(info.runtimes) ? info.runtimes : EMPTY_LIST;
-      for (const runtime of runtimes) {
-        const phase = runtime.upgrade?.phase;
-        if (phase !== 'done' && phase !== 'failed') continue;
-        const key = `${runtime.id}:${phase}:${runtime.upgrade.error ?? ''}`;
-        if (finishedUpgrades.current.has(key)) continue;
-        finishedUpgrades.current.add(key);
-        if (phase === 'done') setNotice(copy.upgradeDoneReopen);
+    const finishedUpgrades = React.useRef(new Set()); React.useEffect(() => { const runtimes = Array.isArray(info.runtimes) ? info.runtimes : EMPTY_LIST; for (const runtime of runtimes) {
+        const phase = runtime.upgrade?.phase; if (phase !== 'done' && phase !== 'failed') continue; const key = `${runtime.id}:${phase}:${runtime.upgrade.error ?? ''}`;
+        if (finishedUpgrades.current.has(key)) continue; finishedUpgrades.current.add(key); if (phase === 'done') setNotice(copy.upgradeDoneReopen);
         else setError(runtime.upgrade.error ?? 'UPGRADE_INSTALL_FAILED');
         // The Host only clears `upgradeAvailable` on its next status read; without
         // this the row keeps offering the upgrade that just finished.
-        Promise.resolve(workspace?.refresh?.()).catch(() => {});
-      }
-    }, [info]);
-    const connectionList = ssh && Array.isArray(connections) ? connections : EMPTY_LIST;
-    const sources = React.useMemo(() => {
-      const local = { key: 'local', group: 'local', kind: 'local', label: copy.local, detail: info.currentProfile || null };
-      const remote = connectionList.map((entry) => ({
-        key: `ssh:${entry.id}`, group: 'ssh', kind: 'ssh', label: entry.name,
-        connected: entry.connected === true,
-      }));
-      if (ssh && !remote.length) remote.push({ key: 'ssh:new', group: 'ssh', kind: 'ssh', label: copy.sshGroup });
-      return [local, ...remote];
-    }, [connectionList, info.currentProfile, ssh]);
-    const sourceExists = sources.some((item) => item.key === source);
-    React.useEffect(() => { if (!sourceExists) setSource('local'); }, [sourceExists]);
-    const profileList = Array.isArray(info.profiles) ? info.profiles : EMPTY_LIST;
-    const profiles = React.useMemo(() => sortProfiles(profileList
-      .filter((item) => !item.isCurrent && item.id !== info.currentProfile && item.id !== 'desktop' && item.id !== 'headless')), [profileList, info.currentProfile]);
-    React.useEffect(() => {
-      if (!profiles.length) { if (profileId) setProfileId(''); return; }
-      if (!profiles.some((item) => item.id === profileId)) setProfileId(profiles[0].id);
-    }, [profiles, profileId]);
+        Promise.resolve(workspace?.refresh?.()).catch(() => {}); } }, [info]); const connectionList = ssh && Array.isArray(connections) ? connections : EMPTY_LIST;
+    const sources = React.useMemo(() => { const local = { key: 'local', group: 'local', kind: 'local', label: copy.local, detail: info.currentProfile || null };
+      const remote = connectionList.map((entry) => ({ key: `ssh:${entry.id}`, group: 'ssh', kind: 'ssh', label: entry.name, connected: entry.connected === true, }));
+      if (ssh && !remote.length) remote.push({ key: 'ssh:new', group: 'ssh', kind: 'ssh', label: copy.sshGroup }); return [local, ...remote]; }, [connectionList, info.currentProfile, ssh]);
+    const sourceExists = sources.some((item) => item.key === source); React.useEffect(() => { if (!sourceExists) setSource('local'); }, [sourceExists]);
+    const profileList = Array.isArray(info.profiles) ? info.profiles : EMPTY_LIST; const profiles = React.useMemo(() => sortProfiles(profileList
+      .filter((item) => !item.isCurrent && item.id !== info.currentProfile && item.id !== 'desktop' && item.id !== 'headless')), [profileList, info.currentProfile]); React.useEffect(() => {
+      if (!profiles.length) { if (profileId) setProfileId(''); return; } if (!profiles.some((item) => item.id === profileId)) setProfileId(profiles[0].id); }, [profiles, profileId]);
     const profile = profiles.find((item) => item.id === profileId) ?? null;
     // Reset per-profile form state only when the selected profile actually changes.
     // `profile` is a fresh object each render, so its identity may not be the key.
-    React.useEffect(() => {
-      setChoice(null);
-      if (!profile) { setCommand(''); return; }
-      commandDirty.current = false;
-      setCommand(defaultCommand(profile.id));
-    }, [profileId]);
+    React.useEffect(() => { setChoice(null); if (!profile) { setCommand(''); return; } commandDirty.current = false; setCommand(defaultCommand(profile.id)); }, [profileId]);
     // One recorded source directory per launcher identity; late answers never
     // overwrite edited input or a converted tab (readLauncherCwd revalidates).
-    React.useEffect(() => {
-      let current = true;
-      if (!workspace || typeof workspace.readLauncherCwd !== 'function') return () => { current = false; };
-      Promise.resolve().then(() => workspace.readLauncherCwd(tabId, localCwd ?? null)).then((value) => {
-        if (!current || !live.current || cwdDirty.current) return;
-        if (typeof value === 'string' && value.trim()) setCwd(value);
-      }, () => {});
-      return () => { current = false; };
-    }, [tabId, workspace, localCwd]);
-    const cwdCheck = parseTuiCwd(cwd);
-    const commandCheck = parseTuiCommand(command);
-    const cwdText = cwd && !cwdCheck.ok ? copy.tuiBadCwd : null;
-    const commandText = command && !commandCheck.ok ? copy.tuiBadCommand : null;
-    const kind = choice ?? (profile?.web ? 'web' : profile?.tui ? 'tui' : 'web');
-    const run = async (action) => {
-      if (busy) return false;
-      setBusy(true); setError(null); setNotice(null); onError?.(null);
-      try { return await action(); }
-      catch (cause) { if (live.current) setError(safeCode(cause)); return false; }
-      finally { if (live.current) setBusy(false); }
-    };
-    const openWeb = () => run(async () => {
-      if (!profile) return;
-      await workspace.openLauncherWeb(tabId, { profileId: profile.id });
-    });
-    const openTui = () => run(async () => {
-      if (!profile) return;
-      const path = parseTuiCwd(cwd);
-      if (!path.ok) { setError(path.code); return; }
-      const line = parseTuiCommand(command);
-      if (!line.ok) { setError(line.code); return; }
-      const override = commandDirty.current ? command.trim() : undefined;
-      await workspace.openLauncherTui(tabId, { profileId: profile.id, cwd: path.cwd, ...(override ? { command: override } : {}) });
-    });
+    React.useEffect(() => { let current = true; if (!workspace || typeof workspace.readLauncherCwd !== 'function') return () => { current = false; };
+      Promise.resolve().then(() => workspace.readLauncherCwd(tabId, localCwd ?? null)).then((value) => { if (!current || !live.current || cwdDirty.current) return;
+        if (typeof value === 'string' && value.trim()) setCwd(value); }, () => {}); return () => { current = false; }; }, [tabId, workspace, localCwd]); const cwdCheck = parseTuiCwd(cwd);
+    const commandCheck = parseTuiCommand(command); const cwdText = cwd && !cwdCheck.ok ? copy.tuiBadCwd : null; const commandText = command && !commandCheck.ok ? copy.tuiBadCommand : null;
+    const kind = choice ?? (profile?.web ? 'web' : profile?.tui ? 'tui' : 'web'); const run = async (action) => { if (busy) return false;
+      setBusy(true); setError(null); setNotice(null); onError?.(null); try { return await action(); } catch (cause) { if (live.current) setError(safeCode(cause)); return false; }
+      finally { if (live.current) setBusy(false); } }; const openWeb = () => run(async () => { if (!profile) return; await workspace.openLauncherWeb(tabId, { profileId: profile.id }); });
+    const openTui = () => run(async () => { if (!profile) return; const path = parseTuiCwd(cwd); if (!path.ok) { setError(path.code); return; } const line = parseTuiCommand(command);
+      if (!line.ok) { setError(line.code); return; } const override = commandDirty.current ? command.trim() : undefined;
+      await workspace.openLauncherTui(tabId, { profileId: profile.id, cwd: path.cwd, ...(override ? { command: override } : {}) }); });
     const newView = (runtime) => run(async () => { await workspace.openLauncherWeb(tabId, { profileId: runtime.profileId, runtimeId: runtime.id }); });
-    const refresh = () => run(() => workspace.refresh());
-    const upgradeHost = (target) => run(async () => {
+    const refresh = () => run(() => workspace.refresh()); const upgradeHost = (target) => run(async () => {
       if (typeof workspace.upgradeHost !== 'function') throw Object.assign(new Error('UPGRADE_RUNTIME_UNAVAILABLE'), { code: 'UPGRADE_RUNTIME_UNAVAILABLE' });
-      await workspace.upgradeHost(target?.runtime?.id ?? null, target?.profileId);
-      await workspace.refresh();
-    });
-    const confirmStop = () => {
-      const runtime = confirm?.runtime;
-      if (!runtime) return;
-      setConfirm(null);
-      void run(async () => {
-        try { await workspace.stopRuntime(runtime.id); }
-        catch (cause) { if (live.current) setError(safeCode(cause)); }
-      });
-    };
-    const toast = error ?? notice;
-    const remote = sources.find((item) => item.key === source && item.group === 'ssh');
+      await workspace.upgradeHost(target?.runtime?.id ?? null, target?.profileId); await workspace.refresh(); }); const confirmStop = () => { const runtime = confirm?.runtime;
+      if (!runtime) return; setConfirm(null); void run(async () => { try { await workspace.stopRuntime(runtime.id); } catch (cause) { if (live.current) setError(safeCode(cause)); } }); };
+    const toast = error ?? notice; const remote = sources.find((item) => item.key === source && item.group === 'ssh');
     const remoteEntry = remote ? (Array.isArray(connections) ? connections : []).find((entry) => `ssh:${entry.id}` === remote.key) : null;
-    const localPane = h('div', { className: 'wsh-launcher-pane', 'data-launcher-pane': 'local' },
-      h('div', { className: 'wsh-launcher-section-title' },
+    const localPane = h('div', { className: 'wsh-launcher-pane', 'data-launcher-pane': 'local' }, h('div', { className: 'wsh-launcher-section-title' },
         h('h2', { className: 'wsh-launcher-section-heading' }, copy.profiles),
         h('button', { type: 'button', className: 'wsh-button', 'data-launcher-action': 'refresh', disabled: busy, onClick: refresh }, copy.refresh)),
-      info.phase === 'error' ? h('p', { className: 'wsh-warning' }, copy.profileError) : null,
-      profiles.length
-        ? h('div', { className: 'wsh-launcher-profile-list', role: 'radiogroup', 'aria-label': copy.profiles },
-          profiles.map((item) => h('button', {
-            key: item.id, type: 'button', role: 'radio', className: 'wsh-choice wsh-launcher-profile',
-            'aria-checked': item.id === profileId ? 'true' : 'false', 'data-profile-id': item.id,
-            disabled: busy, onClick: () => setProfileId(item.id),
-          },
-            h('span', { className: 'wsh-launcher-profile-name' }, item.id),
-            h('span', { className: 'wsh-muted wsh-launcher-profile-kind' }, profileLabel(item)))))
-        : h('div', { className: 'wsh-launcher-empty', 'data-launcher-empty': 'profiles' },
+      info.phase === 'error' ? h('p', { className: 'wsh-warning' }, copy.profileError) : null, profiles.length
+        ? h('div', { className: 'wsh-launcher-profile-list', role: 'radiogroup', 'aria-label': copy.profiles }, profiles.map((item) => h('button', {
+            key: item.id, type: 'button', role: 'radio', className: 'wsh-choice wsh-launcher-profile', 'aria-checked': item.id === profileId ? 'true' : 'false', 'data-profile-id': item.id,
+            disabled: busy, onClick: () => setProfileId(item.id), }, h('span', { className: 'wsh-launcher-profile-name' }, item.id),
+            h('span', { className: 'wsh-muted wsh-launcher-profile-kind' }, profileLabel(item))))) : h('div', { className: 'wsh-launcher-empty', 'data-launcher-empty': 'profiles' },
           h('strong', null, info.phase === 'loading' ? copy.profileLoading : copy.profileEmpty),
-          info.phase === 'loading' ? h('span', { className: 'wsh-launcher-spinner', 'aria-hidden': 'true' }) : null),
-      profile
-        ? h(ProfilePanel, {
-          profile, choice, canWeb: workspace.canWeb, canTui: workspace.canTui, info, busy, error,
-          cwd, command, cwdText, commandText, onKind: setChoice,
-          onCwd: (value) => { cwdDirty.current = true; setCwd(value); },
-          onCommand: (value) => { commandDirty.current = true; setCommand(value); },
-          onOpen: (type) => { void (type === 'web' ? openWeb() : openTui()); },
-          onRetry: () => { void refresh(); },
-        })
-        : null,
-      h(HostList, {
-        info, busy,
-        onNewView: (runtime) => { void newView(runtime); },
-        onStop: (runtime) => setConfirm({ type: 'stop', runtime }),
-        onUpgrade: (target) => { void upgradeHost(target); },
-        onRefresh: refresh,
-      }));
+          info.phase === 'loading' ? h('span', { className: 'wsh-launcher-spinner', 'aria-hidden': 'true' }) : null), profile ? h(ProfilePanel, {
+          profile, choice, canWeb: workspace.canWeb, canTui: workspace.canTui, info, busy, error, cwd, command, cwdText, commandText, onKind: setChoice,
+          onCwd: (value) => { cwdDirty.current = true; setCwd(value); }, onCommand: (value) => { commandDirty.current = true; setCommand(value); },
+          onOpen: (type) => { void (type === 'web' ? openWeb() : openTui()); }, onRetry: () => { void refresh(); }, }) : null, h(HostList, { info, busy,
+        onNewView: (runtime) => { void newView(runtime); }, onStop: (runtime) => setConfirm({ type: 'stop', runtime }), onUpgrade: (target) => { void upgradeHost(target); },
+        onRefresh: refresh, }));
     // The SSH component talks to the manager API through `api(path, input, signal)`.
     // The client exposes one origin-checked request surface for it; no URL, token,
     // or credential ever passes back through this prop.
     const sshApi = React.useCallback(
       (pathname, input, signal) => workspace.sshRequest(pathname, { body: input ?? {}, signal }),
-      [workspace],
-    );
-    const sshPane = remote && ssh
-      ? h('div', { className: 'wsh-launcher-pane', 'data-launcher-pane': 'ssh' },
-        h('p', { className: 'wsh-muted' }, copy.sshHint),
-        h(ssh, {
-          api: sshApi,
-          active: source !== 'local',
-          locale: copy.title === '新建工作区' ? 'zh' : 'en',
-          initialHostId: remoteEntry?.id ?? '',
+      [workspace], ); const sshPane = remote && ssh ? h('div', { className: 'wsh-launcher-pane', 'data-launcher-pane': 'ssh' }, h('p', { className: 'wsh-muted' }, copy.sshHint), h(ssh, {
+          api: sshApi, active: source !== 'local', locale: copy.title === '新建工作区' ? 'zh' : 'en', initialHostId: remoteEntry?.id ?? '',
           viewCounts: typeof workspace.sshViewCounts === 'function' ? workspace.sshViewCounts() : {},
-          onOpenWeb: (host, url, meta) => workspace.openSshWeb(host, url, { ...meta, launcherId: tabId }),
-          onStopWeb: (host, instanceId) => workspace.closeSshViews(host.id, instanceId),
-          notify: (message) => {
-            if (!live.current) return;
-            const text = typeof message === 'string' ? message : typeof message?.message === 'string' ? message.message : null;
-            setNotice(text);
-          },
-        }))
-      : h('div', { className: 'wsh-launcher-empty', 'data-launcher-empty': 'ssh' }, h('strong', null, copy.sshEmpty));
-    const dialog = confirm
-      ? h(Modal, {
-        title: copy.stop, message: copy.confirmStop, confirmLabel: copy.stop, busy,
-        onCancel: () => setConfirm(null), onConfirm: confirmStop,
-      })
-      : null;
-    return h('section', { className: 'wsh-launcher', role: 'group', 'data-launcher': 'root', 'data-source': source, 'data-tab-id': tabId },
-      h('header', { className: 'wsh-launcher-header' },
-        h('div', { className: 'wsh-launcher-heading-wrap' },
-          h('h1', { className: 'wsh-launcher-title' }, copy.title),
+          onOpenWeb: (host, url, meta) => workspace.openSshWeb(host, url, { ...meta, launcherId: tabId }), onStopWeb: (host, instanceId) => workspace.closeSshViews(host.id, instanceId),
+          notify: (message) => { if (!live.current) return; const text = typeof message === 'string' ? message : typeof message?.message === 'string' ? message.message : null;
+            setNotice(text); }, })) : h('div', { className: 'wsh-launcher-empty', 'data-launcher-empty': 'ssh' }, h('strong', null, copy.sshEmpty)); const dialog = confirm ? h(Modal, {
+        title: copy.stop, message: copy.confirmStop, confirmLabel: copy.stop, busy, onCancel: () => setConfirm(null), onConfirm: confirmStop, }) : null;
+    return h('section', { className: 'wsh-launcher', role: 'group', 'data-launcher': 'root', 'data-source': source, 'data-tab-id': tabId }, h('header', { className: 'wsh-launcher-header' },
+        h('div', { className: 'wsh-launcher-heading-wrap' }, h('h1', { className: 'wsh-launcher-title' }, copy.title),
           h('span', { className: 'wsh-muted wsh-launcher-subtitle' }, info.currentProfile ? `${copy.local} · ${info.currentProfile}` : copy.local)),
         h('div', { className: 'wsh-launcher-header-actions' },
           h('button', { type: 'button', className: 'wsh-button', 'data-launcher-action': 'close', disabled: busy, onClick: onClose }, copy.close))),
       toast ? h('div', { className: 'wsh-launcher-status', 'data-status-kind': error ? 'error' : 'notice', role: error ? 'alert' : 'status' },
-        h('span', { className: 'wsh-launcher-status-text' }, error ? describe(error) : toast),
-        h('button', { type: 'button', className: 'wsh-button', 'aria-label': copy.dismiss,
-          onClick: () => { setError(null); setNotice(null); onError?.(null); } }, '×')) : null,
-      h('div', { className: 'wsh-launcher-body' },
+        h('span', { className: 'wsh-launcher-status-text' }, error ? describe(error) : toast), h('button', { type: 'button', className: 'wsh-button', 'aria-label': copy.dismiss,
+          onClick: () => { setError(null); setNotice(null); onError?.(null); } }, '×')) : null, h('div', { className: 'wsh-launcher-body' },
         h('aside', { className: 'wsh-launcher-sidebar' }, h(Sources, { sources, selected: source, onSelect: setSource })),
         h('div', { className: 'wsh-launcher-content', role: 'group', 'aria-label': `wsh-launcher-content-${source}` },
-          h('p', { className: 'wsh-sr-only', role: 'status', 'aria-live': 'polite', 'data-launcher-live': '' }, busy ? copy.busyOpening : ''),
-          source === 'local' ? localPane : sshPane)),
-      h(Timing, { store: workspace.timing ?? FALLBACK_TIMING }),
-      dialog);
-  }
+          h('p', { className: 'wsh-sr-only', role: 'status', 'aria-live': 'polite', 'data-launcher-live': '' }, busy ? copy.busyOpening : ''), source === 'local' ? localPane : sshPane)),
+      h(Timing, { store: workspace.timing ?? FALLBACK_TIMING }), dialog); }
 
   return { Launcher, copy, css: launcherCss };
 }
-
-
 
 return { parseTuiCommand, parseTuiCwd, launcherCss, createLauncher };
 })();
@@ -6482,52 +2996,20 @@ const { parseTuiCommand, parseTuiCwd, launcherCss, createLauncher } = m14;
 // ---- module: styles ----
 const m15 = (() => {
 const shellCss = [
-'.wsh-frame{--wsh-header-height:48px;grid-template-rows:var(--wsh-header-height) minmax(0,1fr)!important;min-height:0;min-width:0;isolation:isolate;position:relative}',
-'.wsh-header{grid-column:1/-1;grid-row:1;display:flex;align-items:center;gap:8px;padding:0 12px;background:var(--dsw-specific-sidebar-fill,var(--dsw-alias-bg-base));border-bottom:1px solid var(--dsw-alias-border-l3);min-width:0;z-index:2;user-select:none;-webkit-app-region:drag}',
+'.wsh-frame{--wsh-header-height:48px;grid-template-rows:var(--wsh-header-height) minmax(0,1fr)!important;min-height:0;min-width:0;isolation:isolate;position:relative}','.wsh-header{grid-column:1/-1;grid-row:1;display:flex;align-items:center;gap:8px;padding:0 12px;background:var(--dsw-specific-sidebar-fill,var(--dsw-alias-bg-base));border-bottom:1px solid var(--dsw-alias-border-l3);min-width:0;z-index:2;user-select:none;-webkit-app-region:drag}',
 // Native controls occupy header flow, not the Local content overlay.
-'.wsh-leading{display:flex;align-items:center;flex:none;-webkit-app-region:no-drag}.wsh-leading[data-local-active=false]{display:none}',
-'.wsh-tabstrip{display:flex;align-items:center;gap:3px;min-width:0;overflow-x:auto;flex:1;height:100%;-webkit-app-region:no-drag}',
-'.wsh-tabstrip-host{display:flex;align-items:stretch;flex:1 1 auto;min-width:0;height:100%;-webkit-app-region:drag}.wsh-tabstrip-host>.ct-root{flex:1 1 auto;height:100%}',
-'.wsh-button{font:inherit;font-size:12px;color:inherit;background:transparent;border:1px solid transparent;border-radius:6px;padding:5px 9px;cursor:pointer;-webkit-app-region:no-drag}',
-'.wsh-button:hover{background:color-mix(in srgb,currentColor 7%,transparent)}',
-'.wsh-button:disabled,.wsh-choice:disabled{opacity:.5;cursor:not-allowed}',
-'.wsh-button:focus-visible,.wsh-resize:focus-visible,.wsh-choice:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-2px}',
-'.wsh-error{font-size:11px;color:var(--dsw-alias-state-error-primary);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}',
-'.wsh-local-surface{grid-column:1/-1;grid-row:2;display:grid;grid-template-columns:subgrid;grid-template-rows:minmax(0,1fr) auto;min-height:0;min-width:0;position:relative;visibility:visible}',
-'.wsh-local-surface[data-local-active=false]{visibility:hidden;pointer-events:none}',
-'.wsh-column{grid-row:1;min-height:0;min-width:0;--dsh-frame-top-clearance:0px;--dsh-frame-leading-clearance:0px}.wsh-main{background:var(--dsw-alias-bg-base)}',
-'.wsh-bottom{grid-column:1/-1;grid-row:2;min-width:0;position:relative;z-index:3}',
-'.wsh-overlay{position:absolute;inset:0;pointer-events:none}',
-'.wsh-resize{position:relative!important;grid-row:1;align-self:stretch;width:8px;z-index:35;cursor:col-resize;touch-action:none;-webkit-app-region:no-drag}',
-'.wsh-resize[data-side=sidebar]{grid-column:1;justify-self:end;margin-right:-4px}.wsh-resize[data-side=rightbar]{grid-column:3;justify-self:start;margin-left:-4px}',
-'.wsh-resize:after{content:"";position:absolute;inset:0 3px;background:transparent}.wsh-resize:hover:after,.wsh-frame[data-dragging] .wsh-resize:after{background:var(--dsw-alias-brand-primary)}',
-'.wsh-workspace-surface{grid-column:1/-1;grid-row:2;min-width:0;min-height:0;position:relative;visibility:hidden;pointer-events:none;background:var(--dsw-alias-bg-base)}',
-'.wsh-workspace-surface[data-active=true]{visibility:visible;pointer-events:auto}',
-'.wsh-workspace-viewport{position:absolute;inset:0;overflow:hidden;min-width:0;min-height:0}',
+'.wsh-leading{display:flex;align-items:center;flex:none;-webkit-app-region:no-drag}.wsh-leading[data-local-active=false]{display:none}','.wsh-tabstrip{display:flex;align-items:center;gap:3px;min-width:0;overflow-x:auto;flex:1;height:100%;-webkit-app-region:no-drag}','.wsh-tabstrip-host{display:flex;align-items:stretch;flex:1 1 auto;min-width:0;height:100%;-webkit-app-region:drag}.wsh-tabstrip-host>.ct-root{flex:1 1 auto;height:100%}','.wsh-button{font:inherit;font-size:12px;color:inherit;background:transparent;border:1px solid transparent;border-radius:6px;padding:5px 9px;cursor:pointer;-webkit-app-region:no-drag}',
+'.wsh-button:hover{background:color-mix(in srgb,currentColor 7%,transparent)}','.wsh-button:disabled,.wsh-choice:disabled{opacity:.5;cursor:not-allowed}','.wsh-button:focus-visible,.wsh-resize:focus-visible,.wsh-choice:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-2px}','.wsh-error{font-size:11px;color:var(--dsw-alias-state-error-primary);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}',
+'.wsh-local-surface{grid-column:1/-1;grid-row:2;display:grid;grid-template-columns:subgrid;grid-template-rows:minmax(0,1fr) auto;min-height:0;min-width:0;position:relative;visibility:visible}','.wsh-local-surface[data-local-active=false]{visibility:hidden;pointer-events:none}','.wsh-column{grid-row:1;min-height:0;min-width:0;--dsh-frame-top-clearance:0px;--dsh-frame-leading-clearance:0px}.wsh-main{background:var(--dsw-alias-bg-base)}','.wsh-bottom{grid-column:1/-1;grid-row:2;min-width:0;position:relative;z-index:3}',
+'.wsh-overlay{position:absolute;inset:0;pointer-events:none}','.wsh-resize{position:relative!important;grid-row:1;align-self:stretch;width:8px;z-index:35;cursor:col-resize;touch-action:none;-webkit-app-region:no-drag}','.wsh-resize[data-side=sidebar]{grid-column:1;justify-self:end;margin-right:-4px}.wsh-resize[data-side=rightbar]{grid-column:3;justify-self:start;margin-left:-4px}','.wsh-resize:after{content:"";position:absolute;inset:0 3px;background:transparent}.wsh-resize:hover:after,.wsh-frame[data-dragging] .wsh-resize:after{background:var(--dsw-alias-brand-primary)}',
+'.wsh-workspace-surface{grid-column:1/-1;grid-row:2;min-width:0;min-height:0;position:relative;visibility:hidden;pointer-events:none;background:var(--dsw-alias-bg-base)}','.wsh-workspace-surface[data-active=true]{visibility:visible;pointer-events:auto}','.wsh-workspace-viewport{position:absolute;inset:0;overflow:hidden;min-width:0;min-height:0}',
 // The empty provider mount must not intercept launcher controls.
-'.wsh-workspace-surface[data-kind=launcher] .wsh-workspace-viewport{pointer-events:none}',
-'.wsh-surface-status{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:12px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-secondary);z-index:2}',
-'.wsh-sheet-backdrop{position:absolute;inset:var(--wsh-header-height) 0 0;z-index:60;display:grid;place-items:center;padding:20px;background:color-mix(in srgb,var(--dsw-alias-bg-base) 72%,transparent)}',
-'.wsh-sheet{width:min(720px,100%);max-height:100%;overflow:auto;display:grid;gap:16px;padding:20px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);box-shadow:0 16px 50px #0003}',
-'.wsh-sheet-title{display:flex;align-items:center;justify-content:space-between;gap:12px}.wsh-sheet-section{display:grid;gap:8px;min-width:0}',
-'.wsh-sheet-actions{display:flex;justify-content:flex-end;gap:8px}.wsh-choice{font:inherit;text-align:left;color:inherit;background:var(--dsw-alias-button-ghost-active-fill);border:1px solid var(--dsw-alias-border-l1);border-radius:7px;padding:9px 11px;cursor:pointer}',
-'.wsh-sheet-actions .wsh-primary{font-weight:600;border-color:var(--dsw-alias-brand-primary)}',
-'.wsh-choice[aria-checked=true]{border-color:var(--dsw-alias-brand-primary)}',
-'.wsh-field{display:grid;gap:6px;font-size:12px}.wsh-field input{font:inherit;color:inherit;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l2);border-radius:6px;padding:8px}',
-'.wsh-tab-editor{width:min(380px,100%);gap:12px}.wsh-tab-editor .wsh-field input{width:100%}',
-'.wsh-tab-colors{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
-'.wsh-swatch{display:inline-flex;align-items:center;justify-content:center;min-width:30px;height:24px;padding:0 7px;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;line-height:1;cursor:pointer}',
-'.wsh-swatch[data-tab-color=blue]{background:var(--dsw-alias-state-business-primary);border-color:transparent}',
-'.wsh-swatch[data-tab-color=green]{background:var(--dsw-alias-state-success-primary);border-color:transparent}',
-'.wsh-swatch[data-tab-color=amber]{background:var(--dsw-alias-state-warn-primary);border-color:transparent}',
-'.wsh-swatch[data-tab-color=red]{background:var(--dsw-alias-state-error-primary);border-color:transparent}',
-'.wsh-swatch[data-tab-color=gray]{background:var(--dsw-alias-state-idle-primary);border-color:transparent}',
-'.wsh-swatch[data-tab-color=none]{background:var(--dsw-alias-bg-base)}',
-'.wsh-swatch[aria-checked=true]{outline:2px solid var(--dsw-alias-label-primary);outline-offset:2px}',
-'.wsh-swatch:disabled{opacity:.5;cursor:not-allowed}',
-'.wsh-swatch:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}',
-'.wsh-warning{color:var(--dsw-alias-state-error-primary);margin:0}.wsh-danger{color:var(--dsw-alias-state-error-primary)}.wsh-muted{color:var(--dsw-alias-label-secondary);font-size:12px;margin:0}',
-'.wsh-frame[data-dragging]{transition:none!important;user-select:none}',
+'.wsh-workspace-surface[data-kind=launcher] .wsh-workspace-viewport{pointer-events:none}','.wsh-surface-status{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:12px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-secondary);z-index:2}','.wsh-sheet-backdrop{position:absolute;inset:var(--wsh-header-height) 0 0;z-index:60;display:grid;place-items:center;padding:20px;background:color-mix(in srgb,var(--dsw-alias-bg-base) 72%,transparent)}','.wsh-sheet{width:min(720px,100%);max-height:100%;overflow:auto;display:grid;gap:16px;padding:20px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);box-shadow:0 16px 50px #0003}',
+'.wsh-sheet-title{display:flex;align-items:center;justify-content:space-between;gap:12px}.wsh-sheet-section{display:grid;gap:8px;min-width:0}','.wsh-sheet-actions{display:flex;justify-content:flex-end;gap:8px}.wsh-choice{font:inherit;text-align:left;color:inherit;background:var(--dsw-alias-button-ghost-active-fill);border:1px solid var(--dsw-alias-border-l1);border-radius:7px;padding:9px 11px;cursor:pointer}','.wsh-sheet-actions .wsh-primary{font-weight:600;border-color:var(--dsw-alias-brand-primary)}','.wsh-choice[aria-checked=true]{border-color:var(--dsw-alias-brand-primary)}',
+'.wsh-field{display:grid;gap:6px;font-size:12px}.wsh-field input{font:inherit;color:inherit;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l2);border-radius:6px;padding:8px}','.wsh-tab-editor{width:min(380px,100%);gap:12px}.wsh-tab-editor .wsh-field input{width:100%}','.wsh-tab-colors{display:flex;align-items:center;gap:8px;flex-wrap:wrap}','.wsh-swatch{display:inline-flex;align-items:center;justify-content:center;min-width:30px;height:24px;padding:0 7px;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;line-height:1;cursor:pointer}',
+'.wsh-swatch[data-tab-color=blue]{background:var(--dsw-alias-state-business-primary);border-color:transparent}','.wsh-swatch[data-tab-color=green]{background:var(--dsw-alias-state-success-primary);border-color:transparent}','.wsh-swatch[data-tab-color=amber]{background:var(--dsw-alias-state-warn-primary);border-color:transparent}','.wsh-swatch[data-tab-color=red]{background:var(--dsw-alias-state-error-primary);border-color:transparent}',
+'.wsh-swatch[data-tab-color=gray]{background:var(--dsw-alias-state-idle-primary);border-color:transparent}','.wsh-swatch[data-tab-color=none]{background:var(--dsw-alias-bg-base)}','.wsh-swatch[aria-checked=true]{outline:2px solid var(--dsw-alias-label-primary);outline-offset:2px}','.wsh-swatch:disabled{opacity:.5;cursor:not-allowed}',
+'.wsh-swatch:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}','.wsh-warning{color:var(--dsw-alias-state-error-primary);margin:0}.wsh-danger{color:var(--dsw-alias-state-error-primary)}.wsh-muted{color:var(--dsw-alias-label-secondary);font-size:12px;margin:0}','.wsh-frame[data-dragging]{transition:none!important;user-select:none}',
 // The frame is the window: no plugin's stray body-level inline node may scroll the document.
 'html[data-workspace-shell-active],html[data-workspace-shell-active] body{overflow:hidden}',
 // dsh-pet 0.4.3 appends a static inline <svg width="0" height="0" aria-hidden="true"> to
@@ -6535,13 +3017,10 @@ const shellCss = [
 // document measures one line (19px at the default body font) taller than the window and the
 // frame's bottom edge no longer reaches the window edge. Take that svg out of flow; dsh-pet
 // 0.4.7 sets position:absolute on it itself, and this rule covers older installs.
-'html[data-workspace-shell-active] body>svg[aria-hidden=true][width="0"][height="0"],html[data-workspace-shell-active] svg[data-dsh-pet-alpha-fix]{position:absolute!important;width:0!important;height:0!important;overflow:hidden!important;pointer-events:none!important}',
-'html[data-platform=darwin]:not([data-fullscreen]) .wsh-header{padding-left:100px}',
+'html[data-workspace-shell-active] body>svg[aria-hidden=true][width="0"][height="0"],html[data-workspace-shell-active] svg[data-dsh-pet-alpha-fix]{position:absolute!important;width:0!important;height:0!important;overflow:hidden!important;pointer-events:none!important}','html[data-platform=darwin]:not([data-fullscreen]) .wsh-header{padding-left:100px}',
 // The theme's top fade is a body child: DSH's no-drag rule overrides pointer-events:none.
 // Exclude only this decorative overlay from native regions while our frame is mounted.
-'html[data-platform=darwin] body:has([data-workspace-shell=active])>[data-dsh-glass-fade=top][aria-hidden=true]{-webkit-app-region:initial!important}',
-'@media(max-width:640px){.wsh-header{gap:4px;padding-right:6px}.wsh-button{padding:5px 7px}.wsh-error-slot{display:none}}',
-'@media(prefers-reduced-motion:reduce){.wsh-frame{transition:none!important}}',
+'html[data-platform=darwin] body:has([data-workspace-shell=active])>[data-dsh-glass-fade=top][aria-hidden=true]{-webkit-app-region:initial!important}','@media(max-width:640px){.wsh-header{gap:4px;padding-right:6px}.wsh-button{padding:5px 7px}.wsh-error-slot{display:none}}','@media(prefers-reduced-motion:reduce){.wsh-frame{transition:none!important}}',
 ].join("\n");
 
 return { shellCss };
@@ -6553,591 +3032,240 @@ const m16 = (() => {
 // launcher page per `launcher` tab. Tab metadata is identity-based; the frame never
 // reads a numeric generation and never owns provider resources itself.
 function createFrameViews(React, deps) {
-  const { solveFrame, createPointerResize, css, classes, ctx, getController, document, window } = deps;
-  const h = React.createElement;
-  const t = ctx.locale.bind('workspace-shell');
-  const request = (fn) => window.requestAnimationFrame(fn);
-  const cancel = (id) => window.cancelAnimationFrame(id);
-  const fenceKey = Symbol('wsh-portal-fence');
-  const stripOptions = deps.chromeTabs ?? null;
-  const ChromeTabStrip = stripOptions?.ChromeTabStrip ?? null;
-  const chromeCss = typeof stripOptions?.css === 'string' ? stripOptions.css : '';
-  const Launcher = deps.launcher?.Launcher ?? null;
-  const launcherCss = typeof deps.launcher?.css === 'string' ? deps.launcher.css : '';
+  const { solveFrame, createPointerResize, css, classes, ctx, getController, document, window } = deps; const h = React.createElement; const t = ctx.locale.bind('workspace-shell');
+  const request = (fn) => window.requestAnimationFrame(fn); const cancel = (id) => window.cancelAnimationFrame(id); const fenceKey = Symbol('wsh-portal-fence');
+  const stripOptions = deps.chromeTabs ?? null; const ChromeTabStrip = stripOptions?.ChromeTabStrip ?? null; const chromeCss = typeof stripOptions?.css === 'string' ? stripOptions.css : '';
+  const Launcher = deps.launcher?.Launcher ?? null; const launcherCss = typeof deps.launcher?.css === 'string' ? deps.launcher.css : '';
   const localTab = Object.freeze({ id: 'local', kind: 'profile-ui', title: '本地', phase: 'ready', identity: Object.freeze({}), closable: false });
-  const fallbackTabSnapshot = Object.freeze({ activeId: 'local', tabs: [localTab] });
-  const fallbackInfoSnapshot = Object.freeze({ phase: 'ready', profiles: [], runtimes: [] });
-  const fallbackTabs = Object.freeze({ getSnapshot: () => fallbackTabSnapshot, subscribe: () => () => {} });
-  const fallbackInfo = Object.freeze({ getSnapshot: () => fallbackInfoSnapshot, subscribe: () => () => {} });
-  const EMPTY_CONNECTIONS = Object.freeze([]);
-  const fallbackConnections = Object.freeze({ getSnapshot: () => EMPTY_CONNECTIONS, subscribe: () => () => {} });
-  const fallbackWorkspaceSelection = Object.freeze({ getSnapshot: () => null, subscribe: () => () => {} });
-  const fallbackAppearanceSnapshot = Object.freeze({ revision: 0 });
-  const fallbackAppearance = Object.freeze({ getSnapshot: () => fallbackAppearanceSnapshot, subscribe: () => () => {} });
-  const EMPTY_COLORS = Object.freeze([]);
-  const copy = {
-    newWorkspace: '新建工作区', close: '关闭页签', retry: '重试', opening: '正在打开', failed: '打开失败',
-    local: '本地', workspaceError: '工作区操作失败', settings: '工作区',
-  };
-  const activeLocale = ctx.locale?.getSnapshot?.().active || document.documentElement.lang || 'zh';
-  const english = !String(activeLocale).toLowerCase().startsWith('zh');
-  const tabMenuCopy = english ? {
-    restartWait: 'Restart when idle', restartNow: 'Restart now', label: 'Tab menu',
-  } : {
-    restartWait: '等空闲后重启', restartNow: '立即重启', label: '页签菜单',
-  };
-  const tabEditorCopy = english ? {
-    title: 'Customize tab', original: 'Original name', name: 'Display name',
-    hint: 'Leave the name empty and choose no marker to restore the default.', separator: ': ',
-    marker: 'Color marker', none: 'None', cancel: 'Cancel', save: 'Save',
-    colors: { blue: 'Blue', green: 'Green', amber: 'Amber', red: 'Red', gray: 'Gray' },
-  } : {
-    title: '自定义页签', original: '原名称', name: '显示名称',
-    hint: '名称留空并选择“无”即可恢复默认。', separator: '：',
-    marker: '彩色标记', none: '无', cancel: '取消', save: '保存',
-    colors: { blue: '蓝', green: '绿', amber: '橙', red: '红', gray: '灰' },
-  };
-  const errorMessagesEn = {
-    TUI_PROFILE_CONFLICT: 'This profile declares both DSH TUI and Pi TUI. Keep only one TUI provider.',
-    PROFILE_HOST_CONFLICT: 'This profile already has another running Host. Close or reuse that Host first.',
-    TUI_NOT_INSTALLED: 'The selected TUI is not installed. Install it before opening the workspace.',
-    VERSION_MISMATCH: 'The CLI or TUI version does not satisfy the configured or verified requirements. Check the installation and version requirements.',
-    TUI_CONFIRM_REQUIRED: 'Before opening a TUI, confirm the independent instance and the risk of sharing profile settings and related data.',
-    WORKSPACE_LAUNCHER_STALE: 'This launcher tab was replaced. Retry or close it.',
-    TUI_COMMAND_INVALID: 'The launch command is invalid. Check quotes, escapes, line breaks, and length.',
-    TAB_APPEARANCE_UNAVAILABLE: 'This tab has no stable identity, so its display cannot be customized.',
-    TAB_APPEARANCE_INVALID: 'The tab name or color is invalid.',
-    TAB_APPEARANCE_UNSAVED: 'The customization could not be saved.',
-    TAB_NOT_READY: 'The tab is not ready yet.',
-    TAB_UNSUPPORTED: 'The Guest in this tab does not support this action.',
-    TAB_RESTART_UNSUPPORTED: 'This tab has no restartable Web Host.',
-    TAB_RESTART_INVALID_MODE: 'The restart mode is not recognized.',
-    HOST_RESTART_UNAVAILABLE: 'This tab cannot restart its Host: the Guest is missing or the Host is unreachable.',
-    HOST_RESTART_SUPERVISED: 'This Host is managed by a supervisor; restart it from the manager page.',
-    HOST_RESTART_DISABLED: 'Restart is disabled for this profile.',
-    HOST_RESTART_BUSY: 'The Host has running work; choose "Restart when idle".',
-    HOST_RESTART_COOLDOWN: 'The Host restarted just now; try again in a few seconds.',
-    HOST_RESTART_INSTALLING: 'The Host is installing plugins; try again when it finishes.',
-    HOST_RESTART_IN_PROGRESS: 'A restart is already running in this tab.',
-  };
-  const errorMessagesZh = {
-    TUI_PROFILE_CONFLICT: '该 profile 同时声明了 DSH TUI 和 Pi TUI，请只保留一种终端实现。',
-    PROFILE_HOST_CONFLICT: '该 profile 已有其它运行中的 Host，请先关闭或复用现有实例。',
-    TUI_NOT_INSTALLED: '尚未安装所选 TUI，请先安装后再打开工作区。',
-    VERSION_MISMATCH: 'CLI 或 TUI 版本不符合当前配置或已验证范围，请检查安装与版本要求。',
-    TUI_CONFIRM_REQUIRED: '打开 TUI 前，请确认将启动独立实例，并了解共享 profile 设置与相关数据的风险。',
-    WORKSPACE_LAUNCHER_STALE: '该 launcher 页签已被替换，请重试或关闭。',
-    TUI_COMMAND_INVALID: '启动命令无效，请检查引号、转义、换行和长度。',
-    TAB_APPEARANCE_UNAVAILABLE: '该页签没有可保存的稳定身份，无法自定义显示。',
-    TAB_APPEARANCE_INVALID: '页签名称或颜色无效。',
-    TAB_APPEARANCE_UNSAVED: '自定义显示未能保存。',
-    TAB_NOT_READY: '该页签还没有就绪。',
-    TAB_UNSUPPORTED: '该页签的 Guest 不支持这个操作。',
-    TAB_RESTART_UNSUPPORTED: '该页签背后没有可重启的 Web Host。',
-    TAB_RESTART_INVALID_MODE: '重启方式无效。',
-    HOST_RESTART_UNAVAILABLE: '该页签无法重启 Host：Guest 未加载或 Host 不可达。',
-    HOST_RESTART_SUPERVISED: '该 Host 由 supervisor 管理，请在管理页重启。',
-    HOST_RESTART_DISABLED: '此 profile 关闭了重启。',
-    HOST_RESTART_BUSY: 'Host 还有运行中的任务，请选择「等空闲后重启」。',
-    HOST_RESTART_COOLDOWN: '刚重启过，请稍等几秒。',
-    HOST_RESTART_INSTALLING: 'Host 正在安装插件，请等安装结束后再试。',
-    HOST_RESTART_IN_PROGRESS: '该页签已经在重启。',
-  };
-  function friendlyError(code) {
-    const safe = safeCode(code);
-    const messages = english ? errorMessagesEn : errorMessagesZh;
-    return messages[safe] ? `${messages[safe]} [${safe}]` : safe;
-  }
-  function safeCode(value) {
-    let code;
-    try { code = typeof value === 'string' ? value : value?.code; } catch {}
-    return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'WORKSPACE_ACTION_FAILED';
-  }
-  function domId(kind, id) { return `wsh-${kind}-${encodeURIComponent(id)}`; }
+  const fallbackTabSnapshot = Object.freeze({ activeId: 'local', tabs: [localTab] }); const fallbackInfoSnapshot = Object.freeze({ phase: 'ready', profiles: [], runtimes: [] });
+  const fallbackAppearanceSnapshot = Object.freeze({ revision: 0 }); const storeOf = (getSnapshot) => Object.freeze({ getSnapshot, subscribe: () => () => {} });
+  const fallbackTabs = storeOf(() => fallbackTabSnapshot); const fallbackInfo = storeOf(() => fallbackInfoSnapshot); const EMPTY_CONNECTIONS = Object.freeze([]);
+  const fallbackConnections = storeOf(() => EMPTY_CONNECTIONS); const fallbackWorkspaceSelection = storeOf(() => null); const fallbackAppearance = storeOf(() => fallbackAppearanceSnapshot);
+  const fallbackExtension = storeOf(() => null); const EMPTY_COLORS = Object.freeze([]); const copy = { newWorkspace: '新建工作区', close: '关闭页签', retry: '重试', opening: '正在打开', failed: '打开失败',
+    local: '本地', workspaceError: '工作区操作失败', settings: '工作区', }; const activeLocale = ctx.locale?.getSnapshot?.().active || document.documentElement.lang || 'zh';
+  const english = !String(activeLocale).toLowerCase().startsWith('zh'); const tabMenuCopy = english ? { restartWait: 'Restart when idle', restartNow: 'Restart now', label: 'Tab menu', } : {
+    restartWait: '等空闲后重启', restartNow: '立即重启', label: '页签菜单', }; const tabEditorCopy = english ? { title: 'Customize tab', original: 'Original name', name: 'Display name',
+    hint: 'Leave the name empty and choose no marker to restore the default.', separator: ': ', marker: 'Color marker', none: 'None', cancel: 'Cancel', save: 'Save',
+    colors: { blue: 'Blue', green: 'Green', amber: 'Amber', red: 'Red', gray: 'Gray' }, } : { title: '自定义页签', original: '原名称', name: '显示名称', hint: '名称留空并选择“无”即可恢复默认。', separator: '：',
+    marker: '彩色标记', none: '无', cancel: '取消', save: '保存', colors: { blue: '蓝', green: '绿', amber: '橙', red: '红', gray: '灰' }, }; const errorMessages = {
+    TUI_PROFILE_CONFLICT: ['This profile declares both DSH TUI and Pi TUI. Keep only one TUI provider.', '该 profile 同时声明了 DSH TUI 和 Pi TUI，请只保留一种终端实现。'],
+    PROFILE_HOST_CONFLICT: ['This profile already has another running Host. Close or reuse that Host first.', '该 profile 已有其它运行中的 Host，请先关闭或复用现有实例。'],
+    TUI_NOT_INSTALLED: ['The selected TUI is not installed. Install it before opening the workspace.', '尚未安装所选 TUI，请先安装后再打开工作区。'],
+    VERSION_MISMATCH: ['The CLI or TUI version does not satisfy the configured or verified requirements. Check the installation and version requirements.', 'CLI 或 TUI 版本不符合当前配置或已验证范围，请检查安装与版本要求。'],
+    TUI_CONFIRM_REQUIRED: ['Before opening a TUI, confirm the independent instance and the risk of sharing profile settings and related data.', '打开 TUI 前，请确认将启动独立实例，并了解共享 profile 设置与相关数据的风险。'],
+    WORKSPACE_LAUNCHER_STALE: ['This launcher tab was replaced. Retry or close it.', '该 launcher 页签已被替换，请重试或关闭。'],
+    TUI_COMMAND_INVALID: ['The launch command is invalid. Check quotes, escapes, line breaks, and length.', '启动命令无效，请检查引号、转义、换行和长度。'],
+    TAB_APPEARANCE_UNAVAILABLE: ['This tab has no stable identity, so its display cannot be customized.', '该页签没有可保存的稳定身份，无法自定义显示。'],
+    TAB_APPEARANCE_INVALID: ['The tab name or color is invalid.', '页签名称或颜色无效。'], TAB_APPEARANCE_UNSAVED: ['The customization could not be saved.', '自定义显示未能保存。'],
+    TAB_NOT_READY: ['The tab is not ready yet.', '该页签还没有就绪。'], TAB_UNSUPPORTED: ['The Guest in this tab does not support this action.', '该页签的 Guest 不支持这个操作。'],
+    TAB_RESTART_UNSUPPORTED: ['This tab has no restartable Web Host.', '该页签背后没有可重启的 Web Host。'], TAB_RESTART_INVALID_MODE: ['The restart mode is not recognized.', '重启方式无效。'],
+    HOST_RESTART_UNAVAILABLE: ['This tab cannot restart its Host: the Guest is missing or the Host is unreachable.', '该页签无法重启 Host：Guest 未加载或 Host 不可达。'],
+    HOST_RESTART_SUPERVISED: ['This Host is managed by a supervisor; restart it from the manager page.', '该 Host 由 supervisor 管理，请在管理页重启。'],
+    HOST_RESTART_DISABLED: ['Restart is disabled for this profile.', '此 profile 关闭了重启。'],
+    HOST_RESTART_BUSY: ['The Host has running work; choose "Restart when idle".', 'Host 还有运行中的任务，请选择「等空闲后重启」。'],
+    HOST_RESTART_COOLDOWN: ['The Host restarted just now; try again in a few seconds.', '刚重启过，请稍等几秒。'],
+    HOST_RESTART_INSTALLING: ['The Host is installing plugins; try again when it finishes.', 'Host 正在安装插件，请等安装结束后再试。'],
+    HOST_RESTART_IN_PROGRESS: ['A restart is already running in this tab.', '该页签已经在重启。'], }; function friendlyError(code) { const safe = safeCode(code); const pair = errorMessages[safe];
+    return pair ? `${pair[english ? 0 : 1]} [${safe}]` : safe; } function safeCode(value) { let code; try { code = typeof value === 'string' ? value : value?.code; } catch {}
+    return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'WORKSPACE_ACTION_FAILED'; } function domId(kind, id) { return `wsh-${kind}-${encodeURIComponent(id)}`; }
 
-  const Panel = React.memo(function Panel({ renderSlot, usePanelInfo }) {
-    const panel = usePanelInfo((state) => state.activePanelId);
-    return renderSlot('main', {}, { entryKey: panel ?? 'conversation' });
-  });
-  function Title({ usePanelInfo, useSessions, activeTab, appearance }) {
-    const panel = usePanelInfo((state) => state.activePanelId);
-    const title = useSessions((state) => Object.values(state.byId).find((s) => (s.retainedBy?.mainView ?? 0) > 0)?.title);
-    const activeTitle = appearance?.name || activeTab?.title;
-    React.useEffect(() => {
+  const Panel = React.memo(function Panel({ renderSlot, usePanelInfo }) { const panel = usePanelInfo((state) => state.activePanelId);
+    return renderSlot('main', {}, { entryKey: panel ?? 'conversation' }); }); function Title({ usePanelInfo, useSessions, activeTab, appearance }) {
+    const panel = usePanelInfo((state) => state.activePanelId); const title = useSessions((state) => Object.values(state.byId).find((s) => (s.retainedBy?.mainView ?? 0) > 0)?.title);
+    const activeTitle = appearance?.name || activeTab?.title; React.useEffect(() => {
       document.title = activeTab && activeTab.id !== 'local' && activeTitle ? `${activeTitle} — DeepSeek Harness` : !panel && title ? title + ' — DeepSeek Harness' : 'DeepSeek Harness';
-      return () => { document.title = 'DeepSeek Harness'; };
-    }, [panel, title, activeTab, activeTitle]);
-    return null;
-  }
-  function Resize({ side, width, actions, onDragging, offset = 0 }) {
+      return () => { document.title = 'DeepSeek Harness'; }; }, [panel, title, activeTab, activeTitle]); return null; } function Resize({ side, width, actions, onDragging, offset = 0 }) {
     const write = side === 'sidebar' ? actions.setSidebar : actions.setRightbar;
-    const drag = React.useMemo(() => createPointerResize({ request, cancel, write, end: () => onDragging(false) }), [write, onDragging]);
-    React.useEffect(() => () => drag.dispose(), [drag]);
+    const drag = React.useMemo(() => createPointerResize({ request, cancel, write, end: () => onDragging(false) }), [write, onDragging]); React.useEffect(() => () => drag.dispose(), [drag]);
     return h('div', { className: 'wsh-resize', role: 'separator', tabIndex: 0,
       'data-side': side, style: side === 'rightbar' ? { left: offset } : undefined, 'aria-orientation': 'vertical', 'aria-label': t(side + 'Resize'),
       'aria-valuenow': Math.round(width), 'aria-valuemin': side === 'sidebar' ? 264 : 300, 'aria-valuemax': side === 'sidebar' ? 420 : undefined,
       onPointerDown: (event) => { if (drag.start(event, width, side === 'sidebar' ? 1 : -1)) onDragging(true); },
-      onPointerMove: drag.move, onPointerUp: drag.finish, onPointerCancel: drag.cancel, onLostPointerCapture: drag.cancel,
-      onKeyDown: (event) => {
-        if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
-        event.preventDefault(); event.stopPropagation();
-        write(width + (event.key === 'ArrowRight' ? 16 : -16) * (side === 'sidebar' ? 1 : -1));
-      },
-    });
-  }
+      onPointerMove: drag.move, onPointerUp: drag.finish, onPointerCancel: drag.cancel, onLostPointerCapture: drag.cancel, onKeyDown: (event) => {
+        if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return; event.preventDefault(); event.stopPropagation();
+        write(width + (event.key === 'ArrowRight' ? 16 : -16) * (side === 'sidebar' ? 1 : -1)); }, }); }
 
   // Minimal accessible strip used only when the Chrome tab module is unavailable
   // (isolated tests and degraded startup). Production always injects the real one.
-  function FallbackStrip({ tabs, activeId, onSelect, onClose, onAdd, onMove, getAppearance }) {
-    const displayTitle = (tab) => {
-      let appearance = null;
+  function FallbackStrip({ tabs, activeId, onSelect, onClose, onAdd, onMove, getAppearance }) { const displayTitle = (tab) => { let appearance = null;
       try { appearance = typeof getAppearance === 'function' ? getAppearance(tab) : null; } catch { /* Fall back to the stored title. */ }
-      return appearance && typeof appearance.name === 'string' && appearance.name ? appearance.name : tab.title;
-    };
+      return appearance && typeof appearance.name === 'string' && appearance.name ? appearance.name : tab.title; };
     return h('div', { className: 'wsh-tabstrip', role: 'tablist', 'aria-label': copy.settings, 'data-fallback-strip': '' },
       tabs.map((tab, index) => h('div', { key: tab.id, className: 'wsh-tab', 'data-active': tab.id === activeId || undefined },
         h('button', { type: 'button', role: 'tab', id: domId('tab', tab.id), className: 'wsh-tab-button',
-          'aria-selected': tab.id === activeId, 'aria-controls': domId('panel', tab.id), onClick: () => onSelect(tab.id),
-          onKeyDown: (event) => {
-            if (!onMove || !['Alt+ArrowLeft', 'Alt+ArrowRight'].includes((event.altKey ? 'Alt+' : '') + event.key)) return;
-            event.preventDefault();
-            onMove(tab.id, Math.max(0, Math.min(tabs.length - 1, index + (event.key === 'ArrowLeft' ? -1 : 1))));
-          } }, displayTitle(tab)),
+          'aria-selected': tab.id === activeId, 'aria-controls': domId('panel', tab.id), onClick: () => onSelect(tab.id), onKeyDown: (event) => {
+            if (!onMove || !['Alt+ArrowLeft', 'Alt+ArrowRight'].includes((event.altKey ? 'Alt+' : '') + event.key)) return; event.preventDefault();
+            onMove(tab.id, Math.max(0, Math.min(tabs.length - 1, index + (event.key === 'ArrowLeft' ? -1 : 1)))); } }, displayTitle(tab)),
         tab.closable ? h('button', { type: 'button', className: 'wsh-tab-close', 'aria-label': `${copy.close} ${displayTitle(tab)}`, onClick: () => onClose(tab.id) }, '×') : null)),
-      h('button', { type: 'button', className: 'wsh-button', 'aria-label': copy.newWorkspace, onClick: onAdd }, '+'));
-  }
+      h('button', { type: 'button', className: 'wsh-button', 'aria-label': copy.newWorkspace, onClick: onAdd }, '+')); }
 
-  function installPortalFence(frame) {
-    if (!frame || !document.body || typeof window.MutationObserver !== 'function') return () => {};
-    const records = [];
-    const observers = [];
-    let disposed = false;
-    const hold = (node) => {
-      if (!node || ['STYLE', 'SCRIPT', 'LINK'].includes(node.tagName) || node[fenceKey] || !node.style) return;
-      const token = {};
-      const record = {
-        node, token, display: node.style.getPropertyValue('display'), priority: node.style.getPropertyPriority('display'),
-        inert: node.inert === true, aria: node.getAttribute('aria-hidden'), hadAria: node.hasAttribute('aria-hidden'),
-      };
-      node[fenceKey] = token;
-      node.style.setProperty('display', 'none', 'important'); node.inert = true; node.setAttribute('aria-hidden', 'true');
-      records.push(record);
-    };
-    const scan = (parent, branch) => { for (const node of [...(parent.children ?? [])]) if (node !== branch) hold(node); };
-    let branch = frame;
-    let parent = frame.parentElement;
-    while (parent && parent !== document.documentElement) {
-      scan(parent, branch);
-      if (typeof window.MutationObserver === 'function') {
-        const observedParent = parent;
-        const observedBranch = branch;
-        const observer = new window.MutationObserver(() => scan(observedParent, observedBranch));
-        observer.observe(observedParent, { childList: true }); observers.push(observer);
-      }
-      branch = parent; parent = parent.parentElement;
-    }
-    return () => {
-      if (disposed) return;
-      disposed = true;
-      for (const observer of observers) observer.disconnect();
-      for (const record of records.reverse()) {
-        const { node, token } = record;
-        if (node[fenceKey] !== token) continue;
-        delete node[fenceKey];
+  function installPortalFence(frame) { if (!frame || !document.body || typeof window.MutationObserver !== 'function') return () => {}; const records = []; const observers = [];
+    let disposed = false; const hold = (node) => { if (!node || ['STYLE', 'SCRIPT', 'LINK'].includes(node.tagName) || node[fenceKey] || !node.style) return; const token = {};
+      const record = { node, token, display: node.style.getPropertyValue('display'), priority: node.style.getPropertyPriority('display'),
+        inert: node.inert === true, aria: node.getAttribute('aria-hidden'), hadAria: node.hasAttribute('aria-hidden'), }; node[fenceKey] = token;
+      node.style.setProperty('display', 'none', 'important'); node.inert = true; node.setAttribute('aria-hidden', 'true'); records.push(record); };
+    const scan = (parent, branch) => { for (const node of [...(parent.children ?? [])]) if (node !== branch) hold(node); }; let branch = frame; let parent = frame.parentElement;
+    while (parent && parent !== document.documentElement) { scan(parent, branch); const observedParent = parent; const observedBranch = branch;
+      const observer = new window.MutationObserver(() => scan(observedParent, observedBranch)); observer.observe(observedParent, { childList: true }); observers.push(observer);
+      branch = parent; parent = parent.parentElement; } return () => { if (disposed) return; disposed = true; for (const observer of observers) observer.disconnect();
+      for (const record of records.reverse()) { const { node, token } = record; if (node[fenceKey] !== token) continue; delete node[fenceKey];
         if (node.style.getPropertyValue('display') === 'none' && node.style.getPropertyPriority('display') === 'important') {
-          if (record.display) node.style.setProperty('display', record.display, record.priority);
-          else node.style.removeProperty('display');
-        }
-        if (node.inert === true) node.inert = record.inert;
-        if (node.getAttribute('aria-hidden') === 'true') {
-          if (record.hadAria) node.setAttribute('aria-hidden', record.aria);
-          else node.removeAttribute('aria-hidden');
-        }
-      }
-    };
-  }
-
-  function LauncherSurface({ tab, workspace, workspaceInfo, connections, extension, localDefaultCwd, onClose, onError, onModalChange }) {
-    if (Launcher && workspace) {
-      return h(Launcher, {
-        tabId: tab.id, workspace, info: workspaceInfo, connections, localCwd: localDefaultCwd,
-        ssh: extension?.SshLauncher ?? null,
-        onClose: () => onClose(tab), onError, onModalChange,
-      });
-    }
-    return h('div', { className: 'wsh-launcher wsh-launcher-empty', role: 'tabpanel', 'data-launcher': 'unavailable' },
-      h('h1', { className: 'wsh-launcher-title' }, copy.newWorkspace),
-      h('p', { className: 'wsh-muted' }, english ? 'The launcher component is unavailable.' : '启动器组件不可用。'));
-  }
+          if (record.display) node.style.setProperty('display', record.display, record.priority); else node.style.removeProperty('display'); }
+        if (node.inert === true) node.inert = record.inert; if (node.getAttribute('aria-hidden') === 'true') { if (record.hadAria) node.setAttribute('aria-hidden', record.aria);
+          else node.removeAttribute('aria-hidden'); } } }; }
 
   function Surface({ tab, active, modal, tabs, workspace, workspaceInfo, connections, extension, localDefaultCwd, onError, onRetry, onClose, onModalChange }) {
-    const container = React.useRef(null);
-    const launcher = tab.kind === 'launcher';
-    const suspendedSsh = tab.error?.code === 'SSH_COMPONENT_DISABLED';
-    const statusText = suspendedSsh
-      ? extension
-        ? (english ? 'SSH component is enabled. Retry to reconnect this tab.' : 'SSH 组件已启用，请重试连接此页签。')
-        : (english ? 'SSH component is disabled' : 'SSH 组件已停用')
+    const container = React.useRef(null); const launcher = tab.kind === 'launcher'; const suspendedSsh = tab.error?.code === 'SSH_COMPONENT_DISABLED'; const statusText = suspendedSsh
+      ? extension ? (english ? 'SSH component is enabled. Retry to reconnect this tab.' : 'SSH 组件已启用，请重试连接此页签。') : (english ? 'SSH component is disabled' : 'SSH 组件已停用')
       : tab.phase === 'error' ? `${copy.failed}: ${friendlyError(tab.error?.code ?? 'TAB_FAILED')}` : copy.opening;
     // A stable per-tab setter keeps the launcher's modal effect from re-running on
     // every frame render (which would otherwise loop through setState).
-    const setModal = React.useCallback((open) => onModalChange?.(tab.id, Boolean(open)), [onModalChange, tab.id]);
-    React.useLayoutEffect(() => {
-      let detach;
-      try { detach = tabs.mount(tab.id, container.current); }
-      catch (error) { onError(safeCode(error)); }
-      return () => {
-        try { Promise.resolve(detach?.()).catch((error) => onError(safeCode(error))); }
-        catch (error) { onError(safeCode(error)); }
-      };
-    }, [tabs, tab.id, tab.identity]);
-    return h('section', {
+    const setModal = React.useCallback((open) => onModalChange?.(tab.id, Boolean(open)), [onModalChange, tab.id]); React.useLayoutEffect(() => { let detach;
+      try { detach = tabs.mount(tab.id, container.current); } catch (error) { onError(safeCode(error)); } return () => {
+        try { Promise.resolve(detach?.()).catch((error) => onError(safeCode(error))); } catch (error) { onError(safeCode(error)); } }; }, [tabs, tab.id, tab.identity]); return h('section', {
       className: 'wsh-workspace-surface', role: 'tabpanel', id: domId('panel', tab.id), 'aria-labelledby': domId('tab', tab.id),
-      'aria-hidden': !active || modal, inert: !active || modal, 'data-active': active || undefined, 'data-tab-id': tab.id,
-      'data-kind': tab.kind, 'data-phase': tab.phase,
-    },
-      h('div', { className: 'wsh-workspace-viewport', ref: container, 'data-workspace-viewport': tab.id }),
-      launcher ? h(LauncherSurface, { tab, workspace, workspaceInfo, connections, extension, localDefaultCwd, onClose, onError, onModalChange: setModal }) : null,
-      !launcher && tab.phase !== 'ready' ? h('div', { className: 'wsh-surface-status' },
-        h('span', { role: 'status' }, statusText),
+      'aria-hidden': !active || modal, inert: !active || modal, 'data-active': active || undefined, 'data-tab-id': tab.id, 'data-kind': tab.kind, 'data-phase': tab.phase, },
+      h('div', { className: 'wsh-workspace-viewport', ref: container, 'data-workspace-viewport': tab.id }), launcher && (Launcher && workspace ? h(Launcher, {
+          tabId: tab.id, workspace, info: workspaceInfo, connections, localCwd: localDefaultCwd, ssh: extension?.SshLauncher ?? null,
+          onClose: () => onClose(tab), onError, onModalChange: setModal, }) : h('div', { className: 'wsh-launcher wsh-launcher-empty', role: 'tabpanel', 'data-launcher': 'unavailable' },
+          h('h1', { className: 'wsh-launcher-title' }, copy.newWorkspace), h('p', { className: 'wsh-muted' }, english ? 'The launcher component is unavailable.' : '启动器组件不可用。'))) || null,
+      !launcher && tab.phase !== 'ready' ? h('div', { className: 'wsh-surface-status' }, h('span', { role: 'status' }, statusText),
         tab.phase === 'error' ? h('div', { className: 'wsh-sheet-actions' },
           h('button', { type: 'button', className: 'wsh-button', disabled: suspendedSsh && !extension, onClick: () => onRetry(tab) }, copy.retry),
-          h('button', { type: 'button', className: 'wsh-button', onClick: () => onClose(tab) }, copy.close)) : null) : null);
-  }
+          h('button', { type: 'button', className: 'wsh-button', onClick: () => onClose(tab) }, copy.close)) : null) : null); }
 
-  function TabAppearanceDialog({ tab, initial, colors, busy, error, onCancel, onSave }) {
-    const [name, setName] = React.useState(typeof initial?.name === 'string' ? initial.name : '');
-    const [color, setColor] = React.useState(typeof initial?.color === 'string' ? initial.color : '');
-    const input = React.useRef(null);
-    const section = React.useRef(null);
-    React.useEffect(() => {
-      try { input.current?.focus?.({ preventScroll: true }); } catch { /* Focus entry is best effort. */ }
-    }, []);
-    const submit = (event) => {
-      event?.preventDefault?.();
-      if (busy) return;
-      onSave({ name: name.trim(), color: color || null });
-    };
-    const onKeyDown = (event) => {
-      event.stopPropagation?.();
-      if (event.key === 'Escape') {
-        event.preventDefault?.();
-        if (!busy) onCancel();
-        return;
-      }
-      if (event.key !== 'Tab') return;
-      const items = [...(section.current?.querySelectorAll?.('button:not([disabled]),input:not([disabled])') ?? [])];
-      if (!items.length) return;
-      const active = document?.activeElement;
-      const index = items.indexOf(active);
-      const next = event.shiftKey
-        ? (index <= 0 ? items.length - 1 : index - 1)
-        : (index === items.length - 1 || index < 0 ? 0 : index + 1);
+  function TabAppearanceDialog({ tab, initial, colors, busy, error, onCancel, onSave }) { const [name, setName] = React.useState(typeof initial?.name === 'string' ? initial.name : '');
+    const [color, setColor] = React.useState(typeof initial?.color === 'string' ? initial.color : ''); const input = React.useRef(null); const section = React.useRef(null);
+    React.useEffect(() => { try { input.current?.focus?.({ preventScroll: true }); } catch { /* Focus entry is best effort. */ } }, []); const submit = (event) => {
+      event?.preventDefault?.(); if (busy) return; onSave({ name: name.trim(), color: color || null }); }; const onKeyDown = (event) => { event.stopPropagation?.();
+      if (event.key === 'Escape') { event.preventDefault?.(); if (!busy) onCancel(); return; } if (event.key !== 'Tab') return;
+      const items = [...(section.current?.querySelectorAll?.('button:not([disabled]),input:not([disabled])') ?? [])]; if (!items.length) return;
+      const index = items.indexOf(document?.activeElement);
+      const next = event.shiftKey ? (index <= 0 ? items.length - 1 : index - 1) : (index === items.length - 1 || index < 0 ? 0 : index + 1);
       event.preventDefault?.();
-      items[next]?.focus?.({ preventScroll: true });
-    };
-    const options = [['', 'none', tabEditorCopy.none], ...colors.map((id) => [id, id, tabEditorCopy.colors[id] ?? id])];
-    return h('div', { className: 'wsh-sheet-backdrop', 'data-tab-editor-backdrop': '' },
-      h('form', {
+      items[next]?.focus?.({ preventScroll: true }); }; const options = [['', 'none', tabEditorCopy.none], ...colors.map((id) => [id, id, tabEditorCopy.colors[id] ?? id])];
+    const control = (props, children) => h('button', { type: 'button', className: 'wsh-button', disabled: busy, ...props }, children);
+    return h('div', { className: 'wsh-sheet-backdrop', 'data-tab-editor-backdrop': '' }, h('form', {
         ref: section, className: 'wsh-sheet wsh-tab-editor', role: 'dialog', 'aria-modal': 'true',
-        'aria-labelledby': 'wsh-tab-editor-title', 'data-tab-editor': String(tab.id), onSubmit: submit, onKeyDown,
-      },
+        'aria-labelledby': 'wsh-tab-editor-title', 'data-tab-editor': String(tab.id), onSubmit: submit, onKeyDown, },
       h('div', { className: 'wsh-sheet-title' }, h('strong', { id: 'wsh-tab-editor-title' }, tabEditorCopy.title)),
-      h('p', { className: 'wsh-muted' }, `${tabEditorCopy.original}${tabEditorCopy.separator}${tab.title ?? ''}`),
-      h('label', { className: 'wsh-field' }, tabEditorCopy.name,
-        h('input', {
-          ref: input, type: 'text', value: name, maxLength: 64, placeholder: tab.title ?? '', disabled: busy,
-          'data-tab-name': '', onChange: (event) => setName(event.target.value),
-        })),
-      h('p', { className: 'wsh-muted' }, tabEditorCopy.hint),
-      h('div', { className: 'wsh-tab-colors', role: 'radiogroup', 'aria-label': tabEditorCopy.marker },
-        options.map(([value, token, label]) => h('button', {
-          key: token, type: 'button', role: 'radio', className: 'wsh-swatch',
-          'aria-checked': (color || '') === value ? 'true' : 'false', 'aria-label': label, title: label,
-          'data-tab-color': token, disabled: busy, onClick: () => setColor(value),
-        }, value ? null : tabEditorCopy.none))),
-      error ? h('p', { className: 'wsh-warning', role: 'alert' }, friendlyError(error)) : null,
-      h('div', { className: 'wsh-sheet-actions' },
-        h('button', { type: 'button', className: 'wsh-button', disabled: busy, onClick: onCancel, 'data-tab-cancel': '' }, tabEditorCopy.cancel),
-        h('button', { type: 'submit', className: 'wsh-button wsh-primary', disabled: busy, 'data-tab-save': '' }, tabEditorCopy.save))));
-  }
+      h('p', { className: 'wsh-muted' }, `${tabEditorCopy.original}${tabEditorCopy.separator}${tab.title ?? ''}`), h('label', { className: 'wsh-field' }, tabEditorCopy.name, h('input', {
+          ref: input, type: 'text', value: name, maxLength: 64, placeholder: tab.title ?? '', disabled: busy, 'data-tab-name': '', onChange: (event) => setName(event.target.value), })),
+      h('p', { className: 'wsh-muted' }, tabEditorCopy.hint), h('div', { className: 'wsh-tab-colors', role: 'radiogroup', 'aria-label': tabEditorCopy.marker },
+        options.map(([value, token, label]) => control({ key: token, role: 'radio', className: 'wsh-swatch', 'aria-checked': (color || '') === value ? 'true' : 'false',
+          'aria-label': label, title: label, 'data-tab-color': token, onClick: () => setColor(value), }, value ? null : tabEditorCopy.none))),
+      error ? h('p', { className: 'wsh-warning', role: 'alert' }, friendlyError(error)) : null, h('div', { className: 'wsh-sheet-actions' },
+        control({ onClick: onCancel, 'data-tab-cancel': '' }, tabEditorCopy.cancel),
+        control({ type: 'submit', className: 'wsh-button wsh-primary', 'data-tab-save': '' }, tabEditorCopy.save)))); }
 
-  function Frame(props) {
-    const { useStore, useSessions, usePanelInfo, renderSlot, actions } = props;
-    const workspace = deps.workspace;
-    const tabStore = workspace?.tabs ?? fallbackTabs;
-    const infoStore = workspace?.info ?? fallbackInfo;
-    const connectionStore = workspace?.connections ?? fallbackConnections;
-    const extensionStore = workspace?.sshExtension ?? { subscribe: fallbackConnections.subscribe, getSnapshot: () => null };
-    const extension = React.useSyncExternalStore(extensionStore.subscribe, extensionStore.getSnapshot);
-    const sessionExtensionStore = workspace?.sessionNavigationExtension ?? { subscribe: fallbackConnections.subscribe, getSnapshot: () => null };
-    const sessionExtension = React.useSyncExternalStore(sessionExtensionStore.subscribe, sessionExtensionStore.getSnapshot);
-    const tabState = React.useSyncExternalStore(tabStore.subscribe, tabStore.getSnapshot);
-    const workspaceInfo = React.useSyncExternalStore(infoStore.subscribe, infoStore.getSnapshot);
-    const connections = React.useSyncExternalStore(connectionStore.subscribe, connectionStore.getSnapshot);
-    const appearanceStore = workspace?.appearance ?? fallbackAppearance;
-    React.useSyncExternalStore(appearanceStore.subscribe, appearanceStore.getSnapshot);
-    const appearanceColors = Array.isArray(workspace?.appearanceColors) ? workspace.appearanceColors : EMPTY_COLORS;
-    const appearanceOf = React.useCallback((tab) => {
-      try { return workspace?.getTabAppearance?.(tab) ?? null; } catch { return null; }
-    }, [workspace]);
-    const canEditTab = React.useCallback((tab) => {
-      try { return workspace?.canCustomizeTab?.(tab) === true; } catch { return false; }
-    }, [workspace]);
-    const tabs = tabState.tabs;
-    const activeId = tabState.activeId ?? 'local';
-    const activeTab = tabs.find((tab) => tab.id === activeId) ?? localTab;
-    const activeAppearance = appearanceOf(activeTab);
-    const localActive = activeId === 'local';
-    const selectionStore = deps.workspaceSelection ?? fallbackWorkspaceSelection;
-    const selectedWorkspaceCwd = React.useSyncExternalStore(selectionStore.subscribe, selectionStore.getSnapshot);
-    const mainSessionCount = useSessions((state) => Object.values(state.byId ?? {}).filter((row) => (row.retainedBy?.mainView ?? 0) > 0).length);
-    const sessionCwd = useSessions((state) => {
-      const rows = Object.values(state.byId ?? {}).filter((row) => (row.retainedBy?.mainView ?? 0) > 0);
-      if (rows.length !== 1) return null;
-      const value = rows[0].projectionValues?.workingDirectory;
-      return typeof value === 'string' && value.trim() ? value : null;
-    });
-    const localDefaultCwd = mainSessionCount === 0 ? selectedWorkspaceCwd : sessionCwd;
-    const info = useStore((state) => state.layoutInfo);
-    const root = React.useRef(null);
-    const actionsRef = React.useRef(actions);
-    actionsRef.current = actions;
-    const [dragging, setDragging] = React.useState(false);
-    const [animating, setAnimating] = React.useState(false);
-    const [modals, setModals] = React.useState({});
-    const [busy, setBusy] = React.useState('');
-    const [errorCode, setErrorCode] = React.useState(null);
-    const [editingTabId, setEditingTabId] = React.useState(null);
-    const focusRequest = React.useRef(null);
-    const localFocus = React.useRef(null);
+  function Frame(props) { const { useStore, useSessions, usePanelInfo, renderSlot, actions } = props; const workspace = deps.workspace; const tabStore = workspace?.tabs ?? fallbackTabs;
+    const infoStore = workspace?.info ?? fallbackInfo; const connectionStore = workspace?.connections ?? fallbackConnections;
+    const useValue = (store) => React.useSyncExternalStore(store.subscribe, store.getSnapshot); const extension = useValue(workspace?.sshExtension ?? fallbackExtension);
+    const sessionExtension = useValue(workspace?.sessionNavigationExtension ?? fallbackExtension); const tabState = useValue(tabStore); const workspaceInfo = useValue(infoStore);
+    const connections = useValue(connectionStore); const appearanceStore = workspace?.appearance ?? fallbackAppearance; useValue(appearanceStore);
+    const appearanceColors = Array.isArray(workspace?.appearanceColors) ? workspace.appearanceColors : EMPTY_COLORS; const appearanceOf = React.useCallback((tab) => {
+      try { return workspace?.getTabAppearance?.(tab) ?? null; } catch { return null; } }, [workspace]); const canEditTab = React.useCallback((tab) => {
+      try { return workspace?.canCustomizeTab?.(tab) === true; } catch { return false; } }, [workspace]); const tabs = tabState.tabs; const activeId = tabState.activeId ?? 'local';
+    const activeTab = tabs.find((tab) => tab.id === activeId) ?? localTab; const activeAppearance = appearanceOf(activeTab); const localActive = activeId === 'local';
+    const selectionStore = deps.workspaceSelection ?? fallbackWorkspaceSelection; const selectedWorkspaceCwd = useValue(selectionStore);
+    const mainSessionCount = useSessions((state) => Object.values(state.byId ?? {}).filter((row) => (row.retainedBy?.mainView ?? 0) > 0).length); const sessionCwd = useSessions((state) => {
+      const rows = Object.values(state.byId ?? {}).filter((row) => (row.retainedBy?.mainView ?? 0) > 0); if (rows.length !== 1) return null;
+      const value = rows[0].projectionValues?.workingDirectory; return typeof value === 'string' && value.trim() ? value : null; });
+    const localDefaultCwd = mainSessionCount === 0 ? selectedWorkspaceCwd : sessionCwd; const info = useStore((state) => state.layoutInfo); const root = React.useRef(null);
+    const actionsRef = React.useRef(actions); actionsRef.current = actions; const [dragging, setDragging] = React.useState(false); const [animating, setAnimating] = React.useState(false);
+    const [modals, setModals] = React.useState({}); const [busy, setBusy] = React.useState(''); const [errorCode, setErrorCode] = React.useState(null);
+    const [editingTabId, setEditingTabId] = React.useState(null); const fail = (error) => setErrorCode(safeCode(error)); const settle = (action) => {
+      try { Promise.resolve(action()).catch(fail); } catch (error) { fail(error); } }; const focusRequest = React.useRef(null); const localFocus = React.useRef(null);
     // A Surface may hold an Electron <webview>. Reordering the strip must not move that
     // node in the DOM, so every remote Surface keeps its creation slot for this mount.
-    const surfaceSlots = React.useRef({ next: 0, slots: new Map() });
-    const editingTab = editingTabId ? tabs.find((tab) => tab.id === editingTabId) ?? null : null;
+    const surfaceSlots = React.useRef({ next: 0, slots: new Map() }); const editingTab = editingTabId ? tabs.find((tab) => tab.id === editingTabId) ?? null : null;
     const overlayOpen = Object.keys(modals).some((key) => modals[key]) || editingTab !== null;
-    const native = document.documentElement.dataset.platform === 'darwin' || document.documentElement.hasAttribute('data-windows-titlebar');
-    const g = solveFrame(info, native ? 0 : 56);
-    const prior = React.useRef({ width: g.width, toggle: '' });
-    const toggle = String(g.collapsed) + ':' + String(info.rightbarTrack);
-    const setModalFor = React.useCallback((id, open) => {
-      setModals((current) => current[id] === open ? current : { ...current, [id]: open });
-    }, []);
-    const setExtensionModal = React.useCallback((open) => setModalFor('ssh-component', open), [setModalFor]);
-    const setSessionModal = React.useCallback((open) => setModalFor('session-navigation', open), [setModalFor]);
+    const native = document.documentElement.dataset.platform === 'darwin' || document.documentElement.hasAttribute('data-windows-titlebar'); const g = solveFrame(info, native ? 0 : 56);
+    const prior = React.useRef({ width: g.width, toggle: '' }); const toggle = String(g.collapsed) + ':' + String(info.rightbarTrack); const setModalFor = React.useCallback((id, open) => {
+      setModals((current) => current[id] === open ? current : { ...current, [id]: open }); }, []);
     const clearModal = React.useCallback((id) => {
       setModals((current) => {
         if (!Object.hasOwn(current, id)) return current;
-        const next = { ...current };
-        delete next[id];
-        return next;
+        const next = { ...current }; delete next[id]; return next;
       });
     }, []);
-    const run = React.useCallback(async (key, action) => {
-      if (busy) return undefined;
-      setBusy(key); setErrorCode(null);
-      try { return await action(); }
-      catch (error) { setErrorCode(safeCode(error)); return undefined; }
-      finally { setBusy(''); }
-    }, [busy]);
-    const editTab = React.useCallback((id) => {
-      if (!workspace) return;
-      const tab = tabStore.getSnapshot().tabs.find((item) => item.id === id);
-      if (!tab || !canEditTab(tab)) return;
-      setErrorCode(null);
-      setEditingTabId(id);
-    }, [workspace, tabStore, canEditTab]);
-    const cancelAppearance = React.useCallback(() => {
-      setEditingTabId(null);
-      setErrorCode(null);
-    }, []);
-    const saveAppearance = React.useCallback(async (value) => {
-      if (!workspace || !editingTabId) return;
-      const id = editingTabId;
-      const result = await run(`appearance:${id}`, () => workspace.setTabAppearance(id, value));
-      if (result === true) setEditingTabId(null);
-    }, [workspace, editingTabId, run]);
-    React.useEffect(() => {
-      if (editingTabId && !tabs.some((tab) => tab.id === editingTabId)) {
-        setEditingTabId(null);
-        setErrorCode(null);
-      }
-    }, [tabs, editingTabId]);
-    const selectTab = React.useCallback(async (id) => {
-      if (!workspace) return;
-      const tab = tabStore.getSnapshot().tabs.find((item) => item.id === id);
-      if (tab?.phase === 'ready') focusRequest.current = id;
-      await run(`activate:${id}`, async () => {
-        const selected = await workspace.activate(id);
-        if (!selected) focusRequest.current = null;
-      });
-    }, [workspace, tabStore, run]);
-    React.useLayoutEffect(() => {
-      const requested = focusRequest.current;
-      if (!requested || requested !== activeId) return;
-      focusRequest.current = null;
-      if (requested === 'local') {
-        try { localFocus.current?.focus?.({ preventScroll: true }); } catch { /* Focus restoration is best effort. */ }
-        return;
-      }
-      const tab = tabStore.getSnapshot().tabs.find((item) => item.id === requested);
-      if (tab?.phase !== 'ready') return;
-      try { Promise.resolve(tabStore.activate(requested, { focus: true })).catch((error) => setErrorCode(safeCode(error))); }
-      catch (error) { setErrorCode(safeCode(error)); }
-    }, [activeId, tabStore]);
-    React.useLayoutEffect(() => {
-      if (activeId === 'local' || !workspace) return;
-      try { Promise.resolve(tabStore.resize(activeId)).catch((error) => setErrorCode(safeCode(error))); }
-      catch (error) { setErrorCode(safeCode(error)); }
-    }, [activeId, tabStore, workspace]);
+    const setExtensionModal = React.useCallback((open) => setModalFor('ssh-component', open), [setModalFor]);
+    const setSessionModal = React.useCallback((open) => setModalFor('session-navigation', open), [setModalFor]); const run = React.useCallback(async (key, action) => {
+      if (busy) return undefined; setBusy(key); setErrorCode(null); try { return await action(); } catch (error) { setErrorCode(safeCode(error)); return undefined; } finally { setBusy(''); }
+    }, [busy]); const editTab = React.useCallback((id) => { if (!workspace) return; const tab = tabStore.getSnapshot().tabs.find((item) => item.id === id);
+      if (!tab || !canEditTab(tab)) return; setErrorCode(null); setEditingTabId(id); }, [workspace, tabStore, canEditTab]); const cancelAppearance = React.useCallback(() => {
+      setEditingTabId(null); setErrorCode(null); }, []); const saveAppearance = React.useCallback(async (value) => { if (!workspace || !editingTabId) return; const id = editingTabId;
+      const result = await run(`appearance:${id}`, () => workspace.setTabAppearance(id, value)); if (result === true) setEditingTabId(null); }, [workspace, editingTabId, run]);
+    React.useEffect(() => { if (editingTabId && !tabs.some((tab) => tab.id === editingTabId)) { setEditingTabId(null); setErrorCode(null); } }, [tabs, editingTabId]);
+    const selectTab = React.useCallback(async (id) => { if (!workspace) return; const tab = tabStore.getSnapshot().tabs.find((item) => item.id === id);
+      if (tab?.phase === 'ready') focusRequest.current = id; await run(`activate:${id}`, async () => { const selected = await workspace.activate(id);
+        if (!selected) focusRequest.current = null; }); }, [workspace, tabStore, run]); React.useLayoutEffect(() => { const requested = focusRequest.current;
+      if (!requested || requested !== activeId) return; focusRequest.current = null; if (requested === 'local') {
+        try { localFocus.current?.focus?.({ preventScroll: true }); } catch { /* Focus restoration is best effort. */ } return; }
+      const tab = tabStore.getSnapshot().tabs.find((item) => item.id === requested); if (tab?.phase !== 'ready') return; settle(() => tabStore.activate(requested, { focus: true }));
+    }, [activeId, tabStore]); React.useLayoutEffect(() => { if (activeId === 'local' || !workspace) return; settle(() => tabStore.resize(activeId)); }, [activeId, tabStore, workspace]);
     // Modals in the launcher page still pause Local shortcuts and inert the frame.
-    React.useLayoutEffect(() => {
-      if (!workspace || typeof workspace.setOverlay !== 'function') return;
-      let current = true;
-      try {
-        Promise.resolve(workspace.setOverlay(overlayOpen)).catch((error) => { if (current) setErrorCode(safeCode(error)); });
-      } catch (error) { if (current) setErrorCode(safeCode(error)); }
-      return () => { current = false; };
-    }, [workspace, overlayOpen]);
-    React.useLayoutEffect(() => () => {
-      if (!workspace || typeof workspace.setOverlay !== 'function') return;
-      try { Promise.resolve(workspace.setOverlay(false)).catch(() => {}); } catch { /* Unmount cleanup cannot report through React state. */ }
-    }, [workspace]);
+    React.useLayoutEffect(() => { if (!workspace || typeof workspace.setOverlay !== 'function') return; let current = true;
+      try { Promise.resolve(workspace.setOverlay(overlayOpen)).catch((error) => { if (current) fail(error); }); } catch (error) { if (current) fail(error); }
+      return () => { current = false; }; }, [workspace, overlayOpen]); React.useLayoutEffect(() => () => { if (!workspace || typeof workspace.setOverlay !== 'function') return;
+      try { Promise.resolve(workspace.setOverlay(false)).catch(() => {}); } catch { /* Unmount cleanup cannot report through React state. */ } }, [workspace]);
     React.useLayoutEffect(() => localActive && !overlayOpen ? undefined : installPortalFence(root.current), [activeId, overlayOpen]);
     // The frame owns the whole window, so document scrolling is never wanted. A body-level
     // inline remnant from another plugin (an icon <svg> appended to body, for example) adds
     // a line box past #root and lets the page scroll away from the frame edges. Lock the
     // document while the frame is mounted and drop any offset that predates it.
-    React.useLayoutEffect(() => {
-      const html = document.documentElement;
-      try { html?.setAttribute?.('data-workspace-shell-active', ''); } catch { /* Attribute is best effort. */ }
+    React.useLayoutEffect(() => { const html = document.documentElement; try { html?.setAttribute?.('data-workspace-shell-active', ''); } catch { /* Attribute is best effort. */ }
       try { window.scrollTo?.(0, 0); } catch { /* Document offset is best effort. */ }
-      return () => { try { html?.removeAttribute?.('data-workspace-shell-active'); } catch { /* Cleanup is best effort. */ } };
-    }, []);
-    React.useLayoutEffect(() => {
-      const old = prior.current;
-      prior.current = { width: g.width, toggle };
-      if (old.toggle && old.toggle !== toggle && old.width === g.width) setAnimating(true);
-    }, [toggle, g.width]);
-    React.useEffect(() => {
-      if (!animating) return;
-      const timer = window.setTimeout(() => setAnimating(false), 600);
-      return () => window.clearTimeout(timer);
-    }, [animating, toggle]);
-    React.useLayoutEffect(() => {
-      const element = root.current;
-      if (!element) return;
-      let pending;
-      let disposed = false;
-      let lastWidth = -1;
-      let lastFrame = null;
-      const measure = () => {
-        pending = undefined;
-        if (disposed) return;
-        const rect = element.getBoundingClientRect();
-        const width = Math.round(rect.width);
-        if (width > 0 && width !== lastWidth) {
-          lastWidth = width;
-          actionsRef.current?.setViewportWidth?.(width);
-        }
-        const header = element.querySelector?.('.wsh-header')?.getBoundingClientRect();
-        const main = element.querySelector?.('.wsh-main')?.getBoundingClientRect();
-        const nextFrame = {
-          width,
-          height: Math.round(rect.height),
-          native: Boolean(window.dshDesktop),
-          aligned: Boolean(header && main && Math.abs(header.bottom - main.top) < 1),
-        };
-        if (lastFrame && lastFrame.width === nextFrame.width && lastFrame.height === nextFrame.height
-          && lastFrame.native === nextFrame.native && lastFrame.aligned === nextFrame.aligned) return;
-        lastFrame = nextFrame;
-        getController().reportFrame(nextFrame);
-      };
-      const changed = () => { if (pending === undefined) pending = request(measure); };
-      const observer = new window.ResizeObserver(changed);
-      measure(); observer.observe(element);
-      return () => { disposed = true; observer.disconnect(); if (pending !== undefined) cancel(pending); getController().reportFrame(null); };
-    }, []);
+      return () => { try { html?.removeAttribute?.('data-workspace-shell-active'); } catch { /* Cleanup is best effort. */ } }; }, []); React.useLayoutEffect(() => {
+      const old = prior.current; prior.current = { width: g.width, toggle }; if (old.toggle && old.toggle !== toggle && old.width === g.width) setAnimating(true); }, [toggle, g.width]);
+    React.useEffect(() => { if (!animating) return; const timer = window.setTimeout(() => setAnimating(false), 600); return () => window.clearTimeout(timer); }, [animating, toggle]);
+    React.useLayoutEffect(() => { const element = root.current; if (!element) return; let pending; let disposed = false; let lastWidth = -1; let lastFrame = null; const measure = () => {
+        pending = undefined; if (disposed) return; const rect = element.getBoundingClientRect(); const width = Math.round(rect.width); if (width > 0 && width !== lastWidth) {
+          lastWidth = width; actionsRef.current?.setViewportWidth?.(width); } const header = element.querySelector?.('.wsh-header')?.getBoundingClientRect();
+        const main = element.querySelector?.('.wsh-main')?.getBoundingClientRect(); const nextFrame = { width, height: Math.round(rect.height), native: Boolean(window.dshDesktop),
+          aligned: Boolean(header && main && Math.abs(header.bottom - main.top) < 1), }; if (lastFrame && lastFrame.width === nextFrame.width && lastFrame.height === nextFrame.height
+          && lastFrame.native === nextFrame.native && lastFrame.aligned === nextFrame.aligned) return; lastFrame = nextFrame; getController().reportFrame(nextFrame); };
+      const changed = () => { if (pending === undefined) pending = request(measure); }; const observer = new window.ResizeObserver(changed); measure(); observer.observe(element);
+      return () => { disposed = true; observer.disconnect(); if (pending !== undefined) cancel(pending); getController().reportFrame(null); }; }, []);
     const sidebar = React.useMemo(() => renderSlot('sidebar', { collapsed: g.collapsed, width: g.sidebar }), [renderSlot, g.collapsed, g.sidebar]);
     const rightbar = React.useMemo(() => renderSlot('rightbar', { width: g.normalRight, viewportWidth: g.width, canShow: g.normalRight > 0 }), [renderSlot, g.normalRight, g.width]);
-    const bottom = React.useMemo(() => renderSlot('shell.bottom', {}), [renderSlot]);
-    const overlay = React.useMemo(() => renderSlot('shell.overlay', {}), [renderSlot]);
-    const leading = React.useMemo(() => renderSlot('shell.leading', {}), [renderSlot]);
-    const closeTab = React.useCallback(async (tab) => {
-      if (!workspace || tab.id === 'local') return;
-      clearModal(tab.id);
-      await run(`close:${tab.id}`, () => workspace.close(tab.id));
-    }, [workspace, run, clearModal]);
+    const bottom = React.useMemo(() => renderSlot('shell.bottom', {}), [renderSlot]); const overlay = React.useMemo(() => renderSlot('shell.overlay', {}), [renderSlot]);
+    const leading = React.useMemo(() => renderSlot('shell.leading', {}), [renderSlot]); const closeTab = React.useCallback(async (tab) => { if (!workspace || tab.id === 'local') return;
+      clearModal(tab.id); await run(`close:${tab.id}`, () => workspace.close(tab.id)); }, [workspace, run, clearModal]);
     const retryTab = React.useCallback(async (tab) => { if (workspace) await run(`retry:${tab.id}`, () => workspace.retry(tab.id)); }, [workspace, run]);
     // `+` creates and selects a launcher tab immediately; it never opens a dialog.
-    const addLauncher = React.useCallback(async () => {
-      if (!workspace) return;
-      await run('launcher', () => workspace.openLauncher());
-    }, [workspace, run]);
-    const moveTab = React.useCallback((id, targetIndex) => {
-      if (!workspace) return;
-      try { workspace.moveTab?.(id, targetIndex); } catch (error) { setErrorCode(safeCode(error)); }
-    }, [workspace]);
-    const statusOf = React.useCallback((tab) => {
-      try { return workspace?.getTabStatus?.(tab) ?? null; } catch { return null; }
-    }, [workspace]);
+    const addLauncher = React.useCallback(async () => { if (!workspace) return; await run('launcher', () => workspace.openLauncher()); }, [workspace, run]);
+    const moveTab = React.useCallback((id, targetIndex) => { if (!workspace) return; try { workspace.moveTab?.(id, targetIndex); } catch (error) { fail(error); } }, [workspace]);
+    const statusOf = React.useCallback((tab) => { try { return workspace?.getTabStatus?.(tab) ?? null; } catch { return null; } }, [workspace]);
     // The Guest owns the restart itself; the tab menu only supplies the entry.
     // Selecting the tab first keeps the Guest's "restarting" overlay visible.
-    const restartTab = React.useCallback((tabId, mode) => {
-      if (!workspace) return;
-      void (async () => {
-        try { await workspace.activate(tabId); } catch { /* The command still runs. */ }
-        await run(`restart:${tabId}`, () => workspace.restartTab(tabId, mode));
-      })();
-    }, [workspace, run]);
-    const tabMenu = workspace ? {
-      items: (tab) => (tab.kind === 'profile-ui' && tab.id !== 'local' ? [
-        { id: 'wait', label: tabMenuCopy.restartWait, disabled: tab.phase !== 'ready' },
-        { id: 'now', label: tabMenuCopy.restartNow, disabled: tab.phase !== 'ready' },
-      ] : []),
-      onSelect: (tabId, itemId) => restartTab(tabId, itemId === 'wait' ? 'wait' : 'now'),
-    } : undefined;
-    const stripProps = {
-      tabs, activeId, getStatus: statusOf, getAppearance: appearanceOf,
-      labels: { edit: english ? 'Edit tab name and color' : '编辑页签名称与彩色标记', tabMenu: tabMenuCopy.label },
-      onSelect: (id) => void selectTab(id),
+    const restartTab = React.useCallback((tabId, mode) => { if (!workspace) return; void (async () => { try { await workspace.activate(tabId); } catch { /* The command still runs. */ }
+        await run(`restart:${tabId}`, () => workspace.restartTab(tabId, mode)); })(); }, [workspace, run]); const tabMenu = workspace ? {
+      items: (tab) => (tab.kind === 'profile-ui' && tab.id !== 'local' ? [ { id: 'wait', label: tabMenuCopy.restartWait, disabled: tab.phase !== 'ready' },
+        { id: 'now', label: tabMenuCopy.restartNow, disabled: tab.phase !== 'ready' }, ] : []), onSelect: (tabId, itemId) => restartTab(tabId, itemId === 'wait' ? 'wait' : 'now'),
+    } : undefined; const stripProps = { tabs, activeId, getStatus: statusOf, getAppearance: appearanceOf,
+      labels: { edit: english ? 'Edit tab name and color' : '编辑页签名称与彩色标记', tabMenu: tabMenuCopy.label }, onSelect: (id) => void selectTab(id),
       onClose: (id) => { const tab = tabs.find((item) => item.id === id); if (tab) void closeTab(tab); },
-      ...(workspace ? { onAdd: () => void addLauncher(), onMove: moveTab, onEdit: editTab, canEdit: canEditTab, menu: tabMenu } : {}),
-    };
-    const tabsView = ChromeTabStrip
-      ? h(ChromeTabStrip, stripProps)
-      : h(FallbackStrip, stripProps);
-    const remotes = tabs.filter((tab) => tab.id !== 'local');
-    const order = surfaceSlots.current;
-    const live = new Set(remotes.map((tab) => tab.id));
-    for (const id of [...order.slots.keys()]) if (!live.has(id)) order.slots.delete(id);
-    for (const tab of remotes) if (!order.slots.has(tab.id)) order.slots.set(tab.id, order.next++);
-    remotes.sort((left, right) => order.slots.get(left.id) - order.slots.get(right.id));
-    return h('div', { ref: root, className: classes.frame + ' wsh-frame', 'data-workspace-shell': 'active',
-      'data-sidebar-collapsed': g.collapsed || undefined,
-      'data-rightbar-collapsed': g.right === 0 || undefined,
-      'data-rightbar-fullscreen': info.rightbarFullscreen || undefined,
-      'data-rightbar-instant': info.rightbarInstant || undefined,
+      ...(workspace ? { onAdd: () => void addLauncher(), onMove: moveTab, onEdit: editTab, canEdit: canEditTab, menu: tabMenu } : {}), }; const tabsView = ChromeTabStrip
+      ? h(ChromeTabStrip, stripProps) : h(FallbackStrip, stripProps); const remotes = tabs.filter((tab) => tab.id !== 'local'); const order = surfaceSlots.current;
+    const live = new Set(remotes.map((tab) => tab.id)); for (const id of [...order.slots.keys()]) if (!live.has(id)) order.slots.delete(id);
+    for (const tab of remotes) if (!order.slots.has(tab.id)) order.slots.set(tab.id, order.next++); remotes.sort((left, right) => order.slots.get(left.id) - order.slots.get(right.id));
+    return h('div', { ref: root, className: classes.frame + ' wsh-frame', 'data-workspace-shell': 'active', 'data-sidebar-collapsed': g.collapsed || undefined,
+      'data-rightbar-collapsed': g.right === 0 || undefined, 'data-rightbar-fullscreen': info.rightbarFullscreen || undefined, 'data-rightbar-instant': info.rightbarInstant || undefined,
       'data-dragging': dragging || undefined, 'data-animating': animating || undefined,
       style: { gridTemplateColumns: g.sidebar + 'px minmax(0,1fr) ' + g.right + 'px', ...(document.documentElement.hasAttribute('data-windows-titlebar') ? { '--dsh-windows-sidebar-width': g.sidebar + 'px' } : {}) },
-      onTransitionEnd: (event) => { if (event.target === root.current && event.propertyName === 'grid-template-columns') setAnimating(false); },
-    },
+      onTransitionEnd: (event) => { if (event.target === root.current && event.propertyName === 'grid-template-columns') setAnimating(false); }, },
       h('style', { 'data-workspace-shell-style': true }, [css, launcherCss, chromeCss, extension?.css].filter(Boolean).join('\n')),
-      h(Title, { useSessions, usePanelInfo, activeTab, appearance: activeAppearance }),
-      h('header', { className: 'wsh-header', inert: overlayOpen, 'aria-hidden': overlayOpen },
-        document.documentElement.dataset.platform === 'darwin' && g.sidebar === 0 && h('div', {
-          className: 'wsh-leading', 'data-shell-leading': true, 'data-local-active': localActive,
-          inert: !localActive || overlayOpen, 'aria-hidden': !localActive || overlayOpen,
-        }, leading),
+      h(Title, { useSessions, usePanelInfo, activeTab, appearance: activeAppearance }), h('header', { className: 'wsh-header', inert: overlayOpen, 'aria-hidden': overlayOpen },
+        document.documentElement.dataset.platform === 'darwin' && g.sidebar === 0 && h('div', { className: 'wsh-leading', 'data-shell-leading': true, 'data-local-active': localActive,
+          inert: !localActive || overlayOpen, 'aria-hidden': !localActive || overlayOpen, }, leading),
         h('div', { className: 'wsh-tabstrip-host', inert: overlayOpen, 'aria-hidden': overlayOpen }, tabsView),
         errorCode || workspaceInfo.errorCode ? h('div', { className: 'wsh-error-slot', role: 'alert', 'data-workspace-error': true },
           h('span', { className: 'wsh-error' }, friendlyError(errorCode ?? workspaceInfo.errorCode)),
-          h('button', { type: 'button', className: 'wsh-button wsh-error-dismiss', 'aria-label': copy.close, onClick: () => setErrorCode(null) }, '×')) : null),
-      h('div', {
+          h('button', { type: 'button', className: 'wsh-button wsh-error-dismiss', 'aria-label': copy.close, onClick: () => setErrorCode(null) }, '×')) : null), h('div', {
         className: 'wsh-local-surface', role: 'tabpanel', id: domId('panel', 'local'), 'aria-labelledby': domId('tab', 'local'),
         'aria-hidden': !localActive || overlayOpen, inert: !localActive || overlayOpen, 'data-local-active': localActive,
-        onFocusCapture: (event) => { if (localActive && !overlayOpen && event.target) localFocus.current = event.target; },
-      },
+        onFocusCapture: (event) => { if (localActive && !overlayOpen && event.target) localFocus.current = event.target; }, },
         h('div', { className: classes.sidebarCol + ' wsh-column', style: { gridColumn: 1 } }, sidebar),
         h('div', { className: classes.centerCol + ' wsh-column wsh-main', style: { gridColumn: 2 } }, h(Panel, { renderSlot, usePanelInfo })),
         h('div', { className: classes.rightbarCol + ' wsh-column', style: { gridColumn: 3 }, 'data-rightbar-col': true }, rightbar),
@@ -7145,30 +3273,15 @@ function createFrameViews(React, deps) {
         h('div', { className: classes.overlayLayer + ' wsh-overlay', 'data-shell-overlay': true }, overlay),
         !g.collapsed && h(Resize, { key: 'left-resize', side: 'sidebar', width: g.sidebar, actions, onDragging: setDragging }),
         info.rightbarShown && !info.rightbarFullscreen && g.normalRight > 0 && h(Resize, { key: 'right-resize', side: 'rightbar', width: g.normalRight, offset: g.right - g.normalRight, actions, onDragging: setDragging })),
-      remotes.map((tab) => h(Surface, {
-        key: tab.id, tab, active: tab.id === activeId, modal: overlayOpen, tabs: tabStore, workspace, workspaceInfo, connections, extension, localDefaultCwd,
-        onError: setErrorCode, onRetry: retryTab, onClose: closeTab,
-        onModalChange: setModalFor,
-      })),
-      editingTab ? h(TabAppearanceDialog, {
+      remotes.map((tab) => h(Surface, { key: tab.id, tab, active: tab.id === activeId, modal: overlayOpen, tabs: tabStore, workspace, workspaceInfo, connections, extension, localDefaultCwd,
+        onError: setErrorCode, onRetry: retryTab, onClose: closeTab, onModalChange: setModalFor, })), editingTab ? h(TabAppearanceDialog, {
         key: editingTab.id, tab: editingTab, initial: appearanceOf(editingTab), colors: appearanceColors,
-        busy: Boolean(busy), error: errorCode, onCancel: cancelAppearance, onSave: saveAppearance,
-      }) : null,
+        busy: Boolean(busy), error: errorCode, onCancel: cancelAppearance, onSave: saveAppearance, }) : null,
       extension?.Overlay ? h(extension.Overlay, { onModalChange: setExtensionModal, locale: activeLocale }) : null,
-      sessionExtension?.Overlay ? h(sessionExtension.Overlay, { onModalChange: setSessionModal }) : null);
-  }
-  function makeView(Original, cell, fail) {
-    class FrameBoundary extends React.Component {
-      state = { failed: false };
-      static getDerivedStateFromError() { return { failed: true }; }
-      componentDidCatch() { fail(); }
-      render() { return h(this.state.failed ? Original : Frame, this.props.frameProps); }
-    }
-    return function WorkspaceShellRoot(props) {
-      return cell.active ? h(FrameBoundary, { frameProps: props }) : h(Original, props);
-    };
-  }
-  return { Frame, makeView };
+      sessionExtension?.Overlay ? h(sessionExtension.Overlay, { onModalChange: setSessionModal }) : null); } function makeView(Original, cell, fail) {
+    class FrameBoundary extends React.Component { state = { failed: false }; static getDerivedStateFromError() { return { failed: true }; } componentDidCatch() { fail(); }
+      render() { return h(this.state.failed ? Original : Frame, this.props.frameProps); } } return function WorkspaceShellRoot(props) {
+      return cell.active ? h(FrameBoundary, { frameProps: props }) : h(Original, props); }; } return { Frame, makeView };
 }
 
 return { createFrameViews };
@@ -7177,128 +3290,72 @@ const { createFrameViews } = m16;
 // ---- module: entry ----
 const m17 = (() => {
 function createWorkspaceSelection(React, slots) {
-  const key = 'conversation.hero.workspace';
-  const core = slots?._core;
-  const listeners = new Set();
-  let snapshot = null;
-  let binding;
-  let stopped = false;
+  const key = 'conversation.hero.workspace', core = slots?._core, listeners = new Set(); let snapshot = null, binding, stopped = false;
   const publish = (value) => {
-    if (snapshot === value) return;
-    snapshot = value;
-    for (const listener of [...listeners]) { try { listener(); } catch {} }
-  };
-  const compatible = typeof core?.records?.get === 'function'
-    && typeof core?.markDirty === 'function' && typeof core?.isLive === 'function'
-    && typeof slots?.entriesOfSlot === 'function' && typeof slots?.subscribe === 'function';
+    if (snapshot === value) return; snapshot = value; for (const listener of [...listeners]) { try { listener(); } catch {} } };
+  const compatible = [core?.records?.get, core?.markDirty, core?.isLive, slots?.entriesOfSlot, slots?.subscribe].every((value) => typeof value === 'function');
   const release = () => {
-    const current = binding;
-    binding = undefined;
-    if (!current) return;
-    if (current.entry.component === current.view) {
-      current.entry.component = current.original;
-      if (core.isLive(current.entry)) core.markDirty(key, core.records.get(key));
-    }
-    publish(null);
-  };
+    const current = binding; binding = undefined; if (!current) return; if (current.entry.component === current.view) {
+      current.entry.component = current.original; if (core.isLive(current.entry)) core.markDirty(key, core.records.get(key)); }
+    publish(null); };
   const reconcile = () => {
-    if (stopped || !compatible) return;
-    const record = core.records.get(key);
+    if (stopped || !compatible) return; const record = core.records.get(key);
     if (record?.spec?.kind !== 'single' || record.spec.scope !== 'root') { release(); return; }
-    const entry = slots.entriesOfSlot(key)[0];
-    if (binding?.entry === entry && entry?.component === binding.view) return;
+    const entry = slots.entriesOfSlot(key)[0]; if (binding?.entry === entry && entry?.component === binding.view) return;
     if (binding?.entry === entry && entry && entry.component !== binding.view) { release(); return; }
-    release();
-    if (!entry || !core.isLive(entry) || slots.entriesOfSlot(key)[0] !== entry) return;
-    const original = entry.component;
-    if (typeof original !== 'function' || Object.getOwnPropertyDescriptor(entry, 'component')?.writable !== true) return;
-    const token = {};
+    release(); if (!entry || !core.isLive(entry) || slots.entriesOfSlot(key)[0] !== entry) return; const original = entry.component;
+    if (typeof original !== 'function' || Object.getOwnPropertyDescriptor(entry, 'component')?.writable !== true) return; const token = {};
     function ObservedWorkspace(props) {
       const selected = props.useWorkspaces((state) => {
         if (typeof props.selectedId !== 'string') return null;
         const workspace = (Array.isArray(state?.items) ? state.items : []).find((item) => item.workspaceId === props.selectedId);
-        return typeof workspace?.path === 'string' && workspace.path.trim() ? workspace.path : null;
-      });
+        return typeof workspace?.path === 'string' && workspace.path.trim() ? workspace.path : null; });
       React.useLayoutEffect(() => { if (binding?.token === token) publish(selected); }, [selected]);
-      React.useLayoutEffect(() => () => { if (binding?.token === token) publish(null); }, []);
-      return React.createElement(original, props);
-    }
+      React.useLayoutEffect(() => () => { if (binding?.token === token) publish(null); }, []); return React.createElement(original, props); }
     function WorkspaceSelectionView(props) {
-      return typeof props.useWorkspaces === 'function' ? React.createElement(ObservedWorkspace, props) : React.createElement(original, props);
-    }
+      return typeof props.useWorkspaces === 'function' ? React.createElement(ObservedWorkspace, props) : React.createElement(original, props); }
     binding = { entry, original, view: WorkspaceSelectionView, token };
-    try {
-      entry.component = WorkspaceSelectionView;
-      core.markDirty(key, record);
-    } catch { release(); }
-  };
-  const unsubscribe = compatible ? slots.subscribe(key, reconcile) : () => {};
-  try { if (compatible) reconcile(); } catch { release(); }
+    try { entry.component = WorkspaceSelectionView; core.markDirty(key, record); } catch { release(); } };
+  const unsubscribe = compatible ? slots.subscribe(key, reconcile) : () => {}; try { if (compatible) reconcile(); } catch { release(); }
   return Object.freeze({
-    getSnapshot: () => snapshot,
-    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    dispose() {
-      if (stopped) return;
-      stopped = true;
-      unsubscribe();
-      release();
-      listeners.clear();
-    },
-  });
-}
+    getSnapshot: () => snapshot, subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); }, dispose() {
+      if (stopped) return; stopped = true; unsubscribe(); release(); listeners.clear(); }, }); }
 
 function createShellPlugin(React, deps) {
 // Runtime composition; the build wraps this in the dynamic Client factory.
 const { installFrameAdapter, installRightbarSlotRecovery, createFrameViews, solveFrame, createPointerResize, shellCss, document, window, createWorkspaceClient } = deps;
 const shellMessages = {
   en: { workspace: 'Workspace', sidebarResize: 'Resize sidebar', rightbarResize: 'Resize right panel', workspaceTabs: 'Workspace tabs' },
-  zh: { workspace: '工作区', sidebarResize: '调整侧栏宽度', rightbarResize: '调整右栏宽度', workspaceTabs: '工作区页签' },
-};
+  zh: { workspace: '工作区', sidebarResize: '调整侧栏宽度', rightbarResize: '调整右栏宽度', workspaceTabs: '工作区页签' }, };
 function findFrameClasses(document) {
   const keys = ['frame', 'sidebarCol', 'centerCol', 'rightbarCol', 'bottomRow', 'overlayLayer', 'leadingSeat'];
   const make = (prefix) => Object.fromEntries(keys.map((key) => [key, prefix + '_' + key]));
   // An already mounted stock frame is stronger evidence than a stylesheet guess.
   const frame = document.querySelector('[data-shell-overlay]')?.parentElement;
-  const token = [...(frame?.classList ?? [])].find((name) => /^[A-Za-z0-9_-]+_frame$/u.test(name));
-  if (token) {
-    const prefix = token.slice(0, -6);
-    const nodes = [...frame.children];
+  const token = [...(frame?.classList ?? [])].find((name) => /^[A-Za-z0-9_-]+_frame$/u.test(name)); if (token) {
+    const prefix = token.slice(0, -6), nodes = [...frame.children];
     if (keys.filter((key) => !['frame', 'leadingSeat'].includes(key)).every((key) => nodes.some((node) => node.classList.contains(prefix + '_' + key)))) return make(prefix);
   }
   // DSH 0.2.2-rc.2 moved generated styles onto `data-plugin` + `data-path` and
   // renamed CSS Modules classes from `_<local>_<hash>` to `<hash>_<local>`; the
   // older tag and naming are still accepted for profiles on an earlier release.
-  const selectors = [];
-  const legacyStyle = document.querySelector('style[data-plugin-css="@deepseek-ai/dsh-client-ui-layout/AppFrame.module.css"]');
+  const selectors = [], legacyStyle = document.querySelector('style[data-plugin-css="@deepseek-ai/dsh-client-ui-layout/AppFrame.module.css"]');
   if (legacyStyle?.textContent) selectors.push(legacyStyle.textContent);
   for (const node of document.querySelectorAll('style[data-plugin="@deepseek-ai/dsh-client-ui-layout"][data-path]')) {
-    if (node.getAttribute('data-path')?.endsWith('AppFrame.module.css')) selectors.push(node.textContent ?? '');
-  }
-  let remaining = 20000;
-  const visit = (rules, depth = 0) => {
-    if (depth > 8) return;
-    for (const rule of rules) {
-      if (--remaining < 0) return;
-      if (rule.selectorText) selectors.push(rule.selectorText);
-      if (rule.cssRules) visit(rule.cssRules, depth + 1);
-    }
-  };
+    if (node.getAttribute('data-path')?.endsWith('AppFrame.module.css')) selectors.push(node.textContent ?? ''); }
+  let remaining = 20000; const visit = (rules, depth = 0) => {
+    if (depth > 8) return; for (const rule of rules) {
+      if (--remaining < 0) return; if (rule.selectorText) selectors.push(rule.selectorText); if (rule.cssRules) visit(rule.cssRules, depth + 1); } };
   for (const sheet of document.styleSheets ?? []) { try { visit(sheet.cssRules); } catch {} }
   const text = selectors.join(' ');
-  const candidates = new Set([...text.matchAll(/\.([A-Za-z0-9_-]+)_frame\b/gu)].map((match) => match[1]));
-  for (const prefix of candidates) if (keys.every((key) => text.includes('.' + prefix + '_' + key))) return make(prefix);
-  return null;
-}
+  for (const match of text.matchAll(/\.([A-Za-z0-9_-]+)_frame\b/gu)) if (keys.every((key) => text.includes('.' + match[1] + '_' + key))) return make(match[1]);
+  return null; }
 // The Chrome strip, the launcher page and the SSH panel own their React factories
 // because they must stay import-free for the concatenated Client build.
-const safeFactory = (fn, ...args) => {
-  try { return fn(...args); } catch { return null; }
-};
+const safeFactory = (fn, ...args) => { try { return fn(...args); } catch { return null; } };
 const chromeTabs = typeof deps.createChromeTabs === 'function' ? safeFactory(deps.createChromeTabs, React, { document, window }) : null;
-const sessions = deps.createSessionHostPlugin?.(React, deps.primitives, deps);
-return {
-  inject: [...new Set(['slots', 'locale', 'layout', 'shortcuts', ...(sessions?.inject ?? [])])],
-  apply(ctx) {
+const sessions = deps.createSessionHostPlugin?.(React, deps.primitives, deps); return {
+  inject: [...new Set(['slots', 'locale', 'layout', 'shortcuts', ...(sessions?.inject ?? [])])], apply(ctx) {
     // Embedded views still register sessions and accept navigation without mounting another frame.
     sessions?.apply(ctx);
     const embedded = [window.location.search, (window.location.hash ?? '').slice(1)].some((value) => new URLSearchParams(value).get('workspaceShellEmbedded') === '1');
@@ -7307,45 +3364,29 @@ return {
     // DSH 0.3 splits the status table into its own `uiSession.sessionStatus`
     // service, which must be injected before it can be read.
     const withUiSession = (callback) => {
-      if (typeof ctx.inject === 'function') ctx.inject(['uiSession', 'uiSession.sessionStatus'], callback);
-      else callback(ctx);
-    };
+      if (typeof ctx.inject === 'function') ctx.inject(['uiSession', 'uiSession.sessionStatus'], callback); else callback(ctx); };
     if (embedded) {
       // The framing Shell owns the notification surface; the guest only reports
       // transitions and answers its open-Session request.
       if (typeof deps.createGuestNotificationBridge === 'function') withUiSession((scope) => {
         const bridge = safeFactory(deps.createGuestNotificationBridge, { window, ctx: scope });
-        if (bridge) scope.effect(() => () => bridge.dispose(), 'workspace guest notifications');
-      });
-      return;
-    }
+        if (bridge) scope.effect(() => () => bridge.dispose(), 'workspace guest notifications'); });
+      return; }
     ctx.effect(() => ctx.locale.register('workspace-shell', shellMessages), 'workspace locale dictionaries');
     const activeLocale = ctx.locale?.getSnapshot?.().active || document?.documentElement?.lang || 'zh';
-    const launcherModule = typeof deps.createLauncher === 'function'
-      ? safeFactory(deps.createLauncher, React, { document, window, locale: activeLocale })
-      : null;
-    const classes = {};
-    let controller;
-    let notifications = null;
+    const launcherModule = typeof deps.createLauncher === 'function' ? safeFactory(deps.createLauncher, React, { document, window, locale: activeLocale }) : null;
+    const classes = {}; let controller, notifications = null;
     const workspace = createWorkspaceClient({ ...deps, ctx, isFrameActive: () => controller?.getSnapshot().phase === 'active',
       onGuestNotification: (key, data) => notifications?.reportGuest(key, data) });
-    ctx.effect(() => () => workspace.dispose(), 'workspace view ownership');
-    const workspaceSelection = createWorkspaceSelection(React, ctx.slots);
+    ctx.effect(() => () => workspace.dispose(), 'workspace view ownership'); const workspaceSelection = createWorkspaceSelection(React, ctx.slots);
     ctx.effect(() => () => workspaceSelection.dispose(), 'workspace selection observation');
     // Native notifications belong to Desktop: a plain browser page keeps its own
     // notification permission model and is deliberately left alone.
-    const desktopNotification = typeof window.dshDesktop === 'object'
-      && window.dshDesktop !== null
-      && typeof window.dshDesktop.browser === 'object'
-      && window.dshDesktop.browser !== null;
+    const desktopNotification = typeof window.dshDesktop === 'object' && window.dshDesktop !== null && typeof window.dshDesktop.browser === 'object' && window.dshDesktop.browser !== null;
     if (desktopNotification && typeof deps.createNotificationCenter === 'function') {
       notifications = safeFactory(deps.createNotificationCenter, {
-        window,
-        document,
-        workspace,
-        localeOf: () => ctx.locale?.getSnapshot?.(),
-        openLocalSession: (sessionId) => { ctx.uiWorkspace.openSession(sessionId); },
-      });
+        window, document, workspace, localeOf: () => ctx.locale?.getSnapshot?.(),
+        openLocalSession: (sessionId) => { ctx.uiWorkspace.openSession(sessionId); }, });
       if (notifications) {
         ctx.effect(() => () => notifications.dispose(), 'workspace notifications');
         if (typeof deps.createSessionNotificationMonitor === 'function') withUiSession((scope) => {
@@ -7357,57 +3398,30 @@ return {
           const readTurnEnd = (sessionId) => {
             try {
               return window.fetch('/api/workspace-session-hosts/turn-end', {
-                method: 'POST', credentials: 'same-origin',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ sessionId }),
+                method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId }),
               }).then((response) => (response.ok ? response.json() : null)).then((payload) => (payload?.ok === true ? payload.result : null)).catch(() => null);
-            } catch {
-              return Promise.resolve(null);
-            }
-          };
+            } catch { return Promise.resolve(null); } };
           const monitor = safeFactory(deps.createSessionNotificationMonitor, {
-            status: scope.uiSession?.sessionStatus,
-            list: scope.sessions?.list,
-            report: (payload) => notifications.reportHost(payload),
+            status: scope.uiSession?.sessionStatus, list: scope.sessions?.list, report: (payload) => notifications.reportHost(payload),
             resolveText: (value) => { try { return locale?.resolveText?.(value) ?? ''; } catch { return ''; } },
-            localeOf: () => { try { return locale?.getSnapshot?.(); } catch { return undefined; } },
-            readTurnEnd,
-          });
-          if (monitor) scope.effect(() => () => monitor.dispose(), 'workspace notification monitor');
-        });
-      }
-    }
-    ctx.provide('workspaceShell', Object.freeze({
-      getSnapshot: workspace.tabs.getSnapshot, subscribe: workspace.tabs.subscribe,
-      registerProvider: workspace.registerProvider, open: workspace.open, activate: workspace.activate,
-      registerSshExtension: workspace.registerSshExtension,
-      registerSessionNavigation: workspace.registerSessionNavigation,
-      sessionTabs: workspace.sessionTabs, openSessionHost: workspace.openSessionHost,
-      close: workspace.close, retry: workspace.retry, move: workspace.moveTab, openLauncher: workspace.openLauncher,
-      restartTab: workspace.restartTab,
-    }));
-    const views = createFrameViews(React, {
+            localeOf: () => { try { return locale?.getSnapshot?.(); } catch { return undefined; } }, readTurnEnd, });
+          if (monitor) scope.effect(() => () => monitor.dispose(), 'workspace notification monitor'); }); } }
+    const service = { getSnapshot: workspace.tabs.getSnapshot, subscribe: workspace.tabs.subscribe };
+    for (const name of ['registerProvider', 'open', 'activate', 'registerSshExtension', 'registerSessionNavigation', 'sessionTabs', 'openSessionHost', 'close', 'retry', 'openLauncher', 'restartTab']) service[name] = workspace[name];
+    service.move = workspace.moveTab; ctx.provide('workspaceShell', Object.freeze(service)); const views = createFrameViews(React, {
       solveFrame, createPointerResize, css: shellCss, classes, ctx, document, window, workspace, workspaceSelection,
-      getController: () => controller, chromeTabs, launcher: launcherModule,
-    });
+      getController: () => controller, chromeTabs, launcher: launcherModule, });
     ctx.effect(() => {
       // DSH 0.3 mounts the Client plugins before the stock frame's first render,
       // so the class probe can legitimately find no frame yet. Retry for a while
       // instead of retiring the adapter for the rest of the page.
-      let frameDeadline = 0;
-      controller = installFrameAdapter(ctx.slots, views.makeView, (entry) => {
-        const code = Function.prototype.toString.call(entry.component);
-        const current = findFrameClasses(document);
-        if (!code.includes('data-shell-overlay') || !code.includes('data-sidebar-collapsed')) return false;
-        if (!current) {
-          const now = Date.now();
-          if (!frameDeadline) frameDeadline = now + 10_000;
+      let frameDeadline = 0; controller = installFrameAdapter(ctx.slots, views.makeView, (entry) => {
+        const code = Function.prototype.toString.call(entry.component), current = findFrameClasses(document);
+        if (!code.includes('data-shell-overlay') || !code.includes('data-sidebar-collapsed')) return false; if (!current) {
+          const now = Date.now(); if (!frameDeadline) frameDeadline = now + 10_000;
           if (now < frameDeadline) setTimeout(() => { try { controller?.setEnabled(true); } catch { /* Retry is best effort. */ } }, 100);
-          return false;
-        }
-        Object.assign(classes, current);
-        return true;
-      });
+          return false; }
+        Object.assign(classes, current); return true; });
       return () => controller.dispose();
     }, 'workspace frame adapter');
     // A single render crash in the right column's DSH Slot entry makes the slot
@@ -7418,15 +3432,9 @@ return {
     ctx.effect(() => {
       const recovery = installRightbarSlotRecovery?.(ctx.slots, {
         getService: (name) => ctx.get(name),
-        onFailure: (error) => {
-          try { console.error('workspace-shell: right Sidebar slot recovery exhausted', error); } catch { /* Diagnostics never break recovery. */ }
-        },
-      });
-      return () => { try { recovery?.dispose?.(); } catch { /* Disposal is best effort. */ } };
-    }, 'right Sidebar slot recovery');
-  },
-};
-}
+        onFailure: (error) => { try { console.error('workspace-shell: right Sidebar slot recovery exhausted', error); } catch { /* Diagnostics never break recovery. */ } },
+      }); return () => { try { recovery?.dispose?.(); } catch { /* Disposal is best effort. */ } };
+    }, 'right Sidebar slot recovery'); }, }; }
 
 return { createWorkspaceSelection, createShellPlugin };
 })();

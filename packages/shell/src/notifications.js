@@ -169,29 +169,19 @@ export function createSessionNotificationMonitor({ status, list, report, resolve
   const previous = new Map();
   let seeded = false;
   let disposed = false;
+  const rowOf = (sessionId) => {
+    try {
+      return list?.getSnapshot?.()?.byId?.[sessionId];
+    } catch {
+      return null;
+    }
+  };
   const readTitle = (sessionId) => {
-    try {
-      const row = list?.getSnapshot?.()?.byId?.[sessionId];
-      return typeof row?.displayTitle === 'string' ? row.displayTitle : '';
-    } catch {
-      return '';
-    }
+    const row = rowOf(sessionId);
+    return typeof row?.displayTitle === 'string' ? row.displayTitle : '';
   };
-  const isSubagent = (sessionId) => {
-    try {
-      return list?.getSnapshot?.()?.byId?.[sessionId]?.origin === 'subagent';
-    } catch {
-      return false;
-    }
-  };
-  const isViewing = (sessionId) => {
-    try {
-      const row = list?.getSnapshot?.()?.byId?.[sessionId];
-      return (row?.retainedBy?.mainView ?? 0) > 0;
-    } catch {
-      return false;
-    }
-  };
+  const isSubagent = (sessionId) => rowOf(sessionId)?.origin === 'subagent';
+  const isViewing = (sessionId) => (rowOf(sessionId)?.retainedBy?.mainView ?? 0) > 0;
   const emit = (payload) => {
     if (disposed || typeof report !== 'function') return;
     try {
@@ -291,9 +281,13 @@ export function createSessionNotificationMonitor({ status, list, report, resolve
 
 // Login redirects drop the query but keep the fragment, so the framing Shell also
 // advertises its origin there. Only this exact parameter is read.
+function locationParts(window) {
+  return [window?.location?.search, (window?.location?.hash ?? '').slice(1)];
+}
+
 function declaredParentOrigin(window) {
   const pattern = /^[a-z][a-z0-9+.-]{1,31}:\/\/[^\s/?#@]{1,255}$/u;
-  for (const value of [window?.location?.search, (window?.location?.hash ?? '').slice(1)]) {
+  for (const value of locationParts(window)) {
     try {
       if (typeof value !== 'string' || value.length === 0 || value.length > 8192) continue;
       const origin = new URLSearchParams(value).get('workspaceShellParentOrigin');
@@ -322,7 +316,7 @@ const OPEN_SESSION_GLOBAL = '__workspaceShellOpenSession';
 
 function embeddedPage(window) {
   if (embeddedWindow(window)) return true;
-  for (const value of [window?.location?.search, (window?.location?.hash ?? '').slice(1)]) {
+  for (const value of locationParts(window)) {
     try {
       if (typeof value === 'string' && new URLSearchParams(value).get('workspaceShellEmbedded') === '1') return true;
     } catch {
@@ -357,22 +351,28 @@ export function createGuestNotificationBridge({ window, ctx }) {
     // A window that refuses the marker still gets a working bridge.
   }
   let disposed = false;
-  const monitor = createSessionNotificationMonitor({
-    status: ctx?.uiSession?.sessionStatus,
-    list: ctx?.sessions?.list,
-    report: (payload) => {
-      if (disposed) return;
-      const message = { type: NOTIFICATION_EVENT, version: NOTIFICATION_VERSION, ...payload };
-      if (useConsole) {
-        try {
-          window.console?.log?.(NOTIFICATION_CONSOLE_MARKER + JSON.stringify(message));
-        } catch {
-          // A console that refuses the write has no other upward channel.
-        }
-      } else {
-        post(message);
+  // Reading the dotted service before its injection throws in DSH 0.3, and a
+  // caller that only owns the base service still gets a usable bridge.
+  const sessionStatus = (() => {
+    try { return ctx?.uiSession?.sessionStatus; } catch { return undefined; }
+  })();
+  const report = (payload) => {
+    if (disposed) return;
+    const message = { type: NOTIFICATION_EVENT, version: NOTIFICATION_VERSION, ...payload };
+    if (useConsole) {
+      try {
+        window.console?.log?.(NOTIFICATION_CONSOLE_MARKER + JSON.stringify(message));
+      } catch {
+        // A console that refuses the write has no other upward channel.
       }
-    },
+    } else {
+      post(message);
+    }
+  };
+  const monitor = createSessionNotificationMonitor({
+    status: sessionStatus,
+    list: ctx?.sessions?.list,
+    report,
   });
   const seen = new Set();
   const open = (sessionId) => {
@@ -464,7 +464,7 @@ const NOTIFICATION_COPY = {
   },
 };
 
-function notificationCopy(locale) {
+function copyOf(locale) {
   const active = typeof locale?.active === 'string' ? locale.active : '';
   return /^zh/iu.test(active) ? NOTIFICATION_COPY.zh : NOTIFICATION_COPY.en;
 }
@@ -568,7 +568,7 @@ export function createNotificationCenter({ window, document, workspace, localeOf
       }
       return;
     }
-    const copy = notificationCopy(localeOf?.());
+    const copy = copyOf(localeOf?.());
     const title = titleOf(entry, copy);
     let notification;
     try {

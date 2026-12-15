@@ -60,16 +60,24 @@ const MACHINE_SPECIFIC = /(?:\/Users\/|\/Applications\/|[A-Za-z]:\\|(?:^|\s)(?:f
 
 /**
  * What of the local patch could be added to the remote one.
- * @returns {{append: {id: string, block: string}[], skipped: {id: string, reason: string}[]}}
+ *
+ * `ignore` carries ids this profile's Host already refused (it reports unknown
+ * entries and the loader skips them, so the entry can never appear in the remote
+ * file). Counting them as pending would keep the row "out of sync" forever.
+ *
+ * @returns {{append: {id: string, block: string}[], skipped: {id: string, reason: string}[], ignored: string[]}}
  */
-export function planPatchSync({ localText, remoteText } = {}) {
+export function planPatchSync({ localText, remoteText, ignore } = {}) {
   const remote = new Set(parsePatchEntries(remoteText).map((entry) => entry.id));
+  const refused = ignore instanceof Set ? ignore : new Set(Array.isArray(ignore) ? ignore : []);
   const seen = new Set();
   const append = [];
   const skipped = [];
+  const ignored = [];
   for (const entry of parsePatchEntries(localText)) {
     if (remote.has(entry.id) || seen.has(entry.id)) continue;
     seen.add(entry.id);
+    if (refused.has(entry.id)) { ignored.push(entry.id); continue; }
     if (NEVER_SYNC_IDS.has(entry.id)) { skipped.push({ id: entry.id, reason: 'desktop-only' }); continue; }
     // `- id: x` alone declares nothing. A block with only `config:` or
     // `disabled:` is a real override for a plugin both sides already install,
@@ -78,7 +86,7 @@ export function planPatchSync({ localText, remoteText } = {}) {
     if (MACHINE_SPECIFIC.test(entry.block)) { skipped.push({ id: entry.id, reason: 'machine-specific' }); continue; }
     append.push(entry);
   }
-  return { append, skipped };
+  return { append, skipped, ignored };
 }
 
 /** Entries this machine has and the remote profile does not. */

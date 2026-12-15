@@ -12,8 +12,8 @@ import {
 import { resolveGuestInterpreter, startGuestHost, waitForProfileCard } from './guest-hosts.js';
 import { applyPreferenceSync, planPreferenceSync } from './remote-state.js';
 import {
-  filterLivePids, forwardedUrl, installRemotePlugin as installRemotePluginOverSsh, planDiscoveredSync, publicHost,
-  readRemoteHostCards, readRemoteProfileDependencies, respawnRemoteProcess,
+  dependencyHash, filterLivePids, forwardedUrl, installRemotePlugin as installRemotePluginOverSsh, planDiscoveredSync,
+  publicHost, readRemoteHostCards, readRemoteProfileDependencies, respawnRemoteProcess,
   terminateRemoteProcess, waitForReplacementCard,
 } from './remote-hosts.js';
 import { authenticationCallbacks, InteractionBroker, interactiveHostKeyVerifier } from './interactions.js';
@@ -407,8 +407,6 @@ export class SshRemoteService extends EventEmitter {
     });
     this.interactions = options.interactions ?? new InteractionBroker();
     this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-    this.idleDisconnectMs = Number.isSafeInteger(options.idleDisconnectMs) && options.idleDisconnectMs > 0
-      ? options.idleDisconnectMs : 60_000;
     this.syncTimeoutMs = options.syncTimeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS;
     this.stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
     // Remote plugin upgrades resolve npm `latest` locally; tests may inject a
@@ -442,17 +440,9 @@ export class SshRemoteService extends EventEmitter {
     return timer;
   }
 
-  /**
-   * Runs one server-owned operation and re-arms the idle disconnect after the
-   * slot is released: the suppression that keeps the channel open during the
-   * operation must not leave it open forever once the operation is done.
-   */
+  /** Runs one server-owned operation; the guard refuses a second one per host. */
   async runOperation(hostId, kind, task) {
-    try {
-      return await this.operations.run(hostId, kind, task);
-    } finally {
-      this.scheduleIdleDisconnect(hostId);
-    }
+    return this.operations.run(hostId, kind, task);
   }
 
   /**
@@ -513,6 +503,9 @@ export class SshRemoteService extends EventEmitter {
     // already open keep the same local address after the reconnect.
     runtime.savedForwards = [...(runtime.knownForwards ?? [])];
     runtime.reconnectAttempts = 0;
+    // A connection whose switch is on is a desired state, not a one-off action:
+    // it is redialled even when no forward was holding the channel open.
+    if (!runtime.savedForwards.length && !this.wantsAutoConnect(this.store.get(hostId))) return;
     this.transition(runtime, 'reconnecting');
     this.scheduleGuestReconnect(hostId);
   }
@@ -539,9 +532,13 @@ export class SshRemoteService extends EventEmitter {
         this.publish(hostId);
       } catch (cause) {
         if (this.closed) return;
-        if (attempt >= 6) {
+        // A switched-on connection keeps trying for longer than a forward
+        // restore: it is the state the user asked for, not a convenience.
+        const attempts = this.wantsAutoConnect(this.store.get(hostId)) ? 20 : 6;
+        if (attempt >= attempts) {
           runtime.savedForwards = null;
           this.transition(runtime, 'failed', cause);
+          this.debugLog(`reconnect gave up for ${hostId} after ${attempt} attempt(s): ${cause?.code ?? ''}`);
           return;
         }
         this.scheduleGuestReconnect(hostId);
@@ -560,36 +557,12 @@ export class SshRemoteService extends EventEmitter {
   /** Keeps the legacy single-host view pointed at the upgraded default Host. */
 
   /** Actions connect on demand instead of making the user find the toggle first. */
-  /**
-   * Nothing keeps an idle SSH channel alive: control work reconnects on demand,
-   * and only an open tab's port forward holds the connection.
-   */
-  scheduleIdleDisconnect(hostId) {
-    const runtime = this.runtime(hostId);
-    clearTimeout(runtime.idleTimer);
-    runtime.idleTimer = null;
-    if (this.closed || runtime.operation) return;
-    // An in-flight sync, restart or stop holds the channel open by design.
-    if (this.operations.runningOperation(hostId)) return;
-    if (this.listPorts(hostId).some((forward) => forward.state === 'active')) return;
-    runtime.idleTimer = setTimeout(() => {
-      runtime.idleTimer = null;
-      if (this.closed || this.runtime(hostId).operation) return;
-      if (this.operations.runningOperation(hostId)) return;
-      if (this.listPorts(hostId).some((forward) => forward.state === 'active')) return;
-      const session = this.session(hostId);
-      if (!session.connected) return;
-      void this.disconnect(hostId).catch(() => {});
-    }, this.idleDisconnectMs);
-    runtime.idleTimer.unref?.();
-  }
 
   async ensureConnected(hostId) {
     if (!this.session(hostId).connected) {
       await this.connect(hostId, { background: false });
       if (!this.session(hostId).connected) throw error('HOST_NOT_CONNECTED', 'The SSH host is not connected.');
     }
-    this.scheduleIdleDisconnect(hostId);
   }
 
   async ensureProfileTransport(hostId, { background = false } = {}) {
@@ -636,8 +609,6 @@ export class SshRemoteService extends EventEmitter {
     if (!forward || !Number.isInteger(forward.localPort) || forward.localPort < 1) {
       throw error('TUNNEL_FAILED', 'The port forward did not become active.');
     }
-    clearTimeout(this.runtime(hostId).idleTimer);
-    this.runtime(hostId).idleTimer = null;
     // Remember the ports, not just the live forwards: when the channel drops the
     // forward objects are gone before the close handler runs.
     const known = (this.runtime(hostId).knownForwards ?? []).filter((item) => item.remotePort !== forward.remotePort);
@@ -834,7 +805,6 @@ export class SshRemoteService extends EventEmitter {
       await this.connect(hostId, { background: true }).catch(() => {});
       return run();
     } finally {
-      this.scheduleIdleDisconnect(hostId);
     }
   }
 
@@ -877,13 +847,25 @@ export class SshRemoteService extends EventEmitter {
       // patch, not to this machine's same-name profile (which lags behind).
       const localText = await readLocalProfilePatch(home, 'desktop').catch(() => '');
       const remoteText = await readRemoteProfilePatch(runtime.channel, card.profileId, { signal });
-      const plan = planPatchSync({ localText, remoteText });
-      config = { appended: [], skipped: plan.skipped, backup: null, error: null };
+      // Entries this Host already refused are not re-offered; otherwise every
+      // list would report the same unfixable difference forever.
+      const ignore = this.syncExclusionsFor(hostId, card.profileId, remoteDependencies);
+      const plan = planPatchSync({ localText, remoteText, ignore });
+      config = { appended: [], skipped: plan.skipped, ignored: plan.ignored, dropped: [], backup: null, error: null };
       if (plan.append.length) {
         const applied = await appendRemotePatch(runtime.channel, {
           argv: card.argv, profileId: card.profileId, remoteText, entries: plan.append, signal,
         });
-        config = { ...config, ...applied, skipped: plan.skipped };
+        config = { ...config, ...applied, skipped: plan.skipped, ignored: plan.ignored };
+        // Installing a plugin rewrites the remote dependency map; the exclusions
+        // must be recorded against the map the next list will read, or they
+        // would be discarded as stale and the refused entries retried once more.
+        const after = items.some((item) => item.ok)
+          ? await readRemoteProfileDependencies(runtime.channel, card.profileId, { signal }).catch(() => remoteDependencies)
+          : remoteDependencies;
+        this.rememberSyncExclusions(hostId, card.profileId, after, {
+          dropped: applied.dropped ?? [], appended: applied.appended ?? [],
+        });
       }
     } catch (cause) {
       config = { appended: [], backup: null, error: safeMessage(cause) };
@@ -911,6 +893,13 @@ export class SshRemoteService extends EventEmitter {
         return null;
       });
     }
+    // "Synchronized" means nothing is left that a further sync could apply.
+    try {
+      const record = this.store.get(hostId);
+      if (record && items.every((item) => item.ok !== false) && config.error == null) {
+        this.store.markSynced(hostId);
+      }
+    } catch { /* the timestamp is diagnostics, never a reason to fail a sync */ }
     return {
       ok: true,
       profileId: card.profileId,
@@ -952,8 +941,6 @@ export class SshRemoteService extends EventEmitter {
     if (!forward || !Number.isInteger(forward.localPort) || forward.localPort < 1) {
       throw error('TUNNEL_FAILED', 'The port forward did not become active.');
     }
-    clearTimeout(this.runtime(hostId).idleTimer);
-    this.runtime(hostId).idleTimer = null;
     // Remember the ports, not just the live forwards: when the channel drops the
     // forward objects are gone before the close handler runs.
     const known = (this.runtime(hostId).knownForwards ?? []).filter((item) => item.remotePort !== forward.remotePort);
@@ -1229,14 +1216,12 @@ export class SshRemoteService extends EventEmitter {
    * repeated logins; toggling autoConnect back on makes the record eligible.
    */
   /**
-   * Records written before auto-connect became the default store `false`
-   * explicitly; a host that never connected is migrated by treating it as on.
-   * Once it connects, `lastConnectedAt` marks the preference as real.
+   * The switch is the only source of truth: an explicit `false` keeps the
+   * connection down, because the user turned it off. Records that never carried
+   * the field read as `true` from the record schema's default.
    */
   wantsAutoConnect(record) {
-    if (!record) return false;
-    if (record.autoConnect === true) return true;
-    return record.autoConnect === false && record.lastConnectedAt === null;
+    return record?.autoConnect === true;
   }
 
   scheduleAutoConnect(hostId) {
@@ -1300,7 +1285,6 @@ export class SshRemoteService extends EventEmitter {
     runtime.operation = promise;
     return promise.finally(() => {
       if (runtime.operation === promise) runtime.operation = null;
-      this.scheduleIdleDisconnect(hostId);
     });
   }
 
@@ -1424,15 +1408,49 @@ export class SshRemoteService extends EventEmitter {
       const remoteDependencies = await readRemoteProfileDependencies(runtime.channel, profileId, { signal });
       const plugins = planDiscoveredSync({ localBundles, remoteDependencies }).install.length;
       let config = 0;
+      let unsupported = 0;
       try {
         const localText = await readLocalProfilePatch(home, 'desktop');
         const remoteText = await readRemoteProfilePatch(runtime.channel, profileId, { signal });
-        config = planPatchSync({ localText, remoteText }).append.length;
+        const ignored = this.syncExclusionsFor(hostId, profileId, remoteDependencies);
+        const plan = planPatchSync({ localText, remoteText, ignore: ignored });
+        config = plan.append.length;
+        unsupported = plan.ignored.length;
       } catch { config = 0; }
-      return { plugins, config, aligned: plugins === 0 && config === 0 };
+      return { plugins, config, unsupported, aligned: plugins === 0 && config === 0 };
     } catch {
       return null;
     }
+  }
+
+  /**
+   * The patch entries this profile's Host already refused, unless the remote
+   * dependency set changed since they were learned: a newly installed plugin can
+   * give a previously unknown entry row to land on, so it gets retried once.
+   */
+  /**
+   * Remembers what this sync learned: `dropped` entries stay refused, `appended`
+   * ones are now in the remote file and leave the set. The dependency set the
+   * decision was made under is stored with it (see {@link syncExclusionsFor}).
+   */
+  rememberSyncExclusions(hostId, profileId, remoteDependencies, { dropped = [], appended = [] } = {}) {
+    if (!dropped.length && !appended.length) return;
+    try {
+      const previous = this.store.syncExclusions(hostId, profileId).ids;
+      const next = new Set(previous);
+      for (const id of appended) next.delete(id);
+      for (const id of dropped) next.add(id);
+      this.store.setSyncExclusions(hostId, profileId, { ids: [...next], depsHash: dependencyHash(remoteDependencies) });
+    } catch { /* an exclusion is an optimisation; never fail a sync over it */ }
+  }
+
+  syncExclusionsFor(hostId, profileId, remoteDependencies) {
+    let record;
+    try { record = this.store.get(hostId); } catch { return new Set(); }
+    const stored = record?.syncExclusions?.[profileId];
+    if (!stored || !stored.ids?.length) return new Set();
+    if (stored.depsHash !== dependencyHash(remoteDependencies)) return new Set();
+    return new Set(stored.ids);
   }
 
   /** One running row per profile, built from the Host cards. */
@@ -1466,8 +1484,6 @@ export class SshRemoteService extends EventEmitter {
   async disconnect(hostId) {
     const runtime = this.runtime(hostId);
     this.store.require(hostId);
-    clearTimeout(runtime.idleTimer);
-    runtime.idleTimer = null;
     runtime.intentionalClose = true;
     this.clearReconnect(runtime);
     this.interactions.cancelHost(hostId);

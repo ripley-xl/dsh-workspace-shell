@@ -1,6 +1,6 @@
 {
   "name": "dsh-workspace-shell",
-  "version": "0.5.80",
+  "version": "0.5.82",
   "private": true,
   "type": "module",
   "description": "Plugin-only multi-profile workspace frame for DeepSeek Harness",
@@ -34,12 +34,12 @@
     }
   },
   "engines": {
-    "dsh": ">=0.2.1-rc.5 <0.3.0-0"
+    "dsh": "^0.3.0-rc.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.0.5",
-    "@deepseek-ai/cordis-plugin-loader": "~1.0.6",
-    "@deepseek-ai/dsh-tools": "0.2.1-rc.5"
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/cordis-plugin-loader": "~1.2.0",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.1"
   },
   "dependencies": {
     "dsh-workspace-guest": "file:../guest",

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SlotCore } from '@deepseek-ai/dsh-client-ui-slots';
+import { SlotCore } from '../../helpers/ui-slots.mjs';
 import {
   RIGHTBAR_RECOVERY_DELAYS,
   RIGHTBAR_RECOVERY_SLOTS,

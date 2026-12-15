@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -315,18 +315,18 @@ test('a caller that goes away does not abort an in-flight sync', async (t) => {
   assert.equal(result.restarted.instanceId, 'b'.repeat(32));
 });
 
-test('the idle disconnect waits for a running operation and still fires after it', async (t) => {
-  const { fixture, record, state } = await gatedSyncFixture(t, { holdInstall: true, idleDisconnectMs: 40 });
+test('a running sync holds the channel open and the channel stays after it', async (t) => {
+  const { fixture, record, state } = await gatedSyncFixture(t, { holdInstall: true });
   assert.equal(fixture.service.session(record.id).connected, true);
   const first = fixture.service.syncDiscovered(record.id, { instanceId: INSTANCE });
   await waitFor(() => state.installs === 1);
-  // The 40ms idle timer would have closed the channel long ago without the
-  // operation guard; a running sync must still hold a live transport.
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  await new Promise((resolve) => setTimeout(resolve, 120));
   assert.equal(fixture.service.session(record.id).connected, true, 'an operation keeps the channel open');
   state.release();
   assert.equal((await first).ok, true);
-  await waitFor(() => fixture.service.session(record.id).connected === false, 2_000);
+  // Nothing disconnects on a timer any more: the connection is a desired state.
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(fixture.service.session(record.id).connected, true);
 });
 
 test('sync reports a failed restart instead of claiming the Host came back', async (t) => {
@@ -466,4 +466,95 @@ test('cleanup is refused while a controller-managed Host is running', async (t) 
     fixture.service.cleanupRemoteRuntime(record.id),
     (error) => error.code === 'REMOTE_RUNTIME_IN_USE',
   );
+});
+
+/**
+ * A Host whose loader refuses one of the local patch entries. The entry is
+ * absent from the remote file forever (the Host has no row for it), which is
+ * exactly the case that used to keep the row "out of sync" on every read.
+ */
+async function refusedEntryFixture(t) {
+  const localHome = mkdtempSync(path.join(os.tmpdir(), 'refused-home-'));
+  mkdirSync(path.join(localHome, 'profiles', 'desktop'), { recursive: true });
+  writeFileSync(path.join(localHome, 'profiles', 'desktop', 'cordis.patch.yml'),
+    '- id: local-only-entry\n  disabled: true\n- id: refused-entry\n  disabled: true\n');
+  t.after(() => rmSync(localHome, { recursive: true, force: true }));
+  const fixture = await serviceFixture({
+    localBundles: async () => [],
+  });
+  t.after(fixture.close);
+  fixture.service.localHome = () => localHome;
+  const record = await fixture.store.upsert({ hostAlias: 'p0-test', syncPolicy: { appearance: false } });
+  await fixture.service.connect(record.id);
+  const session = fixture.service.session(record.id);
+  const state = { alive: true, card: card(), patch: '', deps: {}, uploads: 0 };
+  session.channel.upload = async () => { state.uploads += 1; };
+  session.channel.exec = async (request) => {
+    fixture.state.execs.push(request);
+    const script = String(request.args?.[1] ?? '');
+    if (request.command === 'sh' && script.includes('kill -0')) {
+      return { code: 0, stdout: state.alive ? `${state.card.pid}\n` : '', stderr: '' };
+    }
+    if (request.command === 'sh' && /cordis\.patch\.yml/u.test(script)) return { code: 0, stdout: state.patch, stderr: '' };
+    if (request.command === 'sh' && script.includes('profiles/web/package.json')) {
+      return { code: 0, stdout: JSON.stringify({ dependencies: state.deps }), stderr: '' };
+    }
+    if (request.command === 'sh' && script.includes('workspace-hosts')) {
+      return { code: 0, stdout: state.alive ? `${JSON.stringify(state.card)}\n` : '', stderr: '' };
+    }
+    if (request.command === 'sh' && script.includes('nohup')) {
+      state.alive = true;
+      state.card = card({ instanceId: 'b'.repeat(32), pid: 9876, port: 3081 });
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (request.command === 'kill') { state.alive = false; return { code: 0, stdout: '', stderr: '' }; }
+    if (script.includes('printf %s "$HOME"')) return { code: 0, stdout: '/home/user', stderr: '' };
+    if (request.command === 'sh' && script.includes('test -f')) return { code: 1, stdout: 'no', stderr: '' };
+    if (request.command === 'node' && request.args?.includes('--dump-config')) {
+      // The Host keeps the accepted entry and reports the other one as unknown.
+      state.patch = '- id: local-only-entry\n  disabled: true\n';
+      return { code: 0, stdout: '[]\n', stderr: 'patch: entry "refused-entry" not found\n' };
+    }
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  return { fixture, record, state };
+}
+
+test('an entry the Host refuses stops counting as pending after one sync', async (t) => {
+  const { fixture, record, state } = await refusedEntryFixture(t);
+
+  const before = await fixture.service.webList(record.id);
+  assert.equal(before.hosts[0].syncPending, true, 'a really absent entry is pending');
+  assert.equal(before.hosts[0].syncCounts.config, 2);
+
+  const result = await fixture.service.syncDiscovered(record.id, { instanceId: INSTANCE });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.config.appended, ['local-only-entry']);
+  assert.deepEqual(result.config.dropped, ['refused-entry']);
+
+  // The Host accepted one entry and refused the other; the refused one is
+  // remembered, so the row no longer claims there is work to do.
+  const after = await fixture.service.webList(record.id);
+  assert.equal(after.hosts[0].syncPending, false, 'nothing a sync could still apply');
+  assert.equal(after.hosts[0].syncCounts.config, 0);
+  assert.equal(after.hosts[0].syncCounts.unsupported, 1);
+
+  const uploads = state.uploads;
+  // The first sync restarted the Host, so the second one targets its successor.
+  await fixture.service.syncDiscovered(record.id, { instanceId: result.restarted?.instanceId ?? INSTANCE });
+  assert.equal(state.uploads, uploads, 'a second sync rewrites nothing');
+  assert.equal(fixture.store.get(record.id).lastSyncedAt !== null, true, 'the sync is recorded');
+});
+
+test('a changed remote plugin set gives a refused entry another chance', async (t) => {
+  const { fixture, record, state } = await refusedEntryFixture(t);
+  await fixture.service.syncDiscovered(record.id, { instanceId: INSTANCE });
+  assert.equal((await fixture.service.webList(record.id)).hosts[0].syncPending, false);
+
+  // A plugin installed on the remote machine can provide the missing row, so the
+  // remembered refusal is discarded and the entry is offered once more.
+  state.deps = { 'dsh-new-row-provider': '1.0.0' };
+  const retried = await fixture.service.webList(record.id);
+  assert.equal(retried.hosts[0].syncPending, true);
+  assert.equal(retried.hosts[0].syncCounts.config, 1);
 });

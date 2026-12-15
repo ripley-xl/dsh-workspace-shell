@@ -133,6 +133,34 @@ test('a dropped SSH channel reconnects in the background', async (t) => {
   assert.equal(service.publicConnection(record.id).connected, true);
 });
 
+test('a switched-off connection is not redialled after the channel drops', async (t) => {
+  const { SshRemoteService } = await import('../../../packages/manager/src/host/service.js');
+  const { ConnectionStore } = await import('../../../packages/manager/src/host/store.js');
+  const { guestChannel, memoryStorage } = await import('./helpers.mjs');
+  const store = await new ConnectionStore(memoryStorage()).open();
+  const channels = [];
+  const service = new SshRemoteService({
+    store,
+    localVersion: async () => '1.0.0',
+    localBundles: async () => [],
+    localReturnUrl: 'http://127.0.0.1:54542',
+    openGuestChannel: async () => {
+      const channel = guestChannel();
+      channels.push(channel);
+      return { channel, controller: null, transportMode: 'guest' };
+    },
+  });
+  t.after(async () => { await service.close().catch(() => {}); await store.close().catch(() => {}); });
+  // The switch is off, so this connection is not a desired state.
+  const record = await store.upsert({ hostAlias: 'p0-test', autoConnect: false });
+  await service.connect(record.id);
+  assert.equal(channels.length, 1);
+  await channels[0].close();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(channels.length, 1, 'no redial for a connection the user turned off');
+  assert.notEqual(service.publicConnection(record.id).phase, 'reconnecting');
+});
+
 test('a transient transport failure retries once after reconnecting', async (t) => {
   const { SshRemoteService } = await import('../../../packages/manager/src/host/service.js');
   const { ConnectionStore } = await import('../../../packages/manager/src/host/store.js');
@@ -164,7 +192,7 @@ test('a transient transport failure retries once after reconnecting', async (t) 
   assert.equal(dials, 2, 'the retry dials a fresh channel');
 });
 
-test('an idle control channel disconnects and the next call redials', async (t) => {
+test('a connected host stays connected: no idle disconnect, no redial', async (t) => {
   const { SshRemoteService } = await import('../../../packages/manager/src/host/service.js');
   const { ConnectionStore } = await import('../../../packages/manager/src/host/store.js');
   const { guestChannel, memoryStorage } = await import('./helpers.mjs');
@@ -172,7 +200,6 @@ test('an idle control channel disconnects and the next call redials', async (t) 
   let dials = 0;
   const service = new SshRemoteService({
     store,
-    idleDisconnectMs: 40,
     localVersion: async () => '1.0.0',
     localBundles: async () => [],
     localReturnUrl: 'http://127.0.0.1:54542',
@@ -182,8 +209,10 @@ test('an idle control channel disconnects and the next call redials', async (t) 
   const record = await store.upsert({ hostAlias: 'p0-test' });
   await service.connect(record.id);
   assert.equal(service.publicConnection(record.id).connected, true);
-  await new Promise((resolve) => setTimeout(resolve, 120));
-  assert.equal(service.publicConnection(record.id).phase, 'idle');
+  // The switch is the desired state: an idle connection is not closed behind
+  // the user's back, so nothing has to be redialled later.
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(service.publicConnection(record.id).connected, true);
   assert.equal(dials, 1);
 });
 

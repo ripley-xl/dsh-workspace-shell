@@ -3,6 +3,7 @@ import { createSessionHostRegistry, persistenceRoot, sessionIds, sessionHostErro
 import { createSessionViewBroker } from '../src/host/session-views.js';
 import { createTurnEndTracker } from '../src/host/turn-end.js';
 import { createJobStore } from '../src/host/jobs.js';
+import { createAuthenticatedUrlSource } from '../src/host/authenticated-url.js';
 
 export { createJobStore };
 
@@ -31,7 +32,16 @@ export async function readSessionHostInput(request) {
 export async function apply(ctx) {
   const broker = createSessionViewBroker();
   ctx.effect(() => () => broker.dispose(), 'workspace session views');
-  const webServer = ctx.get('webServer');
+  // The attach hand-off needs this Host's page URL with whatever credential its
+  // authentication provider publishes; DSH 0.3 no longer offers
+  // `ctx.connection.authenticatedUrl`, so the announced entry URL is the source.
+  // The Web Server row can mount after this plugin (0.3 boots Client-oriented
+  // rows in a different order), so the source learns its origin on demand; its
+  // listener is installed now, before the Web App announces itself.
+  const attachSource = createAuthenticatedUrlSource(ctx, () => {
+    try { return ctx.get('webServer')?.getOrigin() ?? null; } catch { return null; }
+  });
+  ctx.effect(() => () => attachSource.dispose(), 'workspace session Host attach URL');
   // /tmp keeps Unix socket names below the platform limit even with long home paths.
   const scope = createHash('sha256').update(ctx.profileContext.home).digest('hex').slice(0, 16);
   const registry = await createSessionHostRegistry({
@@ -39,7 +49,7 @@ export async function apply(ctx) {
     storageRoot: persistenceRoot(ctx),
     profile: ctx.profileContext.name,
     owns: (id) => Boolean(ctx.agents.get(id)),
-    attachUrl: webServer ? () => ctx.connection.authenticatedUrl(webServer.getOrigin() + '/') : undefined,
+    attachUrl: () => attachSource.url(),
     views: (windowId) => broker.list(windowId),
     command: (viewId, command, signal) => broker.command(viewId, command, signal),
   });

@@ -87,7 +87,15 @@ function findFrameClasses(document) {
     const nodes = [...frame.children];
     if (keys.filter((key) => !['frame', 'leadingSeat'].includes(key)).every((key) => nodes.some((node) => node.classList.contains(prefix + '_' + key)))) return make(prefix);
   }
-  const selectors = [document.querySelector('style[data-plugin-css="@deepseek-ai/dsh-client-ui-layout/AppFrame.module.css"]')?.textContent ?? ''];
+  // DSH 0.2.2-rc.2 moved generated styles onto `data-plugin` + `data-path` and
+  // renamed CSS Modules classes from `_<local>_<hash>` to `<hash>_<local>`; the
+  // older tag and naming are still accepted for profiles on an earlier release.
+  const selectors = [];
+  const legacyStyle = document.querySelector('style[data-plugin-css="@deepseek-ai/dsh-client-ui-layout/AppFrame.module.css"]');
+  if (legacyStyle?.textContent) selectors.push(legacyStyle.textContent);
+  for (const node of document.querySelectorAll('style[data-plugin="@deepseek-ai/dsh-client-ui-layout"][data-path]')) {
+    if (node.getAttribute('data-path')?.endsWith('AppFrame.module.css')) selectors.push(node.textContent ?? '');
+  }
   let remaining = 20000;
   const visit = (rules, depth = 0) => {
     if (depth > 8) return;
@@ -118,8 +126,10 @@ return {
     const embedded = [window.location.search, (window.location.hash ?? '').slice(1)].some((value) => new URLSearchParams(value).get('workspaceShellEmbedded') === '1');
     // Session status arrives from a service other plugins provide; waiting for it
     // keeps a profile without that UI domain from holding the whole Shell back.
+    // DSH 0.3 splits the status table into its own `uiSession.sessionStatus`
+    // service, which must be injected before it can be read.
     const withUiSession = (callback) => {
-      if (typeof ctx.inject === 'function') ctx.inject(['uiSession'], callback);
+      if (typeof ctx.inject === 'function') ctx.inject(['uiSession', 'uiSession.sessionStatus'], callback);
       else callback(ctx);
     };
     if (embedded) {
@@ -203,10 +213,20 @@ return {
       getController: () => controller, chromeTabs, launcher: launcherModule,
     });
     ctx.effect(() => {
+      // DSH 0.3 mounts the Client plugins before the stock frame's first render,
+      // so the class probe can legitimately find no frame yet. Retry for a while
+      // instead of retiring the adapter for the rest of the page.
+      let frameDeadline = 0;
       controller = installFrameAdapter(ctx.slots, views.makeView, (entry) => {
         const code = Function.prototype.toString.call(entry.component);
         const current = findFrameClasses(document);
-        if (!current || !code.includes('data-shell-overlay') || !code.includes('data-sidebar-collapsed')) return false;
+        if (!code.includes('data-shell-overlay') || !code.includes('data-sidebar-collapsed')) return false;
+        if (!current) {
+          const now = Date.now();
+          if (!frameDeadline) frameDeadline = now + 10_000;
+          if (now < frameDeadline) setTimeout(() => { try { controller?.setEnabled(true); } catch { /* Retry is best effort. */ } }, 100);
+          return false;
+        }
         Object.assign(classes, current);
         return true;
       });

@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { promises as nodeFs } from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { readTuiDeclaration, tuiAdapter, tuiEnvironment, tuiPackageName } from './tui-adapters.js';
 import { parseCommandLine } from './command-line.js';
@@ -94,7 +93,7 @@ function throwIfAborted(signal) {
 }
 
 function identifier(value, label) {
-  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(value) || value === '.' || value === '..') {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(value)) {
     throw failure(label === 'profile' ? 'PROFILE_NOT_FOUND' : 'INVALID_INPUT');
   }
   return value;
@@ -343,18 +342,21 @@ export function createLocalRuntimeService(options) {
     return cwdPromise;
   }
 
+  async function readJsonFile(file, maxBytes, code) {
+    const info = await fs.stat(file);
+    if (!info.isFile() || info.size > maxBytes) throw failure(code);
+    try {
+      return JSON.parse(await fs.readFile(file, 'utf8'));
+    } catch {
+      throw failure(code);
+    }
+  }
+
   async function readPackage(directory) {
     const root = await realDirectory(directory);
     const manifestPath = await fs.realpath(path.join(root, 'package.json'));
     if (!contained(root, manifestPath)) throw failure('PROFILE_NOT_FOUND');
-    const info = await fs.stat(manifestPath);
-    if (!info.isFile() || info.size > MAX_PACKAGE_BYTES) throw failure('PROFILE_NOT_FOUND');
-    let manifest;
-    try {
-      manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
-    } catch {
-      throw failure('PROFILE_NOT_FOUND');
-    }
+    const manifest = await readJsonFile(manifestPath, MAX_PACKAGE_BYTES, 'PROFILE_NOT_FOUND');
     if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw failure('PROFILE_NOT_FOUND');
     return { root, manifest, manifestPath };
   }
@@ -387,14 +389,7 @@ export function createLocalRuntimeService(options) {
       if (adapter.packageName === null) return;
       const expectedVersion = adapter.flavor === 'dsh-tui' ? expectedTuiVersion : expectedPiTuiVersion;
       const packagePath = await fs.realpath(path.join(profile.dir, 'node_modules', ...adapter.packageName.split('/'), 'package.json'));
-      const info = await fs.stat(packagePath);
-      if (!info.isFile() || info.size > MAX_PACKAGE_BYTES) throw failure('TUI_NOT_INSTALLED');
-      let manifest;
-      try {
-        manifest = JSON.parse(await fs.readFile(packagePath, 'utf8'));
-      } catch {
-        throw failure('TUI_NOT_INSTALLED');
-      }
+      const manifest = await readJsonFile(packagePath, MAX_PACKAGE_BYTES, 'TUI_NOT_INSTALLED');
       if (manifest?.name !== adapter.packageName || manifest?.version !== expectedVersion) throw failure('TUI_NOT_INSTALLED');
     } catch (error) {
       throw safe(error, 'TUI_NOT_INSTALLED');
@@ -535,7 +530,8 @@ export function createLocalRuntimeService(options) {
   function upgradeFields(profileId, version, runtimeId, { probe = true } = {}) {
     const entry = upgrades && probe ? checkEntry(profileId, version) : null;
     const upgrade = upgrades ? upgrades.state({ profileId, runtimeId: runtimeId ?? null }) : null;
-    if (upgrade?.phase === 'done' && (runtimeId === null || runtimeId === undefined)) {
+    const noRuntime = runtimeId === null || runtimeId === undefined;
+    if (upgrade?.phase === 'done' && noRuntime) {
       // The current Host keeps running the code it booted with; other profiles
       // are not running yet, so a fresh CLI probe is enough to clear the row.
       if (profileId === profileContext.name) suppressedUpgrades.add(profileId);
@@ -548,7 +544,7 @@ export function createLocalRuntimeService(options) {
     const alignPending = profileId === 'web' && entry?.alignPending === true;
     const running = upgrade?.phase === 'running';
     const upgradeAvailable = Boolean(upgrades) && known && !checking && !running
-      && !(runtimeId === null || runtimeId === undefined ? suppressedUpgrades.has(profileId) : false)
+      && !(noRuntime && suppressedUpgrades.has(profileId))
       && (newer || alignPending);
     return {
       dshVersion: known ? version : null,
@@ -609,12 +605,31 @@ export function createLocalRuntimeService(options) {
     }
   }
 
-  async function replacementCard(record) {
-    const listed = await hostDiscovery.listHostCards({ home: profilesHome });
-    const hosts = Array.isArray(listed?.hosts) ? listed.hosts : [];
+  function hostsOf(listed) {
+    return Array.isArray(listed?.hosts) ? listed.hosts : [];
+  }
+
+  function loadHostCards() {
+    return hostDiscovery.listHostCards({ home: profilesHome });
+  }
+
+  async function safeHostCards() {
+    try {
+      return hostsOf(await loadHostCards());
+    } catch {
+      return null;
+    }
+  }
+
+  function findHostCard(hosts, record, requireUrl = false) {
     return hosts.find((host) => host && host.hostKey === record.id
       && Number.isInteger(host.pid) && host.pid !== record.pid
-      && typeof host.url === 'string') ?? null;
+      && (!requireUrl || typeof host.url === 'string')) ?? null;
+  }
+
+  async function replacementCard(record) {
+    const hosts = hostsOf(await loadHostCards());
+    return findHostCard(hosts, record, true);
   }
 
   function adoptCard(record, card) {
@@ -643,10 +658,9 @@ export function createLocalRuntimeService(options) {
   // the Shell pointing at a URL that no longer exists.
   async function refreshAdopted(record) {
     if (record?.adopted !== true || !ACTIVE_PHASES.has(record.phase)) return;
-    let listed;
-    try { listed = await hostDiscovery.listHostCards({ home: profilesHome }); } catch { return; }
-    const card = (Array.isArray(listed?.hosts) ? listed.hosts : [])
-      .find((host) => host?.hostKey === record.id && Number.isInteger(host.pid) && host.pid !== record.pid);
+    const hosts = await safeHostCards();
+    if (!hosts) return;
+    const card = findHostCard(hosts, record);
     if (!card) return;
     adoptCard(record, card);
   }
@@ -657,13 +671,14 @@ export function createLocalRuntimeService(options) {
   function restart(record) {
     const controller = new AbortController();
     record.restartController = controller;
+    const stopped = () => controller.signal.aborted || disposed;
     const task = (async () => {
       const deadline = Date.now() + restartWaitMs;
       try {
         for (;;) {
-          if (controller.signal.aborted || disposed) return;
+          if (stopped()) return;
           const card = await replacementCard(record).catch(() => null);
-          if (controller.signal.aborted || disposed) return;
+          if (stopped()) return;
           if (card) {
             if (adoptCard(record, card)) return;
           }
@@ -674,7 +689,7 @@ export function createLocalRuntimeService(options) {
       } catch {
         // A discovery failure ends the wait; it must never surface as a crash.
       }
-      if (controller.signal.aborted || disposed) return;
+      if (stopped()) return;
       record.phase = 'exited';
       notify(record);
       pruneRecords();
@@ -732,9 +747,9 @@ export function createLocalRuntimeService(options) {
       } else {
         await record.handle.terminate();
       }
-      await record.handle.done.catch(() => null);
+      const outcome = await record.handle.done.catch(() => null);
       if (record.kind === 'tui') await record.outputTask?.catch(() => null);
-      record.exit = publicExit(await record.handle.done.catch(() => null));
+      record.exit = publicExit(outcome);
       record.phase = 'exited';
       notify(record);
       pruneRecords();
@@ -1070,13 +1085,8 @@ export function createLocalRuntimeService(options) {
   // opened, never stopped or upgraded, and their authenticated URL stays
   // private until `attachDiscovered`.
   async function discoveredRows() {
-    let listed;
-    try {
-      listed = await hostDiscovery.listHostCards({ home: profilesHome });
-    } catch {
-      return [];
-    }
-    const hosts = Array.isArray(listed?.hosts) ? listed.hosts : [];
+    const hosts = await safeHostCards();
+    if (!hosts) return [];
     const active = new Set([...records.values()]
       .filter((record) => ACTIVE_PHASES.has(record.phase))
       .map((record) => record.id));
@@ -1166,13 +1176,8 @@ export function createLocalRuntimeService(options) {
     async attachDiscovered({ instanceId, ownerId } = {}) {
       if (typeof instanceId !== 'string' || !/^[a-f0-9]{32}$/u.test(instanceId)) throw failure('INVALID_INPUT');
       identifier(ownerId, 'owner');
-      let listed;
-      try {
-        listed = await hostDiscovery.listHostCards({ home: profilesHome });
-      } catch {
-        listed = null;
-      }
-      const host = (Array.isArray(listed?.hosts) ? listed.hosts : [])
+      const hosts = await safeHostCards();
+      const host = (hosts ?? [])
         .find((item) => item?.instanceId === instanceId && typeof item.url === 'string');
       if (!host) throw failure('RUNTIME_NOT_FOUND');
       return { runtimeId: `${DISCOVERED_PREFIX}${host.instanceId}`, url: host.url };

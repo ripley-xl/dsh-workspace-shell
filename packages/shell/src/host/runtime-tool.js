@@ -74,14 +74,9 @@ function safeError(error) {
   return errorResult(code);
 }
 
-function invalidUnless(value, condition) {
-  return value === undefined || condition ? null : 'INVALID_INPUT';
-}
-
 function normalizeInput(args) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) return { error: 'INVALID_INPUT' };
-  for (const key of Object.keys(args)) if (!INPUT_FIELDS.has(key)) return { error: 'INVALID_INPUT' };
-  if (!OPERATIONS.includes(args.operation)) return { error: 'INVALID_INPUT' };
+  if (Object.keys(args).some((key) => !INPUT_FIELDS.has(key)) || !OPERATIONS.includes(args.operation)) return { error: 'INVALID_INPUT' };
   const operation = args.operation;
   const neutral = { ...args };
   for (const key of ['profile', 'cwd', 'id']) if (neutral[key] === '') delete neutral[key];
@@ -90,29 +85,14 @@ function normalizeInput(args) {
     if (neutral.rows === 24) delete neutral.rows;
   }
   args = neutral;
-  if (operation === 'list') {
-    for (const key of ['profile', 'cwd', 'id', 'cols', 'rows']) {
-      const error = invalidUnless(args[key], false);
-      if (error) return { error };
-    }
-    return { operation };
-  }
+  const absent = (...keys) => keys.every((key) => args[key] === undefined);
+  if (operation === 'list') return absent('profile', 'cwd', 'id', 'cols', 'rows') ? { operation } : { error: 'INVALID_INPUT' };
   if (operation === 'stop') {
-    if (!identifier(args.id)) return { error: 'INVALID_INPUT' };
-    for (const key of ['profile', 'cwd', 'cols', 'rows']) {
-      const error = invalidUnless(args[key], false);
-      if (error) return { error };
-    }
+    if (!identifier(args.id) || !absent('profile', 'cwd', 'cols', 'rows')) return { error: 'INVALID_INPUT' };
     return { operation, id: args.id };
   }
   if (!identifier(args.profile) || args.id !== undefined) return { error: 'INVALID_INPUT' };
-  if (operation === 'start_web') {
-    for (const key of ['cwd', 'cols', 'rows']) {
-      const error = invalidUnless(args[key], false);
-      if (error) return { error };
-    }
-    return { operation, profile: args.profile };
-  }
+  if (operation === 'start_web') return absent('cwd', 'cols', 'rows') ? { operation, profile: args.profile } : { error: 'INVALID_INPUT' };
   if (!safePath(args.cwd)) return { error: 'INVALID_INPUT' };
   const cols = args.cols ?? 80;
   const rows = args.rows ?? 24;
@@ -214,27 +194,25 @@ async function execute(service, input, exec) {
     }
     const { error } = await candidateFor(service, ownerId, args.profile, args.operation);
     if (error) return errorResult(error);
-    if (args.operation === 'start_web') {
-      const opened = await service.openWeb({
+    const isWeb = args.operation === 'start_web';
+    const opened = await (isWeb
+      ? service.openWeb({
         profileId: args.profile,
         ownerId,
         confirmIndependentHost: true,
         signal: exec.signal,
-      });
-      if (!identifier(opened?.runtimeId)) return errorResult('INVALID_RUNTIME_RESULT');
-      return { status: 'started', operation: 'start_web', id: opened.runtimeId, profile: args.profile, hint: TAB_HINT };
-    }
-    const opened = await service.openTui({
-      profileId: args.profile,
-      ownerId,
-      cwd: args.cwd,
-      cols: args.cols,
-      rows: args.rows,
-      confirmIndependentHost: true,
-      signal: exec.signal,
-    });
+      })
+      : service.openTui({
+        profileId: args.profile,
+        ownerId,
+        cwd: args.cwd,
+        cols: args.cols,
+        rows: args.rows,
+        confirmIndependentHost: true,
+        signal: exec.signal,
+      }));
     if (!identifier(opened?.runtimeId)) return errorResult('INVALID_RUNTIME_RESULT');
-    return { status: 'started', operation: 'start_tui', id: opened.runtimeId, profile: args.profile, hint: TAB_HINT };
+    return { status: 'started', operation: args.operation, id: opened.runtimeId, profile: args.profile, hint: TAB_HINT };
   } catch (error) {
     return safeError(error);
   }

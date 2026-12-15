@@ -62,6 +62,33 @@ function syncPolicy(value = {}) {
   };
 }
 
+const PROFILE_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const PATCH_ENTRY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+
+/**
+ * Patch entries a Host refused, remembered per profile. Without this the plan
+ * re-proposes them forever: the entry is absent from the remote file because the
+ * Host rejects it, so "missing" can never become "present". `depsHash` ties the
+ * exclusions to the remote dependency set they were learned under, so a later
+ * plugin install on that machine gives the entries another chance.
+ */
+function syncExclusions(value) {
+  if (value === undefined || value === null) return {};
+  object(value, 'syncExclusions');
+  const result = {};
+  for (const [profileId, entry] of Object.entries(value).slice(0, 32)) {
+    if (!PROFILE_KEY.test(profileId)) continue;
+    object(entry, `syncExclusions.${profileId}`);
+    const ids = Array.isArray(entry.ids)
+      ? [...new Set(entry.ids.filter((id) => typeof id === 'string' && PATCH_ENTRY_ID.test(id)))].slice(0, 256)
+      : [];
+    const depsHash = entry.depsHash === undefined || entry.depsHash === null
+      ? null : string(entry.depsHash, `syncExclusions.${profileId}.depsHash`, { max: 128 });
+    if (ids.length || depsHash) result[profileId] = { ids, depsHash };
+  }
+  return result;
+}
+
 function timestamp(value, label, { nullable = false } = {}) {
   if (nullable && value === null) return null;
   const result = string(value, label, { max: 64 });
@@ -90,6 +117,7 @@ export function validateConnectionRecord(value) {
     syncPolicy: syncPolicy(value.syncPolicy),
     lastConnectedAt: timestamp(value.lastConnectedAt, 'lastConnectedAt', { nullable: true }),
     lastSyncedAt: timestamp(value.lastSyncedAt, 'lastSyncedAt', { nullable: true }),
+    syncExclusions: syncExclusions(value.syncExclusions),
     createdAt: timestamp(value.createdAt, 'createdAt'),
     updatedAt: timestamp(value.updatedAt, 'updatedAt'),
   };
@@ -121,6 +149,7 @@ function editable(input, existing, now, id) {
     syncPolicy: input.syncPolicy === undefined ? existing?.syncPolicy : input.syncPolicy,
     lastConnectedAt: existing?.lastConnectedAt ?? null,
     lastSyncedAt: existing?.lastSyncedAt ?? null,
+    syncExclusions: existing?.syncExclusions ?? {},
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   });
@@ -210,6 +239,27 @@ export class ConnectionStore {
 
   markSynced(id) {
     return this.update(id, (record) => ({ ...record, lastSyncedAt: this.now() }));
+  }
+
+  /** Entries this profile's Host refuses, learned from an earlier sync. */
+  syncExclusions(id, profileId) {
+    return this.require(id).syncExclusions[profileId] ?? { ids: [], depsHash: null };
+  }
+
+  /**
+   * Replaces the exclusion set for one profile. `depsHash` records the remote
+   * dependency set the set was learned under; a different hash means the set is
+   * stale and the caller passes an empty one instead.
+   */
+  setSyncExclusions(id, profileId, { ids = [], depsHash = null } = {}) {
+    if (!PROFILE_KEY.test(profileId)) throw invalid('profileId must be a profile identifier.');
+    const next = [...new Set(ids)];
+    return this.update(id, (record) => {
+      const all = { ...record.syncExclusions };
+      if (next.length || depsHash) all[profileId] = { ids: next, depsHash };
+      else delete all[profileId];
+      return { ...record, syncExclusions: all };
+    });
   }
 
   clearInstance(id) {

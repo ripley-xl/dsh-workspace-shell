@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createShellPlugin, createWorkspaceSelection } from '../../../packages/shell/src/entry.js';
-import { SlotCore } from '@deepseek-ai/dsh-client-ui-slots';
+import { SlotCore } from '../../helpers/ui-slots.mjs';
 import { frameSeats, installFrameAdapter, matchesFrameEntry } from '../../../packages/shell/src/adapter.js';
 
 // Registry, declaration teardown, shadowing, and microtask delivery are the real

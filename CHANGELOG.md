@@ -1,5 +1,39 @@
 # Changelog
 
+## dsh-workspace-shell 0.5.82 · dsh-workspace-guest 0.6.5 · @local/dsh-ssh-remote 0.4.31（2026-12-13）
+
+- **适配 DSH 0.3.0-rc.1。** 三个包的 `engines.dsh` 改为 `^0.3.0-rc.1`，peer 依赖跟进 cordis 4.2.0 与 cordis-plugin-loader 1.2.0。之前的范围把 0.3.0 整条线拒之门外，插件在升级后的 Desktop 上根本不会加载。
+- **Guest 不再依赖已被删除的 `ctx.connection.authenticatedUrl`。** 0.3.0 把登录令牌收进认证插件内部，Host 卡片与跨 Host 接入改从 `webserver/entry-url` 捕获认证插件发布的带 `token` 的本机入口 URL；捕获不到（例如 Desktop 用自己的私有 cookie 认证）时退回纯 origin，行为与旧版一致。捕获在插件挂载时就开始，Web Server 稍后才挂载也能拿到。
+- **Client 端补 `uiSession.sessionStatus` 注入。** 0.2.2-rc.2 起会话状态表是独立服务，未注入就读取会抛错。Shell 的通知监控改为可选注入两个服务，Guest 的通知桥改为在注入子作用域里创建；缺少状态表时只少通知，其余功能照常。
+- **AppFrame 样式探测跟进 0.2.2-rc.2 的新写法。** 生成的样式标签从 `data-plugin-css` 改为 `data-plugin` + `data-path`，CSS Modules 类名从 `_<local>_<hash>` 改为 `<hash>_<local>`；两种写法都识别。
+- **修复 0.3.0 上帧适配器不生效。** 0.3.0 先挂载 Client 插件、后渲染首帧，适配器首次校验时 DOM 里还没有 AppFrame，旧代码一次失败就永久放弃。现在在 10 秒内按 100 ms 重试，帧出现后正常接管。
+- **测试跟随新包结构。** SlotCore 改为从 `dsh-client-ui-slots/client` 产物加载（0.3.0 的包根只是空的 Host 入口）；新增 entry-url 捕获（含后注册的 Token 监听器、跨 origin 忽略、延迟 origin）、状态服务注入、通知桥降级测试。
+- 新增回归说明：`test/p2/session-host-boot.test.mjs` 的全局 CLI 锚点若早于包声明的范围会跳过并给出原因，0.3.x 的真实校验由 Desktop 自带 CLI 承担。
+
+### 升级方式
+
+```sh
+dsh plugin --profile desktop add /path/to/dsh-workspace-shell-0.5.82.tgz
+```
+
+装好后完全退出并重开 DSH Desktop；远端 Guest 用同一份 `dsh-workspace-guest@0.6.5`。
+
+## dsh-workspace-shell 0.5.81 · dsh-workspace-guest 0.6.4 · @local/dsh-ssh-remote 0.4.30（2026-11-19）
+
+- **连接开关改为期望状态，手动连接与刷新按钮删除。** 打开开关即连接（走可交互路径，能弹认证提示），连接成功后才写入 `autoConnect`；失败则把开关拨回并显示错误，不再出现「开关亮着但没连上」。关闭开关会断开 SSH，远端 Host 保持运行。
+- **去掉空闲断开。** 连接不再因为 60 秒没有活跃端口转发而自动断开；需要断开时用开关或菜单。
+- **掉线自动重连。** 开关为开的连接在通道断开后按退避重连（上限 20 次，间隔封顶 30 秒），开关为关的连接不重连。
+- **面板自动刷新。** 移除「刷新 Web Host」与「连接并刷新」两个按钮。面板在前台且当前来源是 SSH 时固定周期刷新（连接中 1.5 秒、就绪后 5 秒），切回页面立即刷新一次，连接刚就绪时立刻补一次列表读取；页面隐藏或切到其它来源时不轮询，避免空转的 SSH exec。
+- **「同步并更新」在确认无需同步后隐藏。** 判据改为「还有可应用的差异」：远端加载器拒绝的 patch 条目会被记住（按远端依赖集合取指纹），不再每次列表都重复提议，因此同一次同步之后按钮消失。远端插件集合变化时会清空这份记忆，让条目再试一次。`lastSyncedAt` 现在真的会被写入。
+- **同步结果不再谎称已对齐。** 被拒绝的条目以「N 项配置被跳过：远端没有对应的插件行」显示在行内。
+- 新增/更新测试：拒绝条目的收敛与重试、开关连接与失败回拨、无空闲断开、掉线重连与关闭态不重连、面板自刷新与暂停、去掉两个按钮的断言。
+
+### 升级方式
+
+```sh
+dsh plugin --profile desktop add dsh-workspace-shell@0.5.81
+```
+
 ## dsh-workspace-shell 0.5.80 · dsh-workspace-guest 0.6.4 · @local/dsh-ssh-remote 0.4.29（2026-11-19）
 
 - **修复 0.5.79 未能解决的同一个故障：SSE 事件通道让排空永远等不完。** DSH Desktop 的排空实现是 `ctx.on('connection/request', ... await next())`，官方注释写明 `next()` 要等到 **响应完成**。`GET /api/ssh-remote/events` 是常驻的 `text/event-stream`：客户端一加载扩展就打开 `EventSource`，这条响应永不结束，于是每次点「安装更新」都必然等满 10 秒报 `desktop update: task inspection timed out`。0.5.79 把长事务改成 job 后仍失败，原因就在这里——job 化解决的是「响应慢」，这条是「响应永不结束」。

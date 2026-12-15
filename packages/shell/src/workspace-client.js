@@ -17,11 +17,12 @@ export function createWorkspaceClient(deps) {
     ? deps.createWebTiming({ limit: 8, ...(typeof deps.now === 'function' ? { now: deps.now } : {}) })
     : inertTiming;
   const fetcher = deps.fetch ?? window.fetch.bind(window);
+  const CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
   const error = (code) => Object.assign(new Error(code), { code });
   const codeOf = (value) => {
     let code;
     try { code = typeof value === 'string' ? value : value?.code; } catch {}
-    return /^[A-Z][A-Z0-9_]{0,63}$/.test(code ?? '') ? code : 'WORKSPACE_REQUEST_FAILED';
+    return CODE.test(code ?? '') ? code : 'WORKSPACE_REQUEST_FAILED';
   };
   const identifier = (value) => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
   let fallbackSequence = 0;
@@ -31,6 +32,11 @@ export function createWorkspaceClient(deps) {
       if (typeof value === 'string' && value) return value;
     } catch { /* Fall back to a monotonic identifier. */ }
     return 'id-' + (++fallbackSequence);
+  };
+  const emit = (set) => {
+    for (const listener of [...set]) {
+      try { listener(); } catch {}
+    }
   };
   const listeners = new Set();
   const connectionListeners = new Set();
@@ -84,6 +90,7 @@ export function createWorkspaceClient(deps) {
       void close(id).catch((cause) => { if (!disposed) publish({ ...infoValue, errorCode: codeOf(cause) }); });
     },
   });
+  const tabById = (id) => tabs.getSnapshot().tabs.find((tab) => tab.id === id);
   // The strip already reorders live; this block only remembers the result. Identities
   // are bounded, non-secret tokens; a missing Host store degrades to "append".
   const ORDER_DEBOUNCE_MS = 300;
@@ -189,7 +196,7 @@ export function createWorkspaceClient(deps) {
   let appearanceHydrating = null;
   const notifyAppearance = () => {
     appearanceRevision = Object.freeze({ revision: appearanceRevision.revision + 1 });
-    for (const listener of [...appearanceListeners]) { try { listener(); } catch {} }
+    emit(appearanceListeners);
   };
   const appearance = Object.freeze({
     getSnapshot: () => appearanceRevision,
@@ -241,7 +248,7 @@ export function createWorkspaceClient(deps) {
   }
   async function setTabAppearance(id, value) {
     if (disposed) throw error('WORKSPACE_DISPOSED');
-    const tab = tabs.getSnapshot().tabs.find((item) => item.id === id);
+    const tab = tabById(id);
     const identity = appearanceIdentity(tab);
     if (!appearanceMemory || !identity) throw error('TAB_APPEARANCE_UNAVAILABLE');
     await hydrateAppearance();
@@ -270,11 +277,11 @@ export function createWorkspaceClient(deps) {
   }
   const publish = (value) => {
     infoValue = Object.freeze({ currentHost: null, ...value });
-    for (const listener of [...listeners]) { try { listener(); } catch {} }
+    emit(listeners);
   };
   const publishConnections = (value) => {
     sshConnections = Object.freeze(value);
-    for (const listener of [...connectionListeners]) { try { listener(); } catch {} }
+    emit(connectionListeners);
   };
   const info = Object.freeze({ getSnapshot: () => infoValue, subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); } });
   const connections = Object.freeze({
@@ -349,7 +356,7 @@ export function createWorkspaceClient(deps) {
   const mapUpgrade = (value) => {
     if (!value || typeof value !== 'object' || !UPGRADE_PHASES.has(value.phase)) return null;
     const step = UPGRADE_STEPS.has(value.step) ? value.step : null;
-    const errorCode = typeof value.error === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value.error) ? value.error : null;
+    const errorCode = typeof value.error === 'string' && CODE.test(value.error) ? value.error : null;
     const ignoredBuilds = Array.isArray(value.ignoredBuilds)
       ? value.ignoredBuilds.filter((name) => typeof name === 'string' && /^[A-Za-z0-9@/._#%+:~-]{1,512}$/.test(name)).slice(0, 32)
       : [];
@@ -444,11 +451,15 @@ export function createWorkspaceClient(deps) {
     return ok && !disposed && ticket === navigation;
   }
   const forget = (id) => {
-    const tab = tabs.getSnapshot().tabs.find((item) => item.id === id);
+    const tab = tabById(id);
     if (tab) sshSpecs.delete(tab.key);
     tabProviders.delete(id);
     launchers.delete(id);
     sshTabs.delete(id);
+  };
+  const restoreLocal = () => {
+    wantedLocal = true;
+    return gate.setLocal(!overlayOpen);
   };
   async function close(id) {
     if (disposed || id === 'local') return false;
@@ -468,30 +479,31 @@ export function createWorkspaceClient(deps) {
   // only owns the entry (the tab menu) and the transport to that Guest.
   async function restartTab(tabId, mode) {
     if (disposed) throw error('WORKSPACE_DISPOSED');
-    const tab = tabs.getSnapshot().tabs.find((item) => item.id === tabId);
+    const tab = tabById(tabId);
     if (!tab) throw error('TAB_NOT_FOUND');
     if (tab.kind !== 'profile-ui' || tab.id === 'local') throw error('TAB_RESTART_UNSUPPORTED');
     if (mode !== 'now' && mode !== 'wait') throw error('TAB_RESTART_INVALID_MODE');
     const value = await tabs.invoke(tabId, 'restartHost', mode);
     if (value?.ok === true) return true;
-    const code = typeof value?.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value.code) ? value.code : 'HOST_RESTART_UNAVAILABLE';
-    throw Object.assign(new Error(code), { code });
+    throw error(typeof value?.code === 'string' && CODE.test(value.code) ? value.code : 'HOST_RESTART_UNAVAILABLE');
   }
   const offTabs = tabs.subscribe(() => {
     const snapshot = tabs.getSnapshot();
+    const hasId = (id) => snapshot.tabs.some((tab) => tab.id === id);
+    const hasKey = (key) => snapshot.tabs.some((tab) => tab.key === key);
     let orderRemoved = false;
-    for (const id of tabProviders.keys()) if (!snapshot.tabs.some((tab) => tab.id === id)) tabProviders.delete(id);
-    for (const id of launchers.keys()) if (!snapshot.tabs.some((tab) => tab.id === id)) launchers.delete(id);
-    for (const id of sshTabs.keys()) if (!snapshot.tabs.some((tab) => tab.id === id)) sshTabs.delete(id);
+    for (const id of tabProviders.keys()) if (!hasId(id)) tabProviders.delete(id);
+    for (const id of launchers.keys()) if (!hasId(id)) launchers.delete(id);
+    for (const id of sshTabs.keys()) if (!hasId(id)) sshTabs.delete(id);
     for (const id of orderKeys.keys()) {
-      if (snapshot.tabs.some((tab) => tab.id === id)) continue;
+      if (hasId(id)) continue;
       orderKeys.delete(id);
       orderRemoved = true;
     }
-    for (const key of sshSpecs.keys()) if (!snapshot.tabs.some((tab) => tab.key === key)) sshSpecs.delete(key);
-    for (const key of terminalCwds.keys()) if (!snapshot.tabs.some((tab) => tab.key === key)) terminalCwds.delete(key);
-    for (const key of webCwdReaders.keys()) if (!snapshot.tabs.some((tab) => tab.key === key)) webCwdReaders.delete(key);
-    for (const key of webRuntimeIds.keys()) if (!snapshot.tabs.some((tab) => tab.key === key)) webRuntimeIds.delete(key);
+    for (const key of sshSpecs.keys()) if (!hasKey(key)) sshSpecs.delete(key);
+    for (const key of terminalCwds.keys()) if (!hasKey(key)) terminalCwds.delete(key);
+    for (const key of webCwdReaders.keys()) if (!hasKey(key)) webCwdReaders.delete(key);
+    for (const key of webRuntimeIds.keys()) if (!hasKey(key)) webRuntimeIds.delete(key);
     // A close keeps the identity's remembered slot for the next open.
     if (orderRemoved) syncOrder();
     syncViews();
@@ -549,7 +561,7 @@ export function createWorkspaceClient(deps) {
     try { id = tabs.open(merged); }
     catch (cause) {
       token?.fail(codeOf(cause));
-      if (tabs.getSnapshot().activeId === 'local') { wantedLocal = true; await gate.setLocal(!overlayOpen); }
+      if (tabs.getSnapshot().activeId === 'local') await restoreLocal();
       throw cause;
     }
     // A provider revoked inside the synchronous reserve notification returns null here;
@@ -740,11 +752,11 @@ export function createWorkspaceClient(deps) {
     let id;
     try { id = tabs.open({ kind: 'launcher', key, title: '新建工作区' }); }
     catch (cause) {
-      if (tabs.getSnapshot().activeId === 'local') { wantedLocal = true; await gate.setLocal(!overlayOpen); }
+      if (tabs.getSnapshot().activeId === 'local') await restoreLocal();
       throw cause;
     }
     if (!id) throw error('TAB_OPEN_FAILED');
-    const record = tabs.getSnapshot().tabs.find((tab) => tab.id === id);
+    const record = tabById(id);
     if (!record) throw error('TAB_OPEN_FAILED');
     launchers.set(id, {
       identity: record.identity,
@@ -755,7 +767,7 @@ export function createWorkspaceClient(deps) {
   function liveLauncher(id) {
     const record = launchers.get(id);
     if (disposed || !record) return null;
-    const tab = tabs.getSnapshot().tabs.find((item) => item.id === id);
+    const tab = tabById(id);
     if (!tab || tab.kind !== 'launcher' || tab.identity !== record.identity) return null;
     return record;
   }
@@ -796,7 +808,7 @@ export function createWorkspaceClient(deps) {
     const token = context.kind === 'web' ? tokenFor(key, { source: spec.ssh ? 'ssh' : 'local', profile: context.profileId, reused: spec.runtimeId !== undefined }) : null;
     try { await tabs.replace(id, { ...spec, kind: provider.kind, key }); }
     catch (cause) { token?.fail(codeOf(cause)); throw cause; }
-    const latest = tabs.getSnapshot().tabs.find((tab) => tab.id === id);
+    const latest = tabById(id);
     const converted = !!latest && latest.kind === provider.kind && latest.key === key;
     if (!converted) {
       token?.fail('WORKSPACE_OPEN_FAILED');
@@ -811,6 +823,9 @@ export function createWorkspaceClient(deps) {
     // error state (retry or close); the conversion itself already preserved ID/position.
     return id;
   }
+  const webKey = (profileId, sequence) => `${profileId}:web:${sequence}:${uuid()}`;
+  const webTitle = (profileId, sequence) => `${profileId} · Web ${sequence}`;
+  const tuiKey = (profileId, sequence) => `${profileId}:tui:${sequence}:${uuid()}`;
   async function openLauncherWeb(id, { profileId, runtimeId } = {}) {
     if (typeof profileId !== 'string' || !identifier(profileId)) throw error('PROFILE_NOT_FOUND');
     if (runtimeId !== undefined) {
@@ -820,20 +835,21 @@ export function createWorkspaceClient(deps) {
     } else requireCatalog(profileId, 'web');
     const sequence = ++instanceSequence;
     return replaceLauncher(id, {
-      providerId: 'local-web', key: `${profileId}:web:${sequence}:${uuid()}`,
-      title: `${profileId} · Web ${sequence}`, profileId,
+      providerId: 'local-web', key: webKey(profileId, sequence),
+      title: webTitle(profileId, sequence), profileId,
       ...(runtimeId === undefined ? { confirmIndependentHost: true } : { runtimeId }),
     }, { profileId, kind: 'web' });
   }
   const flavorLabel = (flavor) => flavor === 'pi-tui' ? 'Pi TUI' : flavor === 'dsh-tui' ? 'DSH TUI' : 'TUI';
+  const tuiTitle = (profileId, sequence, flavor) => `${profileId} · ${flavorLabel(flavor)} ${sequence}`;
   async function openLauncherTui(id, { profileId, cwd, command } = {}) {
     const profile = requireCatalog(profileId, 'tui');
     if (typeof cwd !== 'string' || !cwd.trim() || cwd.length > 4096 || cwd.includes('\u0000')) throw error('INVALID_TUI_CWD');
     if (command !== undefined && command !== null && (typeof command !== 'string' || command.length > 4096 || /[\0\r\n]/u.test(command))) throw error('INVALID_TUI_COMMAND');
     const sequence = ++instanceSequence;
     return replaceLauncher(id, {
-      providerId: 'local-tui', key: `${profileId}:tui:${sequence}:${uuid()}`,
-      title: `${profileId} · ${flavorLabel(profile.tuiFlavor)} ${sequence}`,
+      providerId: 'local-tui', key: tuiKey(profileId, sequence),
+      title: tuiTitle(profileId, sequence, profile.tuiFlavor),
       profileId, cwd: cwd.trim(), confirmIndependentHost: true,
       ...(typeof command === 'string' && command.trim() ? { command: command.trim() } : {}),
     }, { profileId });
@@ -863,7 +879,7 @@ export function createWorkspaceClient(deps) {
     const unsubscribe = extension.subscribe?.(update) ?? (() => {});
     registration.unsubscribe = unsubscribe;
     update();
-    for (const listener of [...extensionListeners]) { try { listener(); } catch {} }
+    emit(extensionListeners);
     let removal;
     return () => {
       if (removal) return removal;
@@ -875,7 +891,7 @@ export function createWorkspaceClient(deps) {
       const owned = tabs.getSnapshot().tabs.filter((tab) => sshSpecs.has(tab.key) || sshTabs.has(tab.id));
       removal = Promise.all(owned.map((tab) => tabs.suspend(tab.id, 'SSH_COMPONENT_DISABLED')));
       publishConnections([]);
-      for (const listener of [...extensionListeners]) { try { listener(); } catch {} }
+      emit(extensionListeners);
       return removal;
     };
   }
@@ -969,7 +985,7 @@ export function createWorkspaceClient(deps) {
       try { id = tabs.open(spec); }
       catch (cause) {
         token?.fail(codeOf(cause));
-        if (tabs.getSnapshot().activeId === 'local') { wantedLocal = true; await gate.setLocal(!overlayOpen); }
+        if (tabs.getSnapshot().activeId === 'local') await restoreLocal();
         throw cause;
       }
       if (id) tabProviders.set(id, 'ssh-web');
@@ -978,7 +994,7 @@ export function createWorkspaceClient(deps) {
     sshTabs.set(id, Object.freeze({ hostId: target.id, name: target.name, profileId: specProfileId, instanceId }));
     // A launcher conversion keeps its slot; a direct SSH open follows the remembered order.
     if (!launcherId) placeOrder(id, spec);
-    const openedTab = tabs.getSnapshot().tabs.find((tab) => tab.id === id);
+    const openedTab = tabById(id);
     if (openedTab) sshSpecs.set(openedTab.key, spec.remote);
     if (sshRegistration !== registration) {
       delete spec.remote.url;
@@ -1066,7 +1082,7 @@ export function createWorkspaceClient(deps) {
     requireCatalog(profileId, 'web');
     if (profileId === infoValue.currentProfile) return activate('local').then(() => 'local');
     const sequence = ++instanceSequence;
-    return open({ providerId: 'local-web', key: `${profileId}:web:${sequence}:${uuid()}`, title: `${profileId} · Web ${sequence}`, profileId, confirmIndependentHost: confirmed });
+    return open({ providerId: 'local-web', key: webKey(profileId, sequence), title: webTitle(profileId, sequence), profileId, confirmIndependentHost: confirmed });
   };
   const openSessionHost = ({ instanceId, sessionId, profile }) => {
     if (!/^[a-f0-9]{32}$/.test(instanceId) || !identifier(sessionId) || !identifier(profile)) throw error('SESSION_HOST_INVALID_INPUT');
@@ -1075,10 +1091,10 @@ export function createWorkspaceClient(deps) {
   const openTui = (profileId, cwd, confirmed = false, options = {}) => {
     const profile = requireCatalog(profileId, 'tui');
     const sequence = ++instanceSequence;
-    const key = `${profileId}:tui:${sequence}:${uuid()}`;
+    const key = tuiKey(profileId, sequence);
     const command = typeof options?.command === 'string' && options.command.trim() ? options.command.trim() : undefined;
-    return open({ providerId: 'local-tui', key, title: `${profileId} · ${flavorLabel(profile.tuiFlavor)} ${sequence}`, profileId, cwd, confirmIndependentHost: confirmed, ...(command ? { command } : {}) }).then((id) => {
-      const tab = tabs.getSnapshot().tabs.find((item) => item.id === id);
+    return open({ providerId: 'local-tui', key, title: tuiTitle(profileId, sequence, profile.tuiFlavor), profileId, cwd, confirmIndependentHost: confirmed, ...(command ? { command } : {}) }).then((id) => {
+      const tab = tabById(id);
       if (id && typeof cwd === 'string' && tab?.kind === 'terminal') terminalCwds.set(tab.key, cwd);
       return id;
     });

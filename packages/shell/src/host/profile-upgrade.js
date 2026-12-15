@@ -256,7 +256,6 @@ export function createProfileUpgradeService(options = {}) {
     const dshUpgradeAllowed = !isDesktopCli(executable);
     const latestDshVersion = await latestVersion(DSH_PACKAGE);
     const targetVersion = dshUpgradeAllowed && isNewerVersion(latestDshVersion, currentVersion) ? latestDshVersion : null;
-    let plan;
     if (profileId === 'web') {
       const desktop = await readProfileInventory({ id: 'desktop', home, fs }).catch(() => null);
       if (desktop) {
@@ -264,13 +263,11 @@ export function createProfileUpgradeService(options = {}) {
           id: profileId, dir: inventory.dir, home, subprocess, cliCommand, graceMs, timeoutMs: dumpTimeoutMs,
         });
         const latest = await resolveLatest(latestDependencyNames({ web: inventory, desktop, dshVersion: targetVersion }));
-        plan = computeAlignPlan({ desktop, web: inventory, combineIds, latest, dshVersion: targetVersion });
-      } else {
-        plan = await selfPlan(inventory, targetVersion);
+        const plan = computeAlignPlan({ desktop, web: inventory, combineIds, latest, dshVersion: targetVersion });
+        return { inventory, plan, latestDshVersion, targetVersion, dshUpgradeAllowed };
       }
-    } else {
-      plan = await selfPlan(inventory, targetVersion);
     }
+    const plan = await selfPlan(inventory, targetVersion);
     return { inventory, plan, latestDshVersion, targetVersion, dshUpgradeAllowed };
   }
 
@@ -293,16 +290,16 @@ export function createProfileUpgradeService(options = {}) {
         handle.done,
         collectText(handle.stderr, MAX_COMMAND_TEXT),
       ]);
-      if (outcome?.exitCode !== 0) {
-        // pnpm exits non-zero only to ask for build-script approval after the
-        // install itself finished; the caller validates the result anyway.
-        if (tolerateIgnoredBuilds) {
-          const ignoredBuilds = parseIgnoredBuilds(`${stdout}\n${stderr}`);
-          if (ignoredBuilds.length) return { output: capture ? stdout : '', ignoredBuilds };
-        }
-        throw failure(code);
+      if (outcome?.exitCode === 0) {
+        return { output: capture ? stdout : '', ignoredBuilds: [] };
       }
-      return { output: capture ? stdout : '', ignoredBuilds: [] };
+      // pnpm exits non-zero only to ask for build-script approval after the
+      // install itself finished; the caller validates the result anyway.
+      if (tolerateIgnoredBuilds) {
+        const ignoredBuilds = parseIgnoredBuilds(`${stdout}\n${stderr}`);
+        if (ignoredBuilds.length) return { output: capture ? stdout : '', ignoredBuilds };
+      }
+      throw failure(code);
     } catch (error) {
       try { handle?.terminate(); } catch { /* already gone */ }
       await Promise.resolve(handle?.waitForExit?.()).catch(() => false);
@@ -389,12 +386,6 @@ export function createProfileUpgradeService(options = {}) {
     } catch {
       // Fall through to the app-bundled pnpm.
     }
-    const bundled = await bundledPnpm();
-    if (bundled) return { argv: [bundled.node, bundled.script], source: 'app' };
-    throw failure('UPGRADE_INSTALL_FAILED');
-  }
-
-  async function bundledPnpm() {
     const candidates = [
       path.resolve(path.dirname(process.execPath), '..', '..', 'pnpm', 'bin', 'pnpm.mjs'),
       path.resolve(path.dirname(process.execPath), '..', 'pnpm', 'bin', 'pnpm.mjs'),
@@ -407,12 +398,12 @@ export function createProfileUpgradeService(options = {}) {
     for (const candidate of candidates) {
       try {
         const info = await fs.stat(candidate);
-        if (info.isFile()) return { node: process.execPath, script: candidate };
+        if (info.isFile()) return { argv: [process.execPath, candidate], source: 'app' };
       } catch {
         // Try the next location.
       }
     }
-    return null;
+    throw failure('UPGRADE_INSTALL_FAILED');
   }
 
   async function runPnpm(inventory, args) {

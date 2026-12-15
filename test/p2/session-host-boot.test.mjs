@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, symlink, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, symlink, rm, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { boot, readProfilePatches } from '/opt/homebrew/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js';
 
@@ -36,7 +36,20 @@ test('registration mounts through the real Cordis loader with the actual JSONL p
   } finally { await ctx?.fiber.dispose(); await rm(root, { recursive: true, force: true }); }
 });
 
-test('real plugin inventory exposes only nested SSH; its persisted switch preserves core services', async () => {
+test('real plugin inventory exposes only nested SSH; its persisted switch preserves core services', async (t) => {
+  // This boot uses the global CLI install as its anchor, and the bundle's
+  // `engines.dsh` is the gate the real launcher applies: a machine whose global
+  // CLI predates that range cannot load this bundle at all. The real 0.3.x
+  // verification runs against the Desktop-bundled Host in the runtime checks.
+  const anchorPath = '/opt/homebrew/lib/node_modules/@deepseek-ai/dsh/package.json';
+  const anchorVersion = await readFile(anchorPath, 'utf8').then((text) => JSON.parse(text).version, () => null);
+  const engine = JSON.parse(await readFile(new URL('../../packages/shell/package.json', import.meta.url), 'utf8')).engines?.dsh ?? '';
+  const range = /^\^?(\d+)\.(\d+)\./u.exec(engine);
+  const anchor = /^(\d+)\.(\d+)\./u.exec(anchorVersion ?? '');
+  if (!range || !anchor || range[1] !== anchor[1] || range[2] !== anchor[2]) {
+    t.skip(`the global dsh at ${anchorPath} is ${anchorVersion ?? 'missing'}, outside the bundle's ${engine} range`);
+    return;
+  }
   const root = await mkdtemp('/tmp/wsh-component-test-');
   let ctx;
   const routes = new Map();

@@ -162,6 +162,11 @@ export function createDesktopGuest({
       // Consumer callbacks cannot interrupt guest cleanup.
     }
   };
+  const clean = (callback) => {
+    try {
+      return callback();
+    } catch {}
+  };
   const reportError = (code) => callSafely(onError, { code });
 
   const settleCwd = (value) => {
@@ -235,30 +240,21 @@ export function createDesktopGuest({
     const detach = channelDetach;
     channelDetach = null;
     if (!detach) return;
-    try {
-      detach();
-    } catch {
-      // Cleanup continues with the guest DOM and native lease.
-    }
+    // Cleanup continues with the guest DOM and native lease.
+    clean(() => detach());
   };
 
   const removeContained = () => {
     removeChannel();
     if (signal) {
-      try {
-        signal.removeEventListener?.('abort', onAbort);
-      } catch {
-        // Continue with the remaining owned resources.
-      }
+      // Continue with the remaining owned resources.
+      clean(() => signal.removeEventListener?.('abort', onAbort));
     }
     if (unsubscribeOpen) {
       const unsubscribe = unsubscribeOpen;
       unsubscribeOpen = null;
-      try {
-        unsubscribe();
-      } catch {
-        // Continue with DOM listeners and removal.
-      }
+      // Continue with DOM listeners and removal.
+      clean(() => unsubscribe());
     }
     const current = webview;
     webview = null;
@@ -267,18 +263,14 @@ export function createDesktopGuest({
     listeners = [];
     if (current) {
       for (const [name, listener] of attachedListeners) {
-        try {
-          current.removeEventListener(name, listener);
-        } catch {
-          // Each listener gets its own removal attempt.
-        }
+        // Each listener gets its own removal attempt.
+        clean(() => current.removeEventListener(name, listener));
       }
-      try {
+      // Native release still runs after DOM removal failures.
+      clean(() => {
         if (typeof current.remove === 'function') current.remove();
         else current.parentNode?.removeChild(current);
-      } catch {
-        // Native release still runs after DOM removal failures.
-      }
+      });
     }
   };
 
@@ -289,11 +281,8 @@ export function createDesktopGuest({
     ready = false;
     loadStarted = true;
     closePromise = Promise.resolve().then(async () => {
-      try {
-        removeContained();
-      } catch {
-        // Unexpected cleanup failures must not skip the native lease release.
-      }
+      // Unexpected cleanup failures must not skip the native lease release.
+      clean(removeContained);
       if (acquirePromise) {
         try {
           await acquirePromise;
@@ -472,11 +461,8 @@ export function createDesktopGuest({
     webview.style.visibility = visible ? 'visible' : 'hidden';
     webview.style.pointerEvents = visible ? 'auto' : 'none';
     if (!visible && typeof webview.blur === 'function') {
-      try {
-        webview.blur();
-      } catch {
-        // Visibility changes do not depend on the guest focus implementation.
-      }
+      // Visibility changes do not depend on the guest focus implementation.
+      clean(() => webview.blur());
     }
   };
 

@@ -29,6 +29,19 @@ const FLIP_EASING = 'cubic-bezier(.2,0,0,1)';
 const GHOST_TILT_MAX = 2;
 const GHOST_TILT_DISTANCE = 60;
 
+// Animation handles are optional; cancellation is best-effort cleanup.
+function cancelAnimation(animation) {
+  try {
+    animation?.cancel?.();
+  } catch {
+    // Animation cancellation is best effort; cleanup continues.
+  }
+}
+
+function markerColor(appearance) {
+  return appearance && typeof appearance.color === 'string' && appearance.color ? appearance.color : null;
+}
+
 function measureRect(node) {
   if (!node || typeof node.getBoundingClientRect !== 'function') return null;
   try {
@@ -193,11 +206,8 @@ export function createChromeTabs(React, deps = {}) {
         if (next.has(id)) continue;
         const animation = animations.current.get(id);
         animations.current.delete(id);
-        try {
-          animation?.cancel?.();
-        } catch {
-          // A removed tab's animation is already gone.
-        }
+        // A removed tab's animation is already gone.
+        cancelAnimation(animation);
       }
       const currentOrder = keys.join('\u0000');
       const previousOrder = order.current;
@@ -213,11 +223,8 @@ export function createChromeTabs(React, deps = {}) {
           if (typeof node.animate !== 'function') continue;
           const running = animations.current.get(tab.id);
           animations.current.delete(tab.id);
-          try {
-            running?.cancel?.();
-          } catch {
-            // The newer animation replaces it.
-          }
+          // The newer animation replaces it.
+          cancelAnimation(running);
           try {
             const animation = node.animate(
               [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'translate(0px, 0px)' }],
@@ -237,11 +244,8 @@ export function createChromeTabs(React, deps = {}) {
 
     useEffect(() => () => {
       for (const animation of animations.current.values()) {
-        try {
-          animation?.cancel?.();
-        } catch {
-          // Unmount continues.
-        }
+        // Unmount continues.
+        cancelAnimation(animation);
       }
       animations.current.clear();
       positions.current.clear();
@@ -482,6 +486,12 @@ export function createChromeTabs(React, deps = {}) {
       else if (mode === 'restore') setAnnouncement(latest.current.copy.restored);
     }
 
+    function dragFor(event) {
+      if (!event) return null;
+      const drag = dragRef.current;
+      return !drag || drag.ended || event.pointerId !== drag.pointerId ? null : drag;
+    }
+
     function onPointerDown(tab, event) {
       if (!event) return;
       if (event.button !== 0 || event.isPrimary === false) return;
@@ -515,9 +525,8 @@ export function createChromeTabs(React, deps = {}) {
     }
 
     function onPointerMove(event) {
-      if (!event) return;
-      const drag = dragRef.current;
-      if (!drag || drag.ended || event.pointerId !== drag.pointerId) return;
+      const drag = dragFor(event);
+      if (!drag) return;
       drag.lastX = coordinate(event.clientX);
       drag.lastY = coordinate(event.clientY);
       if (!drag.started) {
@@ -533,9 +542,8 @@ export function createChromeTabs(React, deps = {}) {
     }
 
     function onPointerUp(event) {
-      if (!event) return;
-      const drag = dragRef.current;
-      if (!drag || drag.ended || event.pointerId !== drag.pointerId) return;
+      const drag = dragFor(event);
+      if (!drag) return;
       drag.lastX = coordinate(event.clientX);
       drag.lastY = coordinate(event.clientY);
       if (!drag.started) {
@@ -546,17 +554,9 @@ export function createChromeTabs(React, deps = {}) {
       finishDrag(drag, 'commit');
     }
 
-    function onPointerCancel(event) {
-      if (!event) return;
-      const drag = dragRef.current;
-      if (!drag || drag.ended || event.pointerId !== drag.pointerId) return;
-      finishDrag(drag, 'cancel');
-    }
-
-    function onLostPointerCapture(event) {
-      if (!event) return;
-      const drag = dragRef.current;
-      if (!drag || drag.ended || event.pointerId !== drag.pointerId) return;
+    function onPointerAbort(event) {
+      const drag = dragFor(event);
+      if (!drag) return;
       finishDrag(drag, 'cancel');
     }
 
@@ -662,7 +662,7 @@ export function createChromeTabs(React, deps = {}) {
     }
 
     function tabContentNodes(tab, status, appearance) {
-      const marker = appearance && typeof appearance.color === 'string' && appearance.color ? appearance.color : null;
+      const marker = markerColor(appearance);
       return [
         marker ? h('span', {
           key: 'marker', className: 'ct-marker', 'data-color': marker, 'aria-hidden': 'true',
@@ -819,6 +819,33 @@ export function createChromeTabs(React, deps = {}) {
       if (!list.some((tab) => tab.id === menu.tabId)) setMenu(null);
     }, [menu, list]);
 
+    // Edit and close share the same icon-button behaviour without leaking clicks
+    // into tab selection.
+    function actionButton({ tab, kind, glyph, label, ariaLabel, activate }) {
+      return h('button', {
+        key: kind,
+        type: 'button',
+        className: `ct-${kind}`,
+        [`data-chrome-tab-${kind}`]: String(tab.id),
+        'aria-label': ariaLabel,
+        title: label,
+        onPointerDown: (event) => {
+          event?.stopPropagation?.();
+        },
+        onClick: (event) => {
+          event?.stopPropagation?.();
+          event?.preventDefault?.();
+          // A click that follows a drag is the release of that gesture, never a
+          // close request, even if the pointer happens to rest on this button.
+          if (suppressClick.current) {
+            suppressClick.current = false;
+            return;
+          }
+          activate();
+        },
+      }, glyph);
+    }
+
     function renderTab(tab) {
       const selected = tab.id === activeId;
       const tabbable = tab.id === tabbableId;
@@ -829,7 +856,7 @@ export function createChromeTabs(React, deps = {}) {
       const title = tabTitle(tab, appearance);
       const tooltip = status && status.alias ? `${status.alias} · ${title}` : title;
       const domIds = domIdsFor(tab);
-      const marker = appearance && typeof appearance.color === 'string' && appearance.color ? appearance.color : null;
+      const marker = markerColor(appearance);
       const shortcuts = [closable ? 'Delete' : null, editable ? 'F2' : null, typeof onMove === 'function' ? 'Alt+ArrowLeft Alt+ArrowRight' : null]
         .filter(Boolean).join(' ');
       const content = tabContentNodes(tab, status, appearance);
@@ -851,7 +878,7 @@ export function createChromeTabs(React, deps = {}) {
           else shells.current.delete(tab.id);
         },
         onPointerDown: (event) => onPointerDown(tab, event),
-        onLostPointerCapture: (event) => onLostPointerCapture(event),
+        onLostPointerCapture: onPointerAbort,
         onClick: (event) => onTabClick(tab, event),
         onContextMenu: (event) => openTabMenu(tab, event),
         onDoubleClick: (event) => {
@@ -875,48 +902,24 @@ export function createChromeTabs(React, deps = {}) {
           else bodies.current.delete(tab.id);
         },
       }, content),
-      editable ? h('button', {
-        key: 'edit',
-        type: 'button',
-        className: 'ct-edit',
-        'data-chrome-tab-edit': String(tab.id),
-        'aria-label': `${copy.edit} ${title}`,
-        title: copy.edit,
-        onPointerDown: (event) => {
-          event?.stopPropagation?.();
-        },
-        onClick: (event) => {
-          event?.stopPropagation?.();
-          event?.preventDefault?.();
-          if (suppressClick.current) {
-            suppressClick.current = false;
-            return;
-          }
-          latest.current.onEdit(tab.id);
-        },
-      }, '✎') : null,
-      closable ? h('button', {
-        key: 'close',
-        type: 'button',
-        className: 'ct-close',
-        'data-chrome-tab-close': String(tab.id),
-        'aria-label': `${copy.close} ${title}`,
-        title: copy.close,
-        onPointerDown: (event) => {
-          event?.stopPropagation?.();
-        },
-        onClick: (event) => {
-          event?.stopPropagation?.();
-          event?.preventDefault?.();
-          // A click that follows a drag is the release of that gesture, never a
-          // close request, even if the pointer happens to rest on this button.
-          if (suppressClick.current) {
-            suppressClick.current = false;
-            return;
-          }
+      editable ? actionButton({
+        tab,
+        kind: 'edit',
+        glyph: '✎',
+        label: copy.edit,
+        ariaLabel: `${copy.edit} ${title}`,
+        activate: () => latest.current.onEdit(tab.id),
+      }) : null,
+      closable ? actionButton({
+        tab,
+        kind: 'close',
+        glyph: '×',
+        label: copy.close,
+        ariaLabel: `${copy.close} ${title}`,
+        activate: () => {
           if (typeof onClose === 'function') onClose(tab.id);
         },
-      }, '×') : null);
+      }) : null);
     }
 
     // The copy carries the tab's content but none of its interaction or identity:
@@ -997,8 +1000,8 @@ export function createChromeTabs(React, deps = {}) {
       ref: scrollerRef,
       onPointerMove,
       onPointerUp,
-      onPointerCancel,
-      onLostPointerCapture,
+      onPointerCancel: onPointerAbort,
+      onLostPointerCapture: onPointerAbort,
     }, list.map(renderTab)),
     ghost,
     menuView,

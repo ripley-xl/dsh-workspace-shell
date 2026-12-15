@@ -374,8 +374,13 @@ export function createGuestNotificationBridge({ window, ctx }) {
       return Promise.resolve(null);
     }
   };
+  // Reading the dotted service before its injection throws in DSH 0.3; a page
+  // that only owns the base service keeps its notification bridge otherwise.
+  const sessionStatus = (() => {
+    try { return ctx?.uiSession?.sessionStatus; } catch { return undefined; }
+  })();
   const monitor = createSessionNotificationMonitor({
-    status: ctx?.uiSession?.sessionStatus,
+    status: sessionStatus,
     list: ctx?.sessions?.list,
     resolveText: (value) => { try { return locale?.resolveText?.(value) ?? ''; } catch { return ''; } },
     localeOf: () => { try { return locale?.getSnapshot?.(); } catch { return undefined; } },

@@ -14,6 +14,7 @@ export const messages = {
     discoveredRestart: 'Restart', discoveredStop: 'Stop', discoveredSync: 'Sync & update',
     confirmSyncDiscovered: 'Sync this Web Host profile', syncDiscoveredMessage: 'Installs plugins this machine has and the Host lacks (upgrades only, never downgrades), then restarts the Host.',
     discoveredSynced: (plugins, configs) => `${plugins} plugin(s) installed, ${configs} config entr${configs === 1 ? 'y' : 'ies'} aligned; the Host restarted.`,
+    discoveredSyncSkipped: (count) => `${count} config entr${count === 1 ? 'y was' : 'ies were'} skipped: this Host has no matching row.`,
     discoveredSyncedNone: 'Nothing to install or align; the profile already matches.',
     discoveredSyncFailed: (count) => `${count} plugin install(s) failed.`,
     discoveredSyncRestartFailed: 'Plugins and configuration were applied, but the Host did not restart; open it again to pick up the changes.',
@@ -42,8 +43,8 @@ export const messages = {
     phase_forwarding: 'Opening local gateway', phase_syncing_plugins: 'Synchronizing plugins', phase_syncing_config: 'Synchronizing settings',
     phase_ready: 'Ready', phase_switching: 'Switching window', phase_connected: 'Connected', phase_reconnecting: 'Reconnecting',
     phase_syncing: 'Synchronizing', phase_cancelling: 'Cancelling', phase_failed: 'Failed', phase_offline: 'Offline', phase_unknown: 'Unavailable',
-    autoConnect: 'Connect at Desktop startup', autoConnectHint: 'When enabled, Desktop connects in the background after startup. Turning it off disconnects SSH; remote Hosts keep running.',
-    autoConnectSaved: 'Startup connection setting saved.', autoConnectOffSaved: 'Startup connection disabled and SSH disconnected.',
+    autoConnect: 'Keep this SSH connection open', autoConnectHint: 'Turning it on connects now and reconnects after a drop. Turning it off disconnects SSH; remote Hosts keep running.',
+    autoConnectSaved: 'Connected, and kept connected.', autoConnectOffSaved: 'Disconnected; the connection stays off.',
     menu: 'More actions', menuSettings: 'Settings', menuRestart: 'Restart connection', menuDisconnect: 'Disconnect', menuDelete: 'Delete',
     connect: 'Connect and refresh', cancel: 'Cancel', operation_connect: 'Connecting…', operation_restart: 'Restarting connection…',
     operation_disconnect: 'Disconnecting…', operation_autoConnect: 'Saving…', operation_stop: 'Stopping Host…', operation_delete: 'Deleting…',
@@ -105,6 +106,7 @@ export const messages = {
     discoveredRestart: '重启', discoveredStop: '停止', discoveredSync: '同步并更新',
     confirmSyncDiscovered: '同步这个 Web Host 的 profile', syncDiscoveredMessage: '安装本机有、宿主缺的插件（只升不降），然后重启宿主。',
     discoveredSynced: (plugins, configs) => `已安装 ${plugins} 个插件、对齐 ${configs} 项配置，宿主已重启。`,
+    discoveredSyncSkipped: (count) => `另有 ${count} 项配置被跳过：远端没有对应的插件行。`,
     discoveredSyncedNone: '没有需要安装的插件或配置，profile 已对齐。',
     discoveredSyncFailed: (count) => `${count} 个插件安装失败。`,
     discoveredSyncRestartFailed: '插件与配置已写入，但宿主没有重启成功；请重新打开宿主使其生效。',
@@ -133,8 +135,8 @@ export const messages = {
     phase_forwarding: '建立本地网关', phase_syncing_plugins: '同步插件', phase_syncing_config: '同步设置',
     phase_ready: '就绪', phase_switching: '切换窗口', phase_connected: '已连接', phase_reconnecting: '正在重连',
     phase_syncing: '正在同步', phase_cancelling: '正在取消', phase_failed: '失败', phase_offline: '离线', phase_unknown: '不可用',
-    autoConnect: 'Desktop 启动时自动连接', autoConnectHint: '开启后 Desktop 启动会在后台连接；关闭会断开 SSH，远端 Host 继续运行。',
-    autoConnectSaved: '已保存启动连接设置。', autoConnectOffSaved: '已关闭启动连接并断开 SSH。',
+    autoConnect: '保持这条 SSH 连接', autoConnectHint: '打开会立即连接，掉线后自动重连；关闭会断开 SSH，远端 Host 继续运行。',
+    autoConnectSaved: '已连接，并保持连接。', autoConnectOffSaved: '已断开，这条连接保持关闭。',
     menu: '更多操作', menuSettings: '设置', menuRestart: '重启连接', menuDisconnect: '断开连接', menuDelete: '删除',
     connect: '连接并刷新', cancel: '取消', operation_connect: '正在连接…', operation_restart: '正在重启连接…',
     operation_disconnect: '正在断开…', operation_autoConnect: '正在保存…', operation_stop: '正在停止 Host…', operation_delete: '正在删除…',
@@ -208,6 +210,9 @@ export const ERROR_KEYS = {
 };
 export const NOTICE_KEYS = {
   CONNECTED: 'connectNotice', DISCONNECTED: 'disconnectedNotice', RESTARTED: 'restarted', PLUGINS_ALIGNED: 'pluginsAligned',
+  // Refused patch entries stay visible in the row: a toast may not be wired at
+  // all, and "the profile is aligned" would be untrue.
+  SYNC_SKIPPED: 'discoveredSyncSkipped',
   UPGRADE_STARTED: 'upgradeStarted', UPGRADE_DONE: 'upgradeDone', UPGRADE_UP_TO_DATE: 'upgradeUpToDate',
   AUTO_CONNECT_ON: 'autoConnectSaved', AUTO_CONNECT_OFF: 'autoConnectOffSaved',
   HOST_SAVED: 'hostSaved', HOST_DELETED: 'deleted', WEB_OPENED: 'webOpened', WEB_STOPPED: 'stoppedNotice',

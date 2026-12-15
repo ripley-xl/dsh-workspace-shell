@@ -122,7 +122,9 @@ export function createSshLauncher(React, deps = {}) {
   // ---------------------------------------------------------------------------
   // Detail pane
 
-  function DetailHeader({ connection, detail, busy, operation, onConnect, onCancel, onRefresh, onDismiss, t }) {
+  // The connection switch is the only way to connect or refresh: while a
+  // connection is being established this header offers just the cancel action.
+  function DetailHeader({ connection, detail, operation, onCancel, onDismiss, t }) {
     const connected = detail.connected || CONNECTED_PHASES.has(connection.phase);
     const connecting = operation === 'connect' || operation === 'restart';
     return h('header', { className: 'wsh-ssh-detail-header' },
@@ -133,11 +135,9 @@ export function createSshLauncher(React, deps = {}) {
           h('span', { className: 'wsh-ssh-state' },
             h('span', { className: 'wsh-ssh-dot', 'data-state': connected ? 'connected' : 'idle', 'aria-hidden': 'true' }),
             phaseText(t, connection.phase))),
-        h('div', { className: 'wsh-ssh-actions' },
-          h(Button, { onClick: onRefresh, disabled: Boolean(busy) && !connecting, 'aria-label': t('refreshHosts') }, t('refreshHosts')),
-          connecting
-            ? h(Button, { onClick: onCancel, title: t('cancel') }, t('cancel'))
-            : h(Button, { kind: 'primary', onClick: onConnect, disabled: Boolean(busy) }, t('connect')))),
+        connecting
+          ? h('div', { className: 'wsh-ssh-actions' }, h(Button, { onClick: onCancel, title: t('cancel') }, t('cancel')))
+          : null),
       h(Notice, { notice: detail.error, onDismiss, t }),
       detail.stale ? h('p', { className: 'wsh-ssh-status', role: 'status' }, t('detailStale')) : null);
   }
@@ -220,7 +220,7 @@ export function createSshLauncher(React, deps = {}) {
         h(Button, { kind: 'danger', onClick: () => onStop(host), disabled: actions.stopDisabled, title: actions.stopHint }, t(stopping ? 'operation_stop' : 'stop'))));
   }
 
-  function DetailPane({ connection, detail, loading, busy, operation, viewMap, notice, onDismissNotice, onConnect, onCancel, onRefresh, onOpen, onStop, onUpgrade, onApprove, onOpenDiscovered, onRestartDiscovered, onSyncDiscovered, onStopDiscovered, onDismiss, t }) {
+  function DetailPane({ connection, detail, loading, busy, operation, viewMap, notice, onDismissNotice, onCancel, onOpen, onStop, onUpgrade, onApprove, onOpenDiscovered, onRestartDiscovered, onSyncDiscovered, onStopDiscovered, onDismiss, t }) {
     if (!connection) {
       return h('section', { className: 'wsh-ssh-detail wsh-ssh-empty', role: 'status' },
         h('strong', null, t('noConnections')), h('p', { className: 'wsh-ssh-muted' }, t('noConnectionsHint')));
@@ -254,7 +254,7 @@ export function createSshLauncher(React, deps = {}) {
         h(Button, { kind: 'danger', onClick: () => onStopDiscovered?.(card), disabled: Boolean(busy), 'data-launcher-action': 'stop-discovered' }, t('discoveredStop')))));
     const anyRow = profileNodes.length + cardNodes.length > 0;
     return h('section', { className: 'wsh-ssh-detail', 'aria-label': `${t('hostsTitle')}: ${connection.name}` },
-      h(DetailHeader, { connection, detail, busy, operation, onConnect, onCancel, onRefresh, onDismiss, t }),
+      h(DetailHeader, { connection, detail, operation, onCancel, onDismiss, t }),
       h(Notice, { notice, onDismiss: onDismissNotice, t }),
       loading && !anyRow ? h('p', { className: 'wsh-ssh-status', role: 'status' }, t('loadingHosts')) : null,
       anyRow
@@ -383,10 +383,13 @@ export function createSshLauncher(React, deps = {}) {
   function SshLauncher(props = {}) {
     const {
       active = true, locale = 'en', initialHostId = '', viewCounts = {},
+      refreshPollMs = 5000, connectPollMs = 1500,
       tracks = null,
       upgradePollMs = 1200,
     } = props;
     const pollInterval = Number.isSafeInteger(upgradePollMs) && upgradePollMs >= 0 ? upgradePollMs : 1200;
+    const refreshPoll = Number.isSafeInteger(refreshPollMs) && refreshPollMs > 0 ? refreshPollMs : 5000;
+    const connectPoll = Number.isSafeInteger(connectPollMs) && connectPollMs > 0 ? connectPollMs : 1500;
     const onOpenWeb = typeof props.onOpenWeb === 'function' ? props.onOpenWeb : depsCallbacks.onOpenWeb;
     const onStopWeb = typeof props.onStopWeb === 'function' ? props.onStopWeb : depsCallbacks.onStopWeb;
     const notify = typeof props.notify === 'function' ? props.notify : depsCallbacks.notify;
@@ -589,6 +592,10 @@ export function createSshLauncher(React, deps = {}) {
     }
 
     const selected = status.value.connections.find((connection) => connection.id === selectedId) ?? null;
+    const statusRef = useRef(status);
+    const selectedRef = useRef(selectedId);
+    statusRef.current = status;
+    selectedRef.current = selectedId;
     const detail = details[selectedId] ?? emptyDetail(selectedId);
 
     useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
@@ -601,19 +608,58 @@ export function createSshLauncher(React, deps = {}) {
       if (!active || !selectedId) return;
       void loadDetail(selectedId);
     }, [active, selectedId]);
-    // Auto-connect finishes after this panel mounts. Re-read while anything is
-    // still connecting, so the rows appear without a manual "connect" click.
+    // The panel keeps itself current while it is on screen: a connection that is
+    // still coming up is polled quickly, and a settled one is re-read at a slow
+    // cadence. Nothing is polled while the page is hidden or another source is
+    // selected, so a backgrounded tab costs no SSH exec.
     useEffect(() => {
       if (!active) return undefined;
-      const connections = status.value.connections;
-      if (!connections.length || connections.every((connection) => connection.connected === true)) return undefined;
-      const timer = setTimeout(() => {
-        if (!alive.current) return;
-        void loadStatus();
-        if (selectedId) void loadDetail(selectedId);
-      }, 1500);
-      return () => clearTimeout(timer);
-    }, [active, status, selectedId]);
+      let timer = null;
+      let cancelled = false;
+      // The injected document is the only one that exists in a bare renderer
+      // host; reading a global here would throw outside a browser.
+      const hidden = () => injectedDocument?.visibilityState === 'hidden';
+      const run = async () => {
+        if (cancelled || !alive.current) return;
+        if (!hidden()) {
+          try {
+            await loadStatus();
+            const id = selectedRef.current;
+            if (id) await loadDetail(id);
+          } catch { /* both readers report their own failures */ }
+        }
+        if (cancelled || !alive.current) return;
+        const connecting = statusRef.current.value.connections
+          .some((connection) => connection.connected !== true);
+        timer = setTimeout(run, connecting ? connectPoll : refreshPoll);
+      };
+      timer = setTimeout(run, refreshPoll);
+      const onVisible = () => {
+        if (cancelled || hidden()) return;
+        clearTimeout(timer);
+        void run();
+      };
+      injectedDocument?.addEventListener?.('visibilitychange', onVisible);
+      return () => {
+        cancelled = true;
+        clearTimeout(timer);
+        injectedDocument?.removeEventListener?.('visibilitychange', onVisible);
+      };
+    }, [active, connectPoll, refreshPoll]);
+
+    // A connection that just became ready is read once right away, so the rows
+    // appear even when a poll happened to land while the SSH session was still
+    // being established.
+    const readySeen = useRef(new Set());
+    useEffect(() => {
+      const nowReady = status.value.connections.filter((connection) => connection.connected === true)
+        .map((connection) => connection.id);
+      const became = nowReady.filter((id) => !readySeen.current.has(id));
+      readySeen.current = new Set(nowReady);
+      if (!became.length) return;
+      const id = selectedRef.current;
+      if (id && became.includes(id)) void loadDetail(id);
+    }, [status]);
     useEffect(() => () => {
       alive.current = false;
       cancelInflight();
@@ -677,57 +723,77 @@ export function createSshLauncher(React, deps = {}) {
       token.timer = setTimeout(tick, pollInterval);
     }
 
-    // autoConnect is the Desktop startup policy. Saving goes through hosts upsert;
-    // turning it off also disconnects SSH, while remote Hosts keep running.
+    // The switch is the desired state, not only a startup preference: turning it
+    // on connects now through the interactive path (so an auth prompt can
+    // appear) and records the policy only once the connection exists. A failed
+    // attempt puts the switch back, so "on" always means "connected".
     async function toggleAutoConnect(connection, enabled) {
       if (!alive.current || !connection || rowBusy(connection.id)) return false;
-      const generation = ++saveToken.current.generation;
-      saveToken.current.abort?.abort();
-      const controller = abortable();
-      saveToken.current.abort = controller;
+      const on = enabled === true;
+      const setSwitch = (value) => setStatus((current) => ({
+        ...current,
+        value: {
+          ...current.value,
+          connections: current.value.connections.map((item) => item.id === connection.id ? { ...item, autoConnect: value } : item),
+        },
+      }));
+      if (on) {
+        setSwitch(true);
+        if (connection.connected === true) return persistAutoConnect(connection, true, setSwitch);
+        const connected = await requestConnect(connection);
+        if (!alive.current) return false;
+        if (!connected) { setSwitch(false); return false; }
+        return persistAutoConnect(connection, true, setSwitch);
+      }
+      return persistAutoConnect(connection, false, setSwitch);
+    }
+
+    /**
+     * Writes the switch to the stored record. Turning it off also disconnects:
+     * the remote Hosts keep running, this machine just stops managing them.
+     */
+    async function persistAutoConnect(connection, on, setSwitch) {
       beginBusy(`toggle:${connection.id}`);
       setOperation(`toggle:${connection.id}`);
-      dropNotice(`host:${connection.id}`);
-      const on = enabled === true;
+      // The connect result is already on screen; only the off path replaces it.
+      if (!on) dropNotice(`host:${connection.id}`);
+      const controller = abortable();
       try {
         payload(await api('/hosts', {
           action: 'upsert', hostId: connection.id,
           host: { id: connection.id, hostAlias: connection.hostAlias, name: connection.name, autoConnect: on },
         }, controller?.signal));
-        if (!alive.current || generation !== saveToken.current.generation) return false;
-        setStatus((current) => ({
-          ...current,
-          value: {
-            ...current.value,
-            connections: current.value.connections.map((item) => item.id === connection.id ? { ...item, autoConnect: on } : item),
-          },
-        }));
+        if (!alive.current) return false;
         if (!on) {
-          // Turning the startup policy off also disconnects; remote Hosts keep running.
           payload(await api('/disconnect', { hostId: connection.id }, controller?.signal));
-          if (!alive.current || generation !== saveToken.current.generation) return false;
+          if (!alive.current) return false;
           setStatus((current) => ({
             ...current,
             value: {
               ...current.value,
-              connections: current.value.connections.map((item) => item.id === connection.id ? { ...item, phase: 'idle', instanceId: '' } : item),
+              connections: current.value.connections.map((item) => item.id === connection.id
+                ? { ...item, autoConnect: false, phase: 'idle', instanceId: '' } : item),
             },
           }));
           setDetails((current) => ({
             ...current,
             [connection.id]: { ...(current[connection.id] ?? emptyDetail(connection.id)), connected: false, phase: 'idle', error: null },
           }));
+          putNotice(`host:${connection.id}`, { kind: 'notice', code: 'AUTO_CONNECT_OFF' });
           void loadDetail(connection.id);
         }
-        putNotice(`host:${connection.id}`, { kind: 'notice', code: on ? 'AUTO_CONNECT_ON' : 'AUTO_CONNECT_OFF' });
         track('autoConnect', on ? 'enabled' : 'disabled', connection.id);
         notifySafely(on ? 'autoConnectSaved' : 'autoConnectOffSaved');
         return true;
       } catch (cause) {
-        if (alive.current && generation === saveToken.current.generation) putNotice(`host:${connection.id}`, failure(cause));
+        if (alive.current) {
+          // Keep the switch where the connection actually is.
+          setSwitch(connection.connected === true);
+          putNotice(`host:${connection.id}`, failure(cause));
+        }
         return false;
       } finally {
-        if (alive.current && generation === saveToken.current.generation) clearBusy(`toggle:${connection.id}`);
+        if (alive.current) clearBusy(`toggle:${connection.id}`);
       }
     }
 
@@ -922,13 +988,21 @@ export function createSshLauncher(React, deps = {}) {
         const aligned = Array.isArray(result.config?.appended) ? result.config.appended.length : 0;
         const configError = result.config?.error ? String(result.config.error) : '';
         const restartFailed = result.restartFailed === true;
-        notifySafely(
-          failed ? t('discoveredSyncFailed', failed)
-            : restartFailed ? t('discoveredSyncRestartFailed')
-              : configError ? configError
-                : installed || aligned ? t('discoveredSynced', installed, aligned)
-                  : t('discoveredSyncedNone'),
-        );
+        // Entries the Host refused are reported instead of being hidden behind
+        // "already aligned": the profile really is missing them, and it cannot
+        // hold them until something provides their rows.
+        const skippedConfig = (Array.isArray(result.config?.dropped) ? result.config.dropped.length : 0)
+          + (Array.isArray(result.config?.ignored) ? result.config.ignored.length : 0);
+        if (failed) notifySafely(t('discoveredSyncFailed', failed));
+        else if (restartFailed) notifySafely('discoveredSyncRestartFailed');
+        else if (configError) notifySafely(configError);
+        else {
+          const parts = [];
+          if (installed || aligned) parts.push(t('discoveredSynced', installed, aligned));
+          if (skippedConfig) parts.push(t('discoveredSyncSkipped', skippedConfig));
+          if (skippedConfig) putNotice(`host:${connection.id}`, { kind: 'notice', code: 'SYNC_SKIPPED', count: skippedConfig });
+          notifySafely(parts.length ? parts.join(' ') : t('discoveredSyncedNone'));
+        }
         await loadDetail(connection.id);
         return true;
       } catch (cause) {
@@ -1192,9 +1266,7 @@ export function createSshLauncher(React, deps = {}) {
           connection: selected, detail, loading: detail.refreshing || !detailLoaded, busy: selectedBusy, operation, viewMap,
           notice: notices[`host:${selectedId}`] ?? null,
           onDismissNotice: () => dropNotice(`host:${selectedId}`),
-          onConnect: () => { void requestConnect(selected); },
           onCancel: () => cancelConnect(selected),
-          onRefresh: () => { if (selected) void loadDetail(selected.id); },
           onOpen: (profile) => { if (selected) openWeb(selected, profile); },
           onStop: (host) => { if (selected && host) setDialog({ type: 'stop', hostId: selected.id, host }); },
           onOpenDiscovered: (card) => { if (selected) openDiscovered(selected, card); },

@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 import { createHostCard } from './host-card.js';
 import { createHostRestart } from './host-restart.js';
 import { inspectActiveTasks, inspectInstallLock } from './host-activity.js';
+import { announcedUrl, createAuthenticatedUrlSource } from './authenticated-url.js';
 import { readSessionHostInput } from '../../session-host/index.js';
 
 const GUEST_VERSION = (() => {
@@ -25,10 +26,12 @@ export async function applyHostLifecycle(ctx) {
   try { webServer = ctx.get('webServer'); } catch { webServer = undefined; }
   const hostOrigin = (() => { try { return webServer ? new URL(webServer.getOrigin()) : null; } catch { return null; } })();
   const hostPort = hostOrigin ? Number(hostOrigin.port) : 0;
-  const hostUrl = (() => {
-    try { return hostOrigin ? ctx.connection.authenticatedUrl(hostOrigin.href.replace(/\/+$/u, '') + '/') : null; } catch { return null; }
-  })();
   if (!hostOrigin || !Number.isInteger(hostPort) || hostPort < 1) return;
+  // DSH 0.3 owns the launch token inside its authentication provider. The Web
+  // App announces the provider's signed URL through `webserver/entry-url`; every
+  // reader here asks that source instead of minting its own credential.
+  const auth = createAuthenticatedUrlSource(ctx, hostOrigin.href);
+  ctx.effect(() => () => auth.dispose(), 'workspace Host login URL');
 
   // A Host may not restart itself when the remote controller owns it, or when
   // it is the Desktop app's Host. Desktop should never reach this module at
@@ -38,7 +41,7 @@ export async function applyHostLifecycle(ctx) {
 
   const restarts = createHostRestart({
     profileDir: ctx.profileContext.dir,
-    identity: { pid: process.pid, port: hostPort, url: hostUrl, argv: process.argv, cwd: process.cwd() },
+    identity: { pid: process.pid, port: hostPort, url: auth.url(), argv: process.argv, cwd: process.cwd() },
     busy: () => { const tasks = inspectActiveTasks(ctx); return { tasks: tasks.tasks, jobs: tasks.jobs }; },
   });
   ctx.effect(() => () => restarts.dispose(), 'workspace Host restart service');
@@ -49,12 +52,17 @@ export async function applyHostLifecycle(ctx) {
     let disposed = false;
     const ready = (async () => {
       try {
+        // Publishing before the announcement would put a credential-free URL in
+        // the card for a moment; the wait is bounded for Hosts that never
+        // announce (an authentication provider that mints no entry URL).
+        const url = await announcedUrl(auth);
+        if (disposed) return null;
         const card = await createHostCard({
           home: ctx.profileContext.home,
           profile: ctx.profileContext.name,
           hostKey: process.env.DSH_WORKSPACE_HOST_KEY,
           port: hostPort,
-          url: hostUrl,
+          url,
           supervised,
           cwd: process.cwd(),
           argv: process.argv,
@@ -66,7 +74,8 @@ export async function applyHostLifecycle(ctx) {
           return null;
         }
         return card;
-      } catch {
+      } catch (error) {
+        if (process.env.DSH_WORKSPACE_DEBUG === '1') console.error('workspace Host card failed:', error);
         return null;
       }
     })();

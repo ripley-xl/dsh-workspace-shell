@@ -1725,6 +1725,11 @@ function createDesktopGuest({
       // Consumer callbacks cannot interrupt guest cleanup.
     }
   };
+  const clean = (callback) => {
+    try {
+      return callback();
+    } catch {}
+  };
   const reportError = (code) => callSafely(onError, { code });
 
   const settleCwd = (value) => {
@@ -1798,30 +1803,21 @@ function createDesktopGuest({
     const detach = channelDetach;
     channelDetach = null;
     if (!detach) return;
-    try {
-      detach();
-    } catch {
-      // Cleanup continues with the guest DOM and native lease.
-    }
+    // Cleanup continues with the guest DOM and native lease.
+    clean(() => detach());
   };
 
   const removeContained = () => {
     removeChannel();
     if (signal) {
-      try {
-        signal.removeEventListener?.('abort', onAbort);
-      } catch {
-        // Continue with the remaining owned resources.
-      }
+      // Continue with the remaining owned resources.
+      clean(() => signal.removeEventListener?.('abort', onAbort));
     }
     if (unsubscribeOpen) {
       const unsubscribe = unsubscribeOpen;
       unsubscribeOpen = null;
-      try {
-        unsubscribe();
-      } catch {
-        // Continue with DOM listeners and removal.
-      }
+      // Continue with DOM listeners and removal.
+      clean(() => unsubscribe());
     }
     const current = webview;
     webview = null;
@@ -1830,18 +1826,14 @@ function createDesktopGuest({
     listeners = [];
     if (current) {
       for (const [name, listener] of attachedListeners) {
-        try {
-          current.removeEventListener(name, listener);
-        } catch {
-          // Each listener gets its own removal attempt.
-        }
+        // Each listener gets its own removal attempt.
+        clean(() => current.removeEventListener(name, listener));
       }
-      try {
+      // Native release still runs after DOM removal failures.
+      clean(() => {
         if (typeof current.remove === 'function') current.remove();
         else current.parentNode?.removeChild(current);
-      } catch {
-        // Native release still runs after DOM removal failures.
-      }
+      });
     }
   };
 
@@ -1852,11 +1844,8 @@ function createDesktopGuest({
     ready = false;
     loadStarted = true;
     closePromise = Promise.resolve().then(async () => {
-      try {
-        removeContained();
-      } catch {
-        // Unexpected cleanup failures must not skip the native lease release.
-      }
+      // Unexpected cleanup failures must not skip the native lease release.
+      clean(removeContained);
       if (acquirePromise) {
         try {
           await acquirePromise;
@@ -2035,11 +2024,8 @@ function createDesktopGuest({
     webview.style.visibility = visible ? 'visible' : 'hidden';
     webview.style.pointerEvents = visible ? 'auto' : 'none';
     if (!visible && typeof webview.blur === 'function') {
-      try {
-        webview.blur();
-      } catch {
-        // Visibility changes do not depend on the guest focus implementation.
-      }
+      // Visibility changes do not depend on the guest focus implementation.
+      clean(() => webview.blur());
     }
   };
 
@@ -2211,6 +2197,15 @@ function requestId(window) {
   }
 }
 
+function ownOriginOf(parentOrigin, window) {
+  if (validOrigin(parentOrigin)) return parentOrigin;
+  try {
+    return validOrigin(window?.location?.origin) ? window.location.origin : null;
+  } catch {
+    return null;
+  }
+}
+
 function createBrowserGuest({
   document,
   window,
@@ -2224,15 +2219,7 @@ function createBrowserGuest({
 }) {
   const timers = window ?? globalThis;
   const target = loopbackHttpUrl(url);
-  const ownOrigin = (() => {
-    const declared = parentOrigin;
-    if (validOrigin(declared)) return declared;
-    try {
-      return validOrigin(window?.location?.origin) ? window.location.origin : null;
-    } catch {
-      return null;
-    }
-  })();
+  const ownOrigin = ownOriginOf(parentOrigin, window);
   let closed = false;
   let invalidated = false;
   let visible = true;
@@ -2243,8 +2230,7 @@ function createBrowserGuest({
   let loadListener = null;
   let errorListener = null;
   let messageAttached = false;
-  let pending = null;
-  let pendingRestart = null;
+  const requests = { cwd: null, restart: null };
 
   const callSafely = (callback) => {
     if (typeof callback !== 'function') return;
@@ -2255,6 +2241,11 @@ function createBrowserGuest({
       // Consumer callbacks cannot interrupt guest cleanup.
     }
   };
+  const clean = (callback) => {
+    try {
+      return callback();
+    } catch {}
+  };
   const reportError = (code) => callSafely(() => onError?.({ code }));
 
   const frameUrl = (() => {
@@ -2264,22 +2255,10 @@ function createBrowserGuest({
     return value.href;
   })();
 
-  const settle = (value) => {
-    const current = pending;
+  const settleReq = (key, value) => {
+    const current = requests[key];
     if (!current) return;
-    pending = null;
-    try {
-      timers.clearTimeout(current.timer);
-    } catch {
-      // A dead timer must still settle the pending request.
-    }
-    current.resolve(value);
-  };
-
-  const settleRestart = (value) => {
-    const current = pendingRestart;
-    if (!current) return;
-    pendingRestart = null;
+    requests[key] = null;
     try {
       timers.clearTimeout(current.timer);
     } catch {
@@ -2319,18 +2298,18 @@ function createBrowserGuest({
         callSafely(() => onGuestEvent?.(data));
         return;
       }
-      const restart = pendingRestart;
+      const restart = requests.restart;
       if (restart) {
         if (data.type !== RESTART_RESPONSE || data.version !== RESTART_VERSION) return;
         if (data.requestId !== restart.requestId) return;
-        settleRestart(restartOutcome(data));
+        settleReq('restart', restartOutcome(data));
         return;
       }
-      const current = pending;
+      const current = requests.cwd;
       if (!current) return;
       if (data.type !== CWD_RESPONSE || data.version !== CWD_VERSION) return;
       if (data.requestId !== current.requestId) return;
-      settle(validCwd(data.cwd));
+      settleReq('cwd', validCwd(data.cwd));
     } catch {
       // Cross-origin access revocation and malformed events both mean "no value".
     }
@@ -2347,52 +2326,39 @@ function createBrowserGuest({
   };
 
   const detachChannel = () => {
-    settle(null);
-    settleRestart({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
+    settleReq('cwd', null);
+    settleReq('restart', { ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
     if (!messageAttached) return;
     messageAttached = false;
-    try {
-      window?.removeEventListener?.('message', onChannelMessage);
-    } catch {
-      // Cleanup continues with the iframe.
-    }
+    // Cleanup continues with the iframe.
+    clean(() => window?.removeEventListener?.('message', onChannelMessage));
   };
 
   const removeFrame = () => {
     detachChannel();
-    try {
-      signal?.removeEventListener?.('abort', onAbort);
-    } catch {
-      // Abort removal is best effort.
-    }
+    // Abort removal is best effort.
+    clean(() => signal?.removeEventListener?.('abort', onAbort));
     const current = frame;
     const attachedLoad = loadListener;
     const attachedError = errorListener;
     if (current && attachedLoad) {
-      try {
-        current.removeEventListener('load', attachedLoad);
-      } catch {
-        // Removal continues regardless of a stale listener.
-      }
+      // Removal continues regardless of a stale listener.
+      clean(() => current.removeEventListener('load', attachedLoad));
     }
     if (current && attachedError) {
-      try {
-        current.removeEventListener('error', attachedError);
-      } catch {
-        // Removal continues regardless of a stale listener.
-      }
+      // Removal continues regardless of a stale listener.
+      clean(() => current.removeEventListener('error', attachedError));
     }
     frame = null;
     loadListener = null;
     errorListener = null;
     ready = false;
     if (!current) return;
-    try {
+    // The detached document is already gone.
+    clean(() => {
       if (typeof current.remove === 'function') current.remove();
       else current.parentNode?.removeChild(current);
-    } catch {
-      // The detached document is already gone.
-    }
+    });
   };
 
   const dispose = () => {
@@ -2400,11 +2366,8 @@ function createBrowserGuest({
     closed = true;
     invalidated = true;
     ready = false;
-    try {
-      removeFrame();
-    } catch {
-      // Nothing depends on a successful DOM removal here.
-    }
+    // Nothing depends on a successful DOM removal here.
+    clean(removeFrame);
     disposed = Promise.resolve();
     return disposed;
   };
@@ -2489,20 +2452,33 @@ function createBrowserGuest({
 
   const focus = () => {
     if (!visible || closed || invalidated || !ready || !frame?.isConnected) return;
-    try {
-      frame.focus?.();
-    } catch {
-      // Focus is best effort; a cross-origin document refuses it.
-    }
+    // Focus is best effort; a cross-origin document refuses it.
+    clean(() => frame.focus?.());
   };
 
   // CSS sizing owns the frame; there is no separate resize channel.
   const resize = () => {};
 
+  const ask = (key, requestIdValue, timeout, timeoutValue, send) => new Promise((resolve) => {
+    requests[key] = { requestId: requestIdValue, resolve, timer: undefined };
+    try {
+      requests[key].timer = timers.setTimeout(() => settleReq(key, timeoutValue), timeout);
+    } catch {
+      settleReq(key, timeoutValue);
+      return;
+    }
+    attachChannel();
+    try {
+      send();
+    } catch {
+      settleReq(key, timeoutValue);
+    }
+  });
+
   const getWorkingDirectory = async () => {
     const current = frame;
     if (!sameOrigin() || !target) return null;
-    if (pending) return null;
+    if (requests.cwd) return null;
     const id = requestId(window);
     if (!id) return null;
     let source;
@@ -2512,24 +2488,12 @@ function createBrowserGuest({
       return null;
     }
     if (!source || typeof source.postMessage !== 'function') return null;
-    const value = await new Promise((resolve) => {
-      pending = { requestId: id, resolve, timer: undefined };
-      try {
-        pending.timer = timers.setTimeout(() => settle(null), CWD_TIMEOUT);
-      } catch {
-        settle(null);
-        return;
-      }
-      attachChannel();
-      try {
-        source.postMessage({
-          type: CWD_REQUEST,
-          version: CWD_VERSION,
-          requestId: id,
-        }, target.origin);
-      } catch {
-        settle(null);
-      }
+    const value = await ask('cwd', id, CWD_TIMEOUT, null, () => {
+      source.postMessage({
+        type: CWD_REQUEST,
+        version: CWD_VERSION,
+        requestId: id,
+      }, target.origin);
     });
     if (closed || invalidated || frame !== current) return null;
     if (!sameOrigin()) return null;
@@ -2568,7 +2532,7 @@ function createBrowserGuest({
   const restartHost = (mode) => {
     if (!sameOrigin() || !target) return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
     if (!RESTART_MODES.has(mode)) return Promise.resolve({ ok: false, code: 'HOST_RESTART_INVALID_MODE' });
-    if (pendingRestart) return Promise.resolve({ ok: false, code: 'HOST_RESTART_IN_PROGRESS' });
+    if (requests.restart) return Promise.resolve({ ok: false, code: 'HOST_RESTART_IN_PROGRESS' });
     const id = requestId(window);
     if (!id) return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
     let source;
@@ -2578,25 +2542,13 @@ function createBrowserGuest({
       return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
     }
     if (!source || typeof source.postMessage !== 'function') return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-    return new Promise((resolve) => {
-      pendingRestart = { requestId: id, resolve, timer: undefined };
-      try {
-        pendingRestart.timer = timers.setTimeout(() => settleRestart({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' }), RESTART_TIMEOUT);
-      } catch {
-        settleRestart({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-        return;
-      }
-      attachChannel();
-      try {
-        source.postMessage({
-          type: RESTART_REQUEST,
-          version: RESTART_VERSION,
-          requestId: id,
-          mode,
-        }, target.origin);
-      } catch {
-        settleRestart({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-      }
+    return ask('restart', id, RESTART_TIMEOUT, { ok: false, code: 'HOST_RESTART_UNAVAILABLE' }, () => {
+      source.postMessage({
+        type: RESTART_REQUEST,
+        version: RESTART_VERSION,
+        requestId: id,
+        mode,
+      }, target.origin);
     });
   };
 
@@ -2898,6 +2850,19 @@ const FLIP_EASING = 'cubic-bezier(.2,0,0,1)';
 const GHOST_TILT_MAX = 2;
 const GHOST_TILT_DISTANCE = 60;
 
+// Animation handles are optional; cancellation is best-effort cleanup.
+function cancelAnimation(animation) {
+  try {
+    animation?.cancel?.();
+  } catch {
+    // Animation cancellation is best effort; cleanup continues.
+  }
+}
+
+function markerColor(appearance) {
+  return appearance && typeof appearance.color === 'string' && appearance.color ? appearance.color : null;
+}
+
 function measureRect(node) {
   if (!node || typeof node.getBoundingClientRect !== 'function') return null;
   try {
@@ -3062,11 +3027,8 @@ function createChromeTabs(React, deps = {}) {
         if (next.has(id)) continue;
         const animation = animations.current.get(id);
         animations.current.delete(id);
-        try {
-          animation?.cancel?.();
-        } catch {
-          // A removed tab's animation is already gone.
-        }
+        // A removed tab's animation is already gone.
+        cancelAnimation(animation);
       }
       const currentOrder = keys.join('\u0000');
       const previousOrder = order.current;
@@ -3082,11 +3044,8 @@ function createChromeTabs(React, deps = {}) {
           if (typeof node.animate !== 'function') continue;
           const running = animations.current.get(tab.id);
           animations.current.delete(tab.id);
-          try {
-            running?.cancel?.();
-          } catch {
-            // The newer animation replaces it.
-          }
+          // The newer animation replaces it.
+          cancelAnimation(running);
           try {
             const animation = node.animate(
               [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'translate(0px, 0px)' }],
@@ -3106,11 +3065,8 @@ function createChromeTabs(React, deps = {}) {
 
     useEffect(() => () => {
       for (const animation of animations.current.values()) {
-        try {
-          animation?.cancel?.();
-        } catch {
-          // Unmount continues.
-        }
+        // Unmount continues.
+        cancelAnimation(animation);
       }
       animations.current.clear();
       positions.current.clear();
@@ -3351,6 +3307,12 @@ function createChromeTabs(React, deps = {}) {
       else if (mode === 'restore') setAnnouncement(latest.current.copy.restored);
     }
 
+    function dragFor(event) {
+      if (!event) return null;
+      const drag = dragRef.current;
+      return !drag || drag.ended || event.pointerId !== drag.pointerId ? null : drag;
+    }
+
     function onPointerDown(tab, event) {
       if (!event) return;
       if (event.button !== 0 || event.isPrimary === false) return;
@@ -3384,9 +3346,8 @@ function createChromeTabs(React, deps = {}) {
     }
 
     function onPointerMove(event) {
-      if (!event) return;
-      const drag = dragRef.current;
-      if (!drag || drag.ended || event.pointerId !== drag.pointerId) return;
+      const drag = dragFor(event);
+      if (!drag) return;
       drag.lastX = coordinate(event.clientX);
       drag.lastY = coordinate(event.clientY);
       if (!drag.started) {
@@ -3402,9 +3363,8 @@ function createChromeTabs(React, deps = {}) {
     }
 
     function onPointerUp(event) {
-      if (!event) return;
-      const drag = dragRef.current;
-      if (!drag || drag.ended || event.pointerId !== drag.pointerId) return;
+      const drag = dragFor(event);
+      if (!drag) return;
       drag.lastX = coordinate(event.clientX);
       drag.lastY = coordinate(event.clientY);
       if (!drag.started) {
@@ -3415,17 +3375,9 @@ function createChromeTabs(React, deps = {}) {
       finishDrag(drag, 'commit');
     }
 
-    function onPointerCancel(event) {
-      if (!event) return;
-      const drag = dragRef.current;
-      if (!drag || drag.ended || event.pointerId !== drag.pointerId) return;
-      finishDrag(drag, 'cancel');
-    }
-
-    function onLostPointerCapture(event) {
-      if (!event) return;
-      const drag = dragRef.current;
-      if (!drag || drag.ended || event.pointerId !== drag.pointerId) return;
+    function onPointerAbort(event) {
+      const drag = dragFor(event);
+      if (!drag) return;
       finishDrag(drag, 'cancel');
     }
 
@@ -3531,7 +3483,7 @@ function createChromeTabs(React, deps = {}) {
     }
 
     function tabContentNodes(tab, status, appearance) {
-      const marker = appearance && typeof appearance.color === 'string' && appearance.color ? appearance.color : null;
+      const marker = markerColor(appearance);
       return [
         marker ? h('span', {
           key: 'marker', className: 'ct-marker', 'data-color': marker, 'aria-hidden': 'true',
@@ -3688,6 +3640,33 @@ function createChromeTabs(React, deps = {}) {
       if (!list.some((tab) => tab.id === menu.tabId)) setMenu(null);
     }, [menu, list]);
 
+    // Edit and close share the same icon-button behaviour without leaking clicks
+    // into tab selection.
+    function actionButton({ tab, kind, glyph, label, ariaLabel, activate }) {
+      return h('button', {
+        key: kind,
+        type: 'button',
+        className: `ct-${kind}`,
+        [`data-chrome-tab-${kind}`]: String(tab.id),
+        'aria-label': ariaLabel,
+        title: label,
+        onPointerDown: (event) => {
+          event?.stopPropagation?.();
+        },
+        onClick: (event) => {
+          event?.stopPropagation?.();
+          event?.preventDefault?.();
+          // A click that follows a drag is the release of that gesture, never a
+          // close request, even if the pointer happens to rest on this button.
+          if (suppressClick.current) {
+            suppressClick.current = false;
+            return;
+          }
+          activate();
+        },
+      }, glyph);
+    }
+
     function renderTab(tab) {
       const selected = tab.id === activeId;
       const tabbable = tab.id === tabbableId;
@@ -3698,7 +3677,7 @@ function createChromeTabs(React, deps = {}) {
       const title = tabTitle(tab, appearance);
       const tooltip = status && status.alias ? `${status.alias} · ${title}` : title;
       const domIds = domIdsFor(tab);
-      const marker = appearance && typeof appearance.color === 'string' && appearance.color ? appearance.color : null;
+      const marker = markerColor(appearance);
       const shortcuts = [closable ? 'Delete' : null, editable ? 'F2' : null, typeof onMove === 'function' ? 'Alt+ArrowLeft Alt+ArrowRight' : null]
         .filter(Boolean).join(' ');
       const content = tabContentNodes(tab, status, appearance);
@@ -3720,7 +3699,7 @@ function createChromeTabs(React, deps = {}) {
           else shells.current.delete(tab.id);
         },
         onPointerDown: (event) => onPointerDown(tab, event),
-        onLostPointerCapture: (event) => onLostPointerCapture(event),
+        onLostPointerCapture: onPointerAbort,
         onClick: (event) => onTabClick(tab, event),
         onContextMenu: (event) => openTabMenu(tab, event),
         onDoubleClick: (event) => {
@@ -3744,48 +3723,24 @@ function createChromeTabs(React, deps = {}) {
           else bodies.current.delete(tab.id);
         },
       }, content),
-      editable ? h('button', {
-        key: 'edit',
-        type: 'button',
-        className: 'ct-edit',
-        'data-chrome-tab-edit': String(tab.id),
-        'aria-label': `${copy.edit} ${title}`,
-        title: copy.edit,
-        onPointerDown: (event) => {
-          event?.stopPropagation?.();
-        },
-        onClick: (event) => {
-          event?.stopPropagation?.();
-          event?.preventDefault?.();
-          if (suppressClick.current) {
-            suppressClick.current = false;
-            return;
-          }
-          latest.current.onEdit(tab.id);
-        },
-      }, '✎') : null,
-      closable ? h('button', {
-        key: 'close',
-        type: 'button',
-        className: 'ct-close',
-        'data-chrome-tab-close': String(tab.id),
-        'aria-label': `${copy.close} ${title}`,
-        title: copy.close,
-        onPointerDown: (event) => {
-          event?.stopPropagation?.();
-        },
-        onClick: (event) => {
-          event?.stopPropagation?.();
-          event?.preventDefault?.();
-          // A click that follows a drag is the release of that gesture, never a
-          // close request, even if the pointer happens to rest on this button.
-          if (suppressClick.current) {
-            suppressClick.current = false;
-            return;
-          }
+      editable ? actionButton({
+        tab,
+        kind: 'edit',
+        glyph: '✎',
+        label: copy.edit,
+        ariaLabel: `${copy.edit} ${title}`,
+        activate: () => latest.current.onEdit(tab.id),
+      }) : null,
+      closable ? actionButton({
+        tab,
+        kind: 'close',
+        glyph: '×',
+        label: copy.close,
+        ariaLabel: `${copy.close} ${title}`,
+        activate: () => {
           if (typeof onClose === 'function') onClose(tab.id);
         },
-      }, '×') : null);
+      }) : null);
     }
 
     // The copy carries the tab's content but none of its interaction or identity:
@@ -3866,8 +3821,8 @@ function createChromeTabs(React, deps = {}) {
       ref: scrollerRef,
       onPointerMove,
       onPointerUp,
-      onPointerCancel,
-      onLostPointerCapture,
+      onPointerCancel: onPointerAbort,
+      onLostPointerCapture: onPointerAbort,
     }, list.map(renderTab)),
     ghost,
     menuView,
@@ -4003,11 +3958,12 @@ function createWorkspaceClient(deps) {
     ? deps.createWebTiming({ limit: 8, ...(typeof deps.now === 'function' ? { now: deps.now } : {}) })
     : inertTiming;
   const fetcher = deps.fetch ?? window.fetch.bind(window);
+  const CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
   const error = (code) => Object.assign(new Error(code), { code });
   const codeOf = (value) => {
     let code;
     try { code = typeof value === 'string' ? value : value?.code; } catch {}
-    return /^[A-Z][A-Z0-9_]{0,63}$/.test(code ?? '') ? code : 'WORKSPACE_REQUEST_FAILED';
+    return CODE.test(code ?? '') ? code : 'WORKSPACE_REQUEST_FAILED';
   };
   const identifier = (value) => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
   let fallbackSequence = 0;
@@ -4017,6 +3973,11 @@ function createWorkspaceClient(deps) {
       if (typeof value === 'string' && value) return value;
     } catch { /* Fall back to a monotonic identifier. */ }
     return 'id-' + (++fallbackSequence);
+  };
+  const emit = (set) => {
+    for (const listener of [...set]) {
+      try { listener(); } catch {}
+    }
   };
   const listeners = new Set();
   const connectionListeners = new Set();
@@ -4070,6 +4031,7 @@ function createWorkspaceClient(deps) {
       void close(id).catch((cause) => { if (!disposed) publish({ ...infoValue, errorCode: codeOf(cause) }); });
     },
   });
+  const tabById = (id) => tabs.getSnapshot().tabs.find((tab) => tab.id === id);
   // The strip already reorders live; this block only remembers the result. Identities
   // are bounded, non-secret tokens; a missing Host store degrades to "append".
   const ORDER_DEBOUNCE_MS = 300;
@@ -4175,7 +4137,7 @@ function createWorkspaceClient(deps) {
   let appearanceHydrating = null;
   const notifyAppearance = () => {
     appearanceRevision = Object.freeze({ revision: appearanceRevision.revision + 1 });
-    for (const listener of [...appearanceListeners]) { try { listener(); } catch {} }
+    emit(appearanceListeners);
   };
   const appearance = Object.freeze({
     getSnapshot: () => appearanceRevision,
@@ -4227,7 +4189,7 @@ function createWorkspaceClient(deps) {
   }
   async function setTabAppearance(id, value) {
     if (disposed) throw error('WORKSPACE_DISPOSED');
-    const tab = tabs.getSnapshot().tabs.find((item) => item.id === id);
+    const tab = tabById(id);
     const identity = appearanceIdentity(tab);
     if (!appearanceMemory || !identity) throw error('TAB_APPEARANCE_UNAVAILABLE');
     await hydrateAppearance();
@@ -4256,11 +4218,11 @@ function createWorkspaceClient(deps) {
   }
   const publish = (value) => {
     infoValue = Object.freeze({ currentHost: null, ...value });
-    for (const listener of [...listeners]) { try { listener(); } catch {} }
+    emit(listeners);
   };
   const publishConnections = (value) => {
     sshConnections = Object.freeze(value);
-    for (const listener of [...connectionListeners]) { try { listener(); } catch {} }
+    emit(connectionListeners);
   };
   const info = Object.freeze({ getSnapshot: () => infoValue, subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); } });
   const connections = Object.freeze({
@@ -4335,7 +4297,7 @@ function createWorkspaceClient(deps) {
   const mapUpgrade = (value) => {
     if (!value || typeof value !== 'object' || !UPGRADE_PHASES.has(value.phase)) return null;
     const step = UPGRADE_STEPS.has(value.step) ? value.step : null;
-    const errorCode = typeof value.error === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value.error) ? value.error : null;
+    const errorCode = typeof value.error === 'string' && CODE.test(value.error) ? value.error : null;
     const ignoredBuilds = Array.isArray(value.ignoredBuilds)
       ? value.ignoredBuilds.filter((name) => typeof name === 'string' && /^[A-Za-z0-9@/._#%+:~-]{1,512}$/.test(name)).slice(0, 32)
       : [];
@@ -4430,11 +4392,15 @@ function createWorkspaceClient(deps) {
     return ok && !disposed && ticket === navigation;
   }
   const forget = (id) => {
-    const tab = tabs.getSnapshot().tabs.find((item) => item.id === id);
+    const tab = tabById(id);
     if (tab) sshSpecs.delete(tab.key);
     tabProviders.delete(id);
     launchers.delete(id);
     sshTabs.delete(id);
+  };
+  const restoreLocal = () => {
+    wantedLocal = true;
+    return gate.setLocal(!overlayOpen);
   };
   async function close(id) {
     if (disposed || id === 'local') return false;
@@ -4454,30 +4420,31 @@ function createWorkspaceClient(deps) {
   // only owns the entry (the tab menu) and the transport to that Guest.
   async function restartTab(tabId, mode) {
     if (disposed) throw error('WORKSPACE_DISPOSED');
-    const tab = tabs.getSnapshot().tabs.find((item) => item.id === tabId);
+    const tab = tabById(tabId);
     if (!tab) throw error('TAB_NOT_FOUND');
     if (tab.kind !== 'profile-ui' || tab.id === 'local') throw error('TAB_RESTART_UNSUPPORTED');
     if (mode !== 'now' && mode !== 'wait') throw error('TAB_RESTART_INVALID_MODE');
     const value = await tabs.invoke(tabId, 'restartHost', mode);
     if (value?.ok === true) return true;
-    const code = typeof value?.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value.code) ? value.code : 'HOST_RESTART_UNAVAILABLE';
-    throw Object.assign(new Error(code), { code });
+    throw error(typeof value?.code === 'string' && CODE.test(value.code) ? value.code : 'HOST_RESTART_UNAVAILABLE');
   }
   const offTabs = tabs.subscribe(() => {
     const snapshot = tabs.getSnapshot();
+    const hasId = (id) => snapshot.tabs.some((tab) => tab.id === id);
+    const hasKey = (key) => snapshot.tabs.some((tab) => tab.key === key);
     let orderRemoved = false;
-    for (const id of tabProviders.keys()) if (!snapshot.tabs.some((tab) => tab.id === id)) tabProviders.delete(id);
-    for (const id of launchers.keys()) if (!snapshot.tabs.some((tab) => tab.id === id)) launchers.delete(id);
-    for (const id of sshTabs.keys()) if (!snapshot.tabs.some((tab) => tab.id === id)) sshTabs.delete(id);
+    for (const id of tabProviders.keys()) if (!hasId(id)) tabProviders.delete(id);
+    for (const id of launchers.keys()) if (!hasId(id)) launchers.delete(id);
+    for (const id of sshTabs.keys()) if (!hasId(id)) sshTabs.delete(id);
     for (const id of orderKeys.keys()) {
-      if (snapshot.tabs.some((tab) => tab.id === id)) continue;
+      if (hasId(id)) continue;
       orderKeys.delete(id);
       orderRemoved = true;
     }
-    for (const key of sshSpecs.keys()) if (!snapshot.tabs.some((tab) => tab.key === key)) sshSpecs.delete(key);
-    for (const key of terminalCwds.keys()) if (!snapshot.tabs.some((tab) => tab.key === key)) terminalCwds.delete(key);
-    for (const key of webCwdReaders.keys()) if (!snapshot.tabs.some((tab) => tab.key === key)) webCwdReaders.delete(key);
-    for (const key of webRuntimeIds.keys()) if (!snapshot.tabs.some((tab) => tab.key === key)) webRuntimeIds.delete(key);
+    for (const key of sshSpecs.keys()) if (!hasKey(key)) sshSpecs.delete(key);
+    for (const key of terminalCwds.keys()) if (!hasKey(key)) terminalCwds.delete(key);
+    for (const key of webCwdReaders.keys()) if (!hasKey(key)) webCwdReaders.delete(key);
+    for (const key of webRuntimeIds.keys()) if (!hasKey(key)) webRuntimeIds.delete(key);
     // A close keeps the identity's remembered slot for the next open.
     if (orderRemoved) syncOrder();
     syncViews();
@@ -4535,7 +4502,7 @@ function createWorkspaceClient(deps) {
     try { id = tabs.open(merged); }
     catch (cause) {
       token?.fail(codeOf(cause));
-      if (tabs.getSnapshot().activeId === 'local') { wantedLocal = true; await gate.setLocal(!overlayOpen); }
+      if (tabs.getSnapshot().activeId === 'local') await restoreLocal();
       throw cause;
     }
     // A provider revoked inside the synchronous reserve notification returns null here;
@@ -4726,11 +4693,11 @@ function createWorkspaceClient(deps) {
     let id;
     try { id = tabs.open({ kind: 'launcher', key, title: '新建工作区' }); }
     catch (cause) {
-      if (tabs.getSnapshot().activeId === 'local') { wantedLocal = true; await gate.setLocal(!overlayOpen); }
+      if (tabs.getSnapshot().activeId === 'local') await restoreLocal();
       throw cause;
     }
     if (!id) throw error('TAB_OPEN_FAILED');
-    const record = tabs.getSnapshot().tabs.find((tab) => tab.id === id);
+    const record = tabById(id);
     if (!record) throw error('TAB_OPEN_FAILED');
     launchers.set(id, {
       identity: record.identity,
@@ -4741,7 +4708,7 @@ function createWorkspaceClient(deps) {
   function liveLauncher(id) {
     const record = launchers.get(id);
     if (disposed || !record) return null;
-    const tab = tabs.getSnapshot().tabs.find((item) => item.id === id);
+    const tab = tabById(id);
     if (!tab || tab.kind !== 'launcher' || tab.identity !== record.identity) return null;
     return record;
   }
@@ -4782,7 +4749,7 @@ function createWorkspaceClient(deps) {
     const token = context.kind === 'web' ? tokenFor(key, { source: spec.ssh ? 'ssh' : 'local', profile: context.profileId, reused: spec.runtimeId !== undefined }) : null;
     try { await tabs.replace(id, { ...spec, kind: provider.kind, key }); }
     catch (cause) { token?.fail(codeOf(cause)); throw cause; }
-    const latest = tabs.getSnapshot().tabs.find((tab) => tab.id === id);
+    const latest = tabById(id);
     const converted = !!latest && latest.kind === provider.kind && latest.key === key;
     if (!converted) {
       token?.fail('WORKSPACE_OPEN_FAILED');
@@ -4797,6 +4764,9 @@ function createWorkspaceClient(deps) {
     // error state (retry or close); the conversion itself already preserved ID/position.
     return id;
   }
+  const webKey = (profileId, sequence) => `${profileId}:web:${sequence}:${uuid()}`;
+  const webTitle = (profileId, sequence) => `${profileId} · Web ${sequence}`;
+  const tuiKey = (profileId, sequence) => `${profileId}:tui:${sequence}:${uuid()}`;
   async function openLauncherWeb(id, { profileId, runtimeId } = {}) {
     if (typeof profileId !== 'string' || !identifier(profileId)) throw error('PROFILE_NOT_FOUND');
     if (runtimeId !== undefined) {
@@ -4806,20 +4776,21 @@ function createWorkspaceClient(deps) {
     } else requireCatalog(profileId, 'web');
     const sequence = ++instanceSequence;
     return replaceLauncher(id, {
-      providerId: 'local-web', key: `${profileId}:web:${sequence}:${uuid()}`,
-      title: `${profileId} · Web ${sequence}`, profileId,
+      providerId: 'local-web', key: webKey(profileId, sequence),
+      title: webTitle(profileId, sequence), profileId,
       ...(runtimeId === undefined ? { confirmIndependentHost: true } : { runtimeId }),
     }, { profileId, kind: 'web' });
   }
   const flavorLabel = (flavor) => flavor === 'pi-tui' ? 'Pi TUI' : flavor === 'dsh-tui' ? 'DSH TUI' : 'TUI';
+  const tuiTitle = (profileId, sequence, flavor) => `${profileId} · ${flavorLabel(flavor)} ${sequence}`;
   async function openLauncherTui(id, { profileId, cwd, command } = {}) {
     const profile = requireCatalog(profileId, 'tui');
     if (typeof cwd !== 'string' || !cwd.trim() || cwd.length > 4096 || cwd.includes('\u0000')) throw error('INVALID_TUI_CWD');
     if (command !== undefined && command !== null && (typeof command !== 'string' || command.length > 4096 || /[\0\r\n]/u.test(command))) throw error('INVALID_TUI_COMMAND');
     const sequence = ++instanceSequence;
     return replaceLauncher(id, {
-      providerId: 'local-tui', key: `${profileId}:tui:${sequence}:${uuid()}`,
-      title: `${profileId} · ${flavorLabel(profile.tuiFlavor)} ${sequence}`,
+      providerId: 'local-tui', key: tuiKey(profileId, sequence),
+      title: tuiTitle(profileId, sequence, profile.tuiFlavor),
       profileId, cwd: cwd.trim(), confirmIndependentHost: true,
       ...(typeof command === 'string' && command.trim() ? { command: command.trim() } : {}),
     }, { profileId });
@@ -4849,7 +4820,7 @@ function createWorkspaceClient(deps) {
     const unsubscribe = extension.subscribe?.(update) ?? (() => {});
     registration.unsubscribe = unsubscribe;
     update();
-    for (const listener of [...extensionListeners]) { try { listener(); } catch {} }
+    emit(extensionListeners);
     let removal;
     return () => {
       if (removal) return removal;
@@ -4861,7 +4832,7 @@ function createWorkspaceClient(deps) {
       const owned = tabs.getSnapshot().tabs.filter((tab) => sshSpecs.has(tab.key) || sshTabs.has(tab.id));
       removal = Promise.all(owned.map((tab) => tabs.suspend(tab.id, 'SSH_COMPONENT_DISABLED')));
       publishConnections([]);
-      for (const listener of [...extensionListeners]) { try { listener(); } catch {} }
+      emit(extensionListeners);
       return removal;
     };
   }
@@ -4955,7 +4926,7 @@ function createWorkspaceClient(deps) {
       try { id = tabs.open(spec); }
       catch (cause) {
         token?.fail(codeOf(cause));
-        if (tabs.getSnapshot().activeId === 'local') { wantedLocal = true; await gate.setLocal(!overlayOpen); }
+        if (tabs.getSnapshot().activeId === 'local') await restoreLocal();
         throw cause;
       }
       if (id) tabProviders.set(id, 'ssh-web');
@@ -4964,7 +4935,7 @@ function createWorkspaceClient(deps) {
     sshTabs.set(id, Object.freeze({ hostId: target.id, name: target.name, profileId: specProfileId, instanceId }));
     // A launcher conversion keeps its slot; a direct SSH open follows the remembered order.
     if (!launcherId) placeOrder(id, spec);
-    const openedTab = tabs.getSnapshot().tabs.find((tab) => tab.id === id);
+    const openedTab = tabById(id);
     if (openedTab) sshSpecs.set(openedTab.key, spec.remote);
     if (sshRegistration !== registration) {
       delete spec.remote.url;
@@ -5052,7 +5023,7 @@ function createWorkspaceClient(deps) {
     requireCatalog(profileId, 'web');
     if (profileId === infoValue.currentProfile) return activate('local').then(() => 'local');
     const sequence = ++instanceSequence;
-    return open({ providerId: 'local-web', key: `${profileId}:web:${sequence}:${uuid()}`, title: `${profileId} · Web ${sequence}`, profileId, confirmIndependentHost: confirmed });
+    return open({ providerId: 'local-web', key: webKey(profileId, sequence), title: webTitle(profileId, sequence), profileId, confirmIndependentHost: confirmed });
   };
   const openSessionHost = ({ instanceId, sessionId, profile }) => {
     if (!/^[a-f0-9]{32}$/.test(instanceId) || !identifier(sessionId) || !identifier(profile)) throw error('SESSION_HOST_INVALID_INPUT');
@@ -5061,10 +5032,10 @@ function createWorkspaceClient(deps) {
   const openTui = (profileId, cwd, confirmed = false, options = {}) => {
     const profile = requireCatalog(profileId, 'tui');
     const sequence = ++instanceSequence;
-    const key = `${profileId}:tui:${sequence}:${uuid()}`;
+    const key = tuiKey(profileId, sequence);
     const command = typeof options?.command === 'string' && options.command.trim() ? options.command.trim() : undefined;
-    return open({ providerId: 'local-tui', key, title: `${profileId} · ${flavorLabel(profile.tuiFlavor)} ${sequence}`, profileId, cwd, confirmIndependentHost: confirmed, ...(command ? { command } : {}) }).then((id) => {
-      const tab = tabs.getSnapshot().tabs.find((item) => item.id === id);
+    return open({ providerId: 'local-tui', key, title: tuiTitle(profileId, sequence, profile.tuiFlavor), profileId, cwd, confirmIndependentHost: confirmed, ...(command ? { command } : {}) }).then((id) => {
+      const tab = tabById(id);
       if (id && typeof cwd === 'string' && tab?.kind === 'terminal') terminalCwds.set(tab.key, cwd);
       return id;
     });
@@ -5283,29 +5254,19 @@ function createSessionNotificationMonitor({ status, list, report, resolveText, l
   const previous = new Map();
   let seeded = false;
   let disposed = false;
+  const rowOf = (sessionId) => {
+    try {
+      return list?.getSnapshot?.()?.byId?.[sessionId];
+    } catch {
+      return null;
+    }
+  };
   const readTitle = (sessionId) => {
-    try {
-      const row = list?.getSnapshot?.()?.byId?.[sessionId];
-      return typeof row?.displayTitle === 'string' ? row.displayTitle : '';
-    } catch {
-      return '';
-    }
+    const row = rowOf(sessionId);
+    return typeof row?.displayTitle === 'string' ? row.displayTitle : '';
   };
-  const isSubagent = (sessionId) => {
-    try {
-      return list?.getSnapshot?.()?.byId?.[sessionId]?.origin === 'subagent';
-    } catch {
-      return false;
-    }
-  };
-  const isViewing = (sessionId) => {
-    try {
-      const row = list?.getSnapshot?.()?.byId?.[sessionId];
-      return (row?.retainedBy?.mainView ?? 0) > 0;
-    } catch {
-      return false;
-    }
-  };
+  const isSubagent = (sessionId) => rowOf(sessionId)?.origin === 'subagent';
+  const isViewing = (sessionId) => (rowOf(sessionId)?.retainedBy?.mainView ?? 0) > 0;
   const emit = (payload) => {
     if (disposed || typeof report !== 'function') return;
     try {
@@ -5405,9 +5366,13 @@ function createSessionNotificationMonitor({ status, list, report, resolveText, l
 
 // Login redirects drop the query but keep the fragment, so the framing Shell also
 // advertises its origin there. Only this exact parameter is read.
+function locationParts(window) {
+  return [window?.location?.search, (window?.location?.hash ?? '').slice(1)];
+}
+
 function declaredParentOrigin(window) {
   const pattern = /^[a-z][a-z0-9+.-]{1,31}:\/\/[^\s/?#@]{1,255}$/u;
-  for (const value of [window?.location?.search, (window?.location?.hash ?? '').slice(1)]) {
+  for (const value of locationParts(window)) {
     try {
       if (typeof value !== 'string' || value.length === 0 || value.length > 8192) continue;
       const origin = new URLSearchParams(value).get('workspaceShellParentOrigin');
@@ -5436,7 +5401,7 @@ const OPEN_SESSION_GLOBAL = '__workspaceShellOpenSession';
 
 function embeddedPage(window) {
   if (embeddedWindow(window)) return true;
-  for (const value of [window?.location?.search, (window?.location?.hash ?? '').slice(1)]) {
+  for (const value of locationParts(window)) {
     try {
       if (typeof value === 'string' && new URLSearchParams(value).get('workspaceShellEmbedded') === '1') return true;
     } catch {
@@ -5471,22 +5436,28 @@ function createGuestNotificationBridge({ window, ctx }) {
     // A window that refuses the marker still gets a working bridge.
   }
   let disposed = false;
-  const monitor = createSessionNotificationMonitor({
-    status: ctx?.uiSession?.sessionStatus,
-    list: ctx?.sessions?.list,
-    report: (payload) => {
-      if (disposed) return;
-      const message = { type: NOTIFICATION_EVENT, version: NOTIFICATION_VERSION, ...payload };
-      if (useConsole) {
-        try {
-          window.console?.log?.(NOTIFICATION_CONSOLE_MARKER + JSON.stringify(message));
-        } catch {
-          // A console that refuses the write has no other upward channel.
-        }
-      } else {
-        post(message);
+  // Reading the dotted service before its injection throws in DSH 0.3, and a
+  // caller that only owns the base service still gets a usable bridge.
+  const sessionStatus = (() => {
+    try { return ctx?.uiSession?.sessionStatus; } catch { return undefined; }
+  })();
+  const report = (payload) => {
+    if (disposed) return;
+    const message = { type: NOTIFICATION_EVENT, version: NOTIFICATION_VERSION, ...payload };
+    if (useConsole) {
+      try {
+        window.console?.log?.(NOTIFICATION_CONSOLE_MARKER + JSON.stringify(message));
+      } catch {
+        // A console that refuses the write has no other upward channel.
       }
-    },
+    } else {
+      post(message);
+    }
+  };
+  const monitor = createSessionNotificationMonitor({
+    status: sessionStatus,
+    list: ctx?.sessions?.list,
+    report,
   });
   const seen = new Set();
   const open = (sessionId) => {
@@ -5578,7 +5549,7 @@ const NOTIFICATION_COPY = {
   },
 };
 
-function notificationCopy(locale) {
+function copyOf(locale) {
   const active = typeof locale?.active === 'string' ? locale.active : '';
   return /^zh/iu.test(active) ? NOTIFICATION_COPY.zh : NOTIFICATION_COPY.en;
 }
@@ -5682,7 +5653,7 @@ function createNotificationCenter({ window, document, workspace, localeOf, openL
       }
       return;
     }
-    const copy = notificationCopy(localeOf?.());
+    const copy = copyOf(localeOf?.());
     const title = titleOf(entry, copy);
     let notification;
     try {
@@ -6030,13 +6001,16 @@ function createLauncher(React, deps = {}) {
     const rank = (item) => item.web ? 0 : item.tui ? 1 : 2;
     return rank(left) - rank(right) || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
   });
+  const focus = (node) => {
+    try { node?.focus?.({ preventScroll: true }); } catch { /* Focus is best effort. */ }
+  };
 
   function Modal({ title, message, confirmLabel, busy, onCancel, onConfirm, confirmDisabled }) {
     const section = React.useRef(null);
     const confirmRef = React.useRef(null);
     React.useEffect(() => {
       const previous = document?.activeElement;
-      try { confirmRef.current?.focus?.({ preventScroll: true }); } catch { /* Focus entry is best effort. */ }
+      focus(confirmRef.current);
       return () => {
         try { if (previous?.isConnected) previous.focus?.({ preventScroll: true }); } catch { /* Never steal focus from a newer dialog. */ }
       };
@@ -6069,7 +6043,7 @@ function createLauncher(React, deps = {}) {
     const nodes = React.useRef(new Map());
     const select = (key) => {
       onSelect(key);
-      try { nodes.current.get(key)?.focus?.({ preventScroll: true }); } catch { /* Focus is best effort. */ }
+      focus(nodes.current.get(key));
     };
     const onKeyDown = (event, index) => {
       if (event.key === 'ArrowDown') { event.preventDefault?.(); if (sources.length) select(sources[(index + 1) % sources.length].key); }
@@ -6166,16 +6140,13 @@ function createLauncher(React, deps = {}) {
       usable && kind === 'tui' ? h(TuiForm, { cwd, command, cwdText, commandText, busy, onCwd, onCommand, onOpen: () => onOpen('tui') }) : null);
   }
 
+  const UPGRADE_STEPS = {
+    backup: copy.upgradeStepBackup, dsh: copy.upgradeStepDsh, stop: copy.upgradeStepStop,
+    write: copy.upgradeStepWrite, install: copy.upgradeStepInstall, validate: copy.upgradeStepValidate,
+  };
+
   function upgradeStepLabel(step) {
-    switch (step) {
-      case 'backup': return copy.upgradeStepBackup;
-      case 'dsh': return copy.upgradeStepDsh;
-      case 'stop': return copy.upgradeStepStop;
-      case 'write': return copy.upgradeStepWrite;
-      case 'install': return copy.upgradeStepInstall;
-      case 'validate': return copy.upgradeStepValidate;
-      default: return copy.upgradeRunning;
-    }
+    return Object.hasOwn(UPGRADE_STEPS, step) ? UPGRADE_STEPS[step] : copy.upgradeRunning;
   }
 
   function upgradeStatus(upgrade, current) {
@@ -6626,53 +6597,55 @@ function createFrameViews(React, deps) {
     marker: '彩色标记', none: '无', cancel: '取消', save: '保存',
     colors: { blue: '蓝', green: '绿', amber: '橙', red: '红', gray: '灰' },
   };
+  const errorMessagesEn = {
+    TUI_PROFILE_CONFLICT: 'This profile declares both DSH TUI and Pi TUI. Keep only one TUI provider.',
+    PROFILE_HOST_CONFLICT: 'This profile already has another running Host. Close or reuse that Host first.',
+    TUI_NOT_INSTALLED: 'The selected TUI is not installed. Install it before opening the workspace.',
+    VERSION_MISMATCH: 'The CLI or TUI version does not satisfy the configured or verified requirements. Check the installation and version requirements.',
+    TUI_CONFIRM_REQUIRED: 'Before opening a TUI, confirm the independent instance and the risk of sharing profile settings and related data.',
+    WORKSPACE_LAUNCHER_STALE: 'This launcher tab was replaced. Retry or close it.',
+    TUI_COMMAND_INVALID: 'The launch command is invalid. Check quotes, escapes, line breaks, and length.',
+    TAB_APPEARANCE_UNAVAILABLE: 'This tab has no stable identity, so its display cannot be customized.',
+    TAB_APPEARANCE_INVALID: 'The tab name or color is invalid.',
+    TAB_APPEARANCE_UNSAVED: 'The customization could not be saved.',
+    TAB_NOT_READY: 'The tab is not ready yet.',
+    TAB_UNSUPPORTED: 'The Guest in this tab does not support this action.',
+    TAB_RESTART_UNSUPPORTED: 'This tab has no restartable Web Host.',
+    TAB_RESTART_INVALID_MODE: 'The restart mode is not recognized.',
+    HOST_RESTART_UNAVAILABLE: 'This tab cannot restart its Host: the Guest is missing or the Host is unreachable.',
+    HOST_RESTART_SUPERVISED: 'This Host is managed by a supervisor; restart it from the manager page.',
+    HOST_RESTART_DISABLED: 'Restart is disabled for this profile.',
+    HOST_RESTART_BUSY: 'The Host has running work; choose "Restart when idle".',
+    HOST_RESTART_COOLDOWN: 'The Host restarted just now; try again in a few seconds.',
+    HOST_RESTART_INSTALLING: 'The Host is installing plugins; try again when it finishes.',
+    HOST_RESTART_IN_PROGRESS: 'A restart is already running in this tab.',
+  };
+  const errorMessagesZh = {
+    TUI_PROFILE_CONFLICT: '该 profile 同时声明了 DSH TUI 和 Pi TUI，请只保留一种终端实现。',
+    PROFILE_HOST_CONFLICT: '该 profile 已有其它运行中的 Host，请先关闭或复用现有实例。',
+    TUI_NOT_INSTALLED: '尚未安装所选 TUI，请先安装后再打开工作区。',
+    VERSION_MISMATCH: 'CLI 或 TUI 版本不符合当前配置或已验证范围，请检查安装与版本要求。',
+    TUI_CONFIRM_REQUIRED: '打开 TUI 前，请确认将启动独立实例，并了解共享 profile 设置与相关数据的风险。',
+    WORKSPACE_LAUNCHER_STALE: '该 launcher 页签已被替换，请重试或关闭。',
+    TUI_COMMAND_INVALID: '启动命令无效，请检查引号、转义、换行和长度。',
+    TAB_APPEARANCE_UNAVAILABLE: '该页签没有可保存的稳定身份，无法自定义显示。',
+    TAB_APPEARANCE_INVALID: '页签名称或颜色无效。',
+    TAB_APPEARANCE_UNSAVED: '自定义显示未能保存。',
+    TAB_NOT_READY: '该页签还没有就绪。',
+    TAB_UNSUPPORTED: '该页签的 Guest 不支持这个操作。',
+    TAB_RESTART_UNSUPPORTED: '该页签背后没有可重启的 Web Host。',
+    TAB_RESTART_INVALID_MODE: '重启方式无效。',
+    HOST_RESTART_UNAVAILABLE: '该页签无法重启 Host：Guest 未加载或 Host 不可达。',
+    HOST_RESTART_SUPERVISED: '该 Host 由 supervisor 管理，请在管理页重启。',
+    HOST_RESTART_DISABLED: '此 profile 关闭了重启。',
+    HOST_RESTART_BUSY: 'Host 还有运行中的任务，请选择「等空闲后重启」。',
+    HOST_RESTART_COOLDOWN: '刚重启过，请稍等几秒。',
+    HOST_RESTART_INSTALLING: 'Host 正在安装插件，请等安装结束后再试。',
+    HOST_RESTART_IN_PROGRESS: '该页签已经在重启。',
+  };
   function friendlyError(code) {
     const safe = safeCode(code);
-    const messages = english ? {
-      TUI_PROFILE_CONFLICT: 'This profile declares both DSH TUI and Pi TUI. Keep only one TUI provider.',
-      PROFILE_HOST_CONFLICT: 'This profile already has another running Host. Close or reuse that Host first.',
-      TUI_NOT_INSTALLED: 'The selected TUI is not installed. Install it before opening the workspace.',
-      VERSION_MISMATCH: 'The CLI or TUI version does not satisfy the configured or verified requirements. Check the installation and version requirements.',
-      TUI_CONFIRM_REQUIRED: 'Before opening a TUI, confirm the independent instance and the risk of sharing profile settings and related data.',
-      WORKSPACE_LAUNCHER_STALE: 'This launcher tab was replaced. Retry or close it.',
-      TUI_COMMAND_INVALID: 'The launch command is invalid. Check quotes, escapes, line breaks, and length.',
-      TAB_APPEARANCE_UNAVAILABLE: 'This tab has no stable identity, so its display cannot be customized.',
-      TAB_APPEARANCE_INVALID: 'The tab name or color is invalid.',
-      TAB_APPEARANCE_UNSAVED: 'The customization could not be saved.',
-      TAB_NOT_READY: 'The tab is not ready yet.',
-      TAB_UNSUPPORTED: 'The Guest in this tab does not support this action.',
-      TAB_RESTART_UNSUPPORTED: 'This tab has no restartable Web Host.',
-      TAB_RESTART_INVALID_MODE: 'The restart mode is not recognized.',
-      HOST_RESTART_UNAVAILABLE: 'This tab cannot restart its Host: the Guest is missing or the Host is unreachable.',
-      HOST_RESTART_SUPERVISED: 'This Host is managed by a supervisor; restart it from the manager page.',
-      HOST_RESTART_DISABLED: 'Restart is disabled for this profile.',
-      HOST_RESTART_BUSY: 'The Host has running work; choose "Restart when idle".',
-      HOST_RESTART_COOLDOWN: 'The Host restarted just now; try again in a few seconds.',
-      HOST_RESTART_INSTALLING: 'The Host is installing plugins; try again when it finishes.',
-      HOST_RESTART_IN_PROGRESS: 'A restart is already running in this tab.',
-    } : {
-      TUI_PROFILE_CONFLICT: '该 profile 同时声明了 DSH TUI 和 Pi TUI，请只保留一种终端实现。',
-      PROFILE_HOST_CONFLICT: '该 profile 已有其它运行中的 Host，请先关闭或复用现有实例。',
-      TUI_NOT_INSTALLED: '尚未安装所选 TUI，请先安装后再打开工作区。',
-      VERSION_MISMATCH: 'CLI 或 TUI 版本不符合当前配置或已验证范围，请检查安装与版本要求。',
-      TUI_CONFIRM_REQUIRED: '打开 TUI 前，请确认将启动独立实例，并了解共享 profile 设置与相关数据的风险。',
-      WORKSPACE_LAUNCHER_STALE: '该 launcher 页签已被替换，请重试或关闭。',
-      TUI_COMMAND_INVALID: '启动命令无效，请检查引号、转义、换行和长度。',
-      TAB_APPEARANCE_UNAVAILABLE: '该页签没有可保存的稳定身份，无法自定义显示。',
-      TAB_APPEARANCE_INVALID: '页签名称或颜色无效。',
-      TAB_APPEARANCE_UNSAVED: '自定义显示未能保存。',
-      TAB_NOT_READY: '该页签还没有就绪。',
-      TAB_UNSUPPORTED: '该页签的 Guest 不支持这个操作。',
-      TAB_RESTART_UNSUPPORTED: '该页签背后没有可重启的 Web Host。',
-      TAB_RESTART_INVALID_MODE: '重启方式无效。',
-      HOST_RESTART_UNAVAILABLE: '该页签无法重启 Host：Guest 未加载或 Host 不可达。',
-      HOST_RESTART_SUPERVISED: '该 Host 由 supervisor 管理，请在管理页重启。',
-      HOST_RESTART_DISABLED: '此 profile 关闭了重启。',
-      HOST_RESTART_BUSY: 'Host 还有运行中的任务，请选择「等空闲后重启」。',
-      HOST_RESTART_COOLDOWN: '刚重启过，请稍等几秒。',
-      HOST_RESTART_INSTALLING: 'Host 正在安装插件，请等安装结束后再试。',
-      HOST_RESTART_IN_PROGRESS: '该页签已经在重启。',
-    };
+    const messages = english ? errorMessagesEn : errorMessagesZh;
     return messages[safe] ? `${messages[safe]} [${safe}]` : safe;
   }
   function safeCode(value) {
@@ -7292,7 +7265,15 @@ function findFrameClasses(document) {
     const nodes = [...frame.children];
     if (keys.filter((key) => !['frame', 'leadingSeat'].includes(key)).every((key) => nodes.some((node) => node.classList.contains(prefix + '_' + key)))) return make(prefix);
   }
-  const selectors = [document.querySelector('style[data-plugin-css="@deepseek-ai/dsh-client-ui-layout/AppFrame.module.css"]')?.textContent ?? ''];
+  // DSH 0.2.2-rc.2 moved generated styles onto `data-plugin` + `data-path` and
+  // renamed CSS Modules classes from `_<local>_<hash>` to `<hash>_<local>`; the
+  // older tag and naming are still accepted for profiles on an earlier release.
+  const selectors = [];
+  const legacyStyle = document.querySelector('style[data-plugin-css="@deepseek-ai/dsh-client-ui-layout/AppFrame.module.css"]');
+  if (legacyStyle?.textContent) selectors.push(legacyStyle.textContent);
+  for (const node of document.querySelectorAll('style[data-plugin="@deepseek-ai/dsh-client-ui-layout"][data-path]')) {
+    if (node.getAttribute('data-path')?.endsWith('AppFrame.module.css')) selectors.push(node.textContent ?? '');
+  }
   let remaining = 20000;
   const visit = (rules, depth = 0) => {
     if (depth > 8) return;
@@ -7323,8 +7304,10 @@ return {
     const embedded = [window.location.search, (window.location.hash ?? '').slice(1)].some((value) => new URLSearchParams(value).get('workspaceShellEmbedded') === '1');
     // Session status arrives from a service other plugins provide; waiting for it
     // keeps a profile without that UI domain from holding the whole Shell back.
+    // DSH 0.3 splits the status table into its own `uiSession.sessionStatus`
+    // service, which must be injected before it can be read.
     const withUiSession = (callback) => {
-      if (typeof ctx.inject === 'function') ctx.inject(['uiSession'], callback);
+      if (typeof ctx.inject === 'function') ctx.inject(['uiSession', 'uiSession.sessionStatus'], callback);
       else callback(ctx);
     };
     if (embedded) {
@@ -7408,10 +7391,20 @@ return {
       getController: () => controller, chromeTabs, launcher: launcherModule,
     });
     ctx.effect(() => {
+      // DSH 0.3 mounts the Client plugins before the stock frame's first render,
+      // so the class probe can legitimately find no frame yet. Retry for a while
+      // instead of retiring the adapter for the rest of the page.
+      let frameDeadline = 0;
       controller = installFrameAdapter(ctx.slots, views.makeView, (entry) => {
         const code = Function.prototype.toString.call(entry.component);
         const current = findFrameClasses(document);
-        if (!current || !code.includes('data-shell-overlay') || !code.includes('data-sidebar-collapsed')) return false;
+        if (!code.includes('data-shell-overlay') || !code.includes('data-sidebar-collapsed')) return false;
+        if (!current) {
+          const now = Date.now();
+          if (!frameDeadline) frameDeadline = now + 10_000;
+          if (now < frameDeadline) setTimeout(() => { try { controller?.setEnabled(true); } catch { /* Retry is best effort. */ } }, 100);
+          return false;
+        }
         Object.assign(classes, current);
         return true;
       });

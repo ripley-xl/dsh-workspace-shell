@@ -67,9 +67,7 @@ export function unsafeDependencySpec(spec) {
   if (typeof spec !== 'string' || spec === '' || spec.trim() !== spec) return true;
   if (/[\u0000-\u001f\u007f]/u.test(spec)) return true;
   if (/\/\/[^/\s]*@/u.test(spec)) return true;
-  if (/\/\/[^/\s]*:[^/\s]*@/u.test(spec)) return true;
-  if (UNSAFE_QUERY.test(spec)) return true;
-  return false;
+  return UNSAFE_QUERY.test(spec);
 }
 
 /** Bundle names may arrive plain or as loader objects. */
@@ -81,10 +79,6 @@ export function bundleName(value) {
     }
   }
   return null;
-}
-
-function excludedName(name, excluded) {
-  return typeof name === 'string' && excluded.has(name);
 }
 
 function excludedSet(excluded) {

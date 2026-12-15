@@ -65,6 +65,15 @@ function requestId(window) {
   }
 }
 
+function ownOriginOf(parentOrigin, window) {
+  if (validOrigin(parentOrigin)) return parentOrigin;
+  try {
+    return validOrigin(window?.location?.origin) ? window.location.origin : null;
+  } catch {
+    return null;
+  }
+}
+
 export function createBrowserGuest({
   document,
   window,
@@ -78,15 +87,7 @@ export function createBrowserGuest({
 }) {
   const timers = window ?? globalThis;
   const target = loopbackHttpUrl(url);
-  const ownOrigin = (() => {
-    const declared = parentOrigin;
-    if (validOrigin(declared)) return declared;
-    try {
-      return validOrigin(window?.location?.origin) ? window.location.origin : null;
-    } catch {
-      return null;
-    }
-  })();
+  const ownOrigin = ownOriginOf(parentOrigin, window);
   let closed = false;
   let invalidated = false;
   let visible = true;
@@ -97,8 +98,7 @@ export function createBrowserGuest({
   let loadListener = null;
   let errorListener = null;
   let messageAttached = false;
-  let pending = null;
-  let pendingRestart = null;
+  const requests = { cwd: null, restart: null };
 
   const callSafely = (callback) => {
     if (typeof callback !== 'function') return;
@@ -109,6 +109,11 @@ export function createBrowserGuest({
       // Consumer callbacks cannot interrupt guest cleanup.
     }
   };
+  const clean = (callback) => {
+    try {
+      return callback();
+    } catch {}
+  };
   const reportError = (code) => callSafely(() => onError?.({ code }));
 
   const frameUrl = (() => {
@@ -118,22 +123,10 @@ export function createBrowserGuest({
     return value.href;
   })();
 
-  const settle = (value) => {
-    const current = pending;
+  const settleReq = (key, value) => {
+    const current = requests[key];
     if (!current) return;
-    pending = null;
-    try {
-      timers.clearTimeout(current.timer);
-    } catch {
-      // A dead timer must still settle the pending request.
-    }
-    current.resolve(value);
-  };
-
-  const settleRestart = (value) => {
-    const current = pendingRestart;
-    if (!current) return;
-    pendingRestart = null;
+    requests[key] = null;
     try {
       timers.clearTimeout(current.timer);
     } catch {
@@ -173,18 +166,18 @@ export function createBrowserGuest({
         callSafely(() => onGuestEvent?.(data));
         return;
       }
-      const restart = pendingRestart;
+      const restart = requests.restart;
       if (restart) {
         if (data.type !== RESTART_RESPONSE || data.version !== RESTART_VERSION) return;
         if (data.requestId !== restart.requestId) return;
-        settleRestart(restartOutcome(data));
+        settleReq('restart', restartOutcome(data));
         return;
       }
-      const current = pending;
+      const current = requests.cwd;
       if (!current) return;
       if (data.type !== CWD_RESPONSE || data.version !== CWD_VERSION) return;
       if (data.requestId !== current.requestId) return;
-      settle(validCwd(data.cwd));
+      settleReq('cwd', validCwd(data.cwd));
     } catch {
       // Cross-origin access revocation and malformed events both mean "no value".
     }
@@ -201,52 +194,39 @@ export function createBrowserGuest({
   };
 
   const detachChannel = () => {
-    settle(null);
-    settleRestart({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
+    settleReq('cwd', null);
+    settleReq('restart', { ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
     if (!messageAttached) return;
     messageAttached = false;
-    try {
-      window?.removeEventListener?.('message', onChannelMessage);
-    } catch {
-      // Cleanup continues with the iframe.
-    }
+    // Cleanup continues with the iframe.
+    clean(() => window?.removeEventListener?.('message', onChannelMessage));
   };
 
   const removeFrame = () => {
     detachChannel();
-    try {
-      signal?.removeEventListener?.('abort', onAbort);
-    } catch {
-      // Abort removal is best effort.
-    }
+    // Abort removal is best effort.
+    clean(() => signal?.removeEventListener?.('abort', onAbort));
     const current = frame;
     const attachedLoad = loadListener;
     const attachedError = errorListener;
     if (current && attachedLoad) {
-      try {
-        current.removeEventListener('load', attachedLoad);
-      } catch {
-        // Removal continues regardless of a stale listener.
-      }
+      // Removal continues regardless of a stale listener.
+      clean(() => current.removeEventListener('load', attachedLoad));
     }
     if (current && attachedError) {
-      try {
-        current.removeEventListener('error', attachedError);
-      } catch {
-        // Removal continues regardless of a stale listener.
-      }
+      // Removal continues regardless of a stale listener.
+      clean(() => current.removeEventListener('error', attachedError));
     }
     frame = null;
     loadListener = null;
     errorListener = null;
     ready = false;
     if (!current) return;
-    try {
+    // The detached document is already gone.
+    clean(() => {
       if (typeof current.remove === 'function') current.remove();
       else current.parentNode?.removeChild(current);
-    } catch {
-      // The detached document is already gone.
-    }
+    });
   };
 
   const dispose = () => {
@@ -254,11 +234,8 @@ export function createBrowserGuest({
     closed = true;
     invalidated = true;
     ready = false;
-    try {
-      removeFrame();
-    } catch {
-      // Nothing depends on a successful DOM removal here.
-    }
+    // Nothing depends on a successful DOM removal here.
+    clean(removeFrame);
     disposed = Promise.resolve();
     return disposed;
   };
@@ -343,20 +320,33 @@ export function createBrowserGuest({
 
   const focus = () => {
     if (!visible || closed || invalidated || !ready || !frame?.isConnected) return;
-    try {
-      frame.focus?.();
-    } catch {
-      // Focus is best effort; a cross-origin document refuses it.
-    }
+    // Focus is best effort; a cross-origin document refuses it.
+    clean(() => frame.focus?.());
   };
 
   // CSS sizing owns the frame; there is no separate resize channel.
   const resize = () => {};
 
+  const ask = (key, requestIdValue, timeout, timeoutValue, send) => new Promise((resolve) => {
+    requests[key] = { requestId: requestIdValue, resolve, timer: undefined };
+    try {
+      requests[key].timer = timers.setTimeout(() => settleReq(key, timeoutValue), timeout);
+    } catch {
+      settleReq(key, timeoutValue);
+      return;
+    }
+    attachChannel();
+    try {
+      send();
+    } catch {
+      settleReq(key, timeoutValue);
+    }
+  });
+
   const getWorkingDirectory = async () => {
     const current = frame;
     if (!sameOrigin() || !target) return null;
-    if (pending) return null;
+    if (requests.cwd) return null;
     const id = requestId(window);
     if (!id) return null;
     let source;
@@ -366,24 +356,12 @@ export function createBrowserGuest({
       return null;
     }
     if (!source || typeof source.postMessage !== 'function') return null;
-    const value = await new Promise((resolve) => {
-      pending = { requestId: id, resolve, timer: undefined };
-      try {
-        pending.timer = timers.setTimeout(() => settle(null), CWD_TIMEOUT);
-      } catch {
-        settle(null);
-        return;
-      }
-      attachChannel();
-      try {
-        source.postMessage({
-          type: CWD_REQUEST,
-          version: CWD_VERSION,
-          requestId: id,
-        }, target.origin);
-      } catch {
-        settle(null);
-      }
+    const value = await ask('cwd', id, CWD_TIMEOUT, null, () => {
+      source.postMessage({
+        type: CWD_REQUEST,
+        version: CWD_VERSION,
+        requestId: id,
+      }, target.origin);
     });
     if (closed || invalidated || frame !== current) return null;
     if (!sameOrigin()) return null;
@@ -422,7 +400,7 @@ export function createBrowserGuest({
   const restartHost = (mode) => {
     if (!sameOrigin() || !target) return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
     if (!RESTART_MODES.has(mode)) return Promise.resolve({ ok: false, code: 'HOST_RESTART_INVALID_MODE' });
-    if (pendingRestart) return Promise.resolve({ ok: false, code: 'HOST_RESTART_IN_PROGRESS' });
+    if (requests.restart) return Promise.resolve({ ok: false, code: 'HOST_RESTART_IN_PROGRESS' });
     const id = requestId(window);
     if (!id) return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
     let source;
@@ -432,25 +410,13 @@ export function createBrowserGuest({
       return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
     }
     if (!source || typeof source.postMessage !== 'function') return Promise.resolve({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-    return new Promise((resolve) => {
-      pendingRestart = { requestId: id, resolve, timer: undefined };
-      try {
-        pendingRestart.timer = timers.setTimeout(() => settleRestart({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' }), RESTART_TIMEOUT);
-      } catch {
-        settleRestart({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-        return;
-      }
-      attachChannel();
-      try {
-        source.postMessage({
-          type: RESTART_REQUEST,
-          version: RESTART_VERSION,
-          requestId: id,
-          mode,
-        }, target.origin);
-      } catch {
-        settleRestart({ ok: false, code: 'HOST_RESTART_UNAVAILABLE' });
-      }
+    return ask('restart', id, RESTART_TIMEOUT, { ok: false, code: 'HOST_RESTART_UNAVAILABLE' }, () => {
+      source.postMessage({
+        type: RESTART_REQUEST,
+        version: RESTART_VERSION,
+        requestId: id,
+        mode,
+      }, target.origin);
     });
   };
 

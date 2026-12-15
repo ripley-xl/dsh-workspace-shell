@@ -111,3 +111,23 @@ export async function installRemotePlugin(channel, { argv, profileId, spec }, { 
     detail: String(result.stderr ?? '').trim().split('\n').slice(-3).join(' '),
   };
 }
+
+/**
+ * A stable fingerprint of a remote dependency map. Used to decide whether a
+ * remembered set of refused patch entries is still being judged against the same
+ * machine state: a new plugin can make a previously unknown entry resolvable.
+ */
+export function dependencyHash(dependencies) {
+  if (!dependencies || typeof dependencies !== 'object') return null;
+  const entries = Object.entries(dependencies)
+    .filter(([name, spec]) => typeof name === 'string' && typeof spec === 'string')
+    .sort(([left], [right]) => left.localeCompare(right));
+  let hash = 0x811c9dc5;
+  for (const [name, spec] of entries) {
+    for (const char of `${name}\u0000${spec}\u0001`) {
+      hash ^= char.codePointAt(0);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+  }
+  return `${entries.length}-${hash.toString(16)}`;
+}

@@ -246,13 +246,16 @@ export function createLauncher(React, deps = {}) {
     const rank = (item) => item.web ? 0 : item.tui ? 1 : 2;
     return rank(left) - rank(right) || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
   });
+  const focus = (node) => {
+    try { node?.focus?.({ preventScroll: true }); } catch { /* Focus is best effort. */ }
+  };
 
   function Modal({ title, message, confirmLabel, busy, onCancel, onConfirm, confirmDisabled }) {
     const section = React.useRef(null);
     const confirmRef = React.useRef(null);
     React.useEffect(() => {
       const previous = document?.activeElement;
-      try { confirmRef.current?.focus?.({ preventScroll: true }); } catch { /* Focus entry is best effort. */ }
+      focus(confirmRef.current);
       return () => {
         try { if (previous?.isConnected) previous.focus?.({ preventScroll: true }); } catch { /* Never steal focus from a newer dialog. */ }
       };
@@ -285,7 +288,7 @@ export function createLauncher(React, deps = {}) {
     const nodes = React.useRef(new Map());
     const select = (key) => {
       onSelect(key);
-      try { nodes.current.get(key)?.focus?.({ preventScroll: true }); } catch { /* Focus is best effort. */ }
+      focus(nodes.current.get(key));
     };
     const onKeyDown = (event, index) => {
       if (event.key === 'ArrowDown') { event.preventDefault?.(); if (sources.length) select(sources[(index + 1) % sources.length].key); }
@@ -382,16 +385,13 @@ export function createLauncher(React, deps = {}) {
       usable && kind === 'tui' ? h(TuiForm, { cwd, command, cwdText, commandText, busy, onCwd, onCommand, onOpen: () => onOpen('tui') }) : null);
   }
 
+  const UPGRADE_STEPS = {
+    backup: copy.upgradeStepBackup, dsh: copy.upgradeStepDsh, stop: copy.upgradeStepStop,
+    write: copy.upgradeStepWrite, install: copy.upgradeStepInstall, validate: copy.upgradeStepValidate,
+  };
+
   function upgradeStepLabel(step) {
-    switch (step) {
-      case 'backup': return copy.upgradeStepBackup;
-      case 'dsh': return copy.upgradeStepDsh;
-      case 'stop': return copy.upgradeStepStop;
-      case 'write': return copy.upgradeStepWrite;
-      case 'install': return copy.upgradeStepInstall;
-      case 'validate': return copy.upgradeStepValidate;
-      default: return copy.upgradeRunning;
-    }
+    return Object.hasOwn(UPGRADE_STEPS, step) ? UPGRADE_STEPS[step] : copy.upgradeRunning;
   }
 
   function upgradeStatus(upgrade, current) {

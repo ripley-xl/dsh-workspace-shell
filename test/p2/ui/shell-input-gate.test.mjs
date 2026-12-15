@@ -680,13 +680,13 @@ test('a failing fixed reset prevents transition approval even after the native a
   await f.close();
 });
 
-test('real Cordis 4.0.5 service views support gating, native queueing, receiver tracing, and descriptor CAS restoration', async (t) => {
+test('real Cordis 4 service views support gating, native queueing, receiver tracing, and descriptor CAS restoration', async (t) => {
   const { createRequire } = await import('node:module');
   const { pathToFileURL } = await import('node:url');
   const sdkRequire = createRequire(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-tools'));
   const metadata = JSON.parse(await readFile(sdkRequire.resolve('@deepseek-ai/cordis/package.json'), 'utf8'));
   const { Context, Service } = await import(pathToFileURL(sdkRequire.resolve('@deepseek-ai/cordis')).href);
-  assert.equal(metadata.version, '4.0.5');
+  assert.match(metadata.version, /^4\./u);
   t.diagnostic(`Real Cordis ${metadata.version}; registry and native adapter remain test doubles`);
   const f = fixture();
   const contexts = [];

@@ -58,6 +58,28 @@ test('a webview Guest seeds the baseline and reports one Turn end through its co
   assert.equal('__workspaceShellOpenSession' in h.window, false);
 });
 
+test('a context that refuses the dotted status service still builds a usable bridge', () => {
+  const window = {
+    parent: null,
+    location: { search: '?workspaceShellEmbedded=1', hash: '' },
+    console: { log() {} },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  window.parent = window;
+  const ctx = {
+    sessions: { list: { getSnapshot: () => ({ byId: {} }) } },
+    effect(setup) { return setup(); },
+  };
+  // DSH 0.3 guards `uiSession.sessionStatus` behind its own injection; a caller
+  // that reaches it without that injection gets this error.
+  Object.defineProperty(ctx, 'uiSession', { get() { return { get sessionStatus() { throw new Error('cannot get property "uiSession.sessionStatus" without inject'); } }; } });
+  const bridge = createGuestNotificationBridge({ window, ctx });
+  assert.equal(typeof bridge.dispose, 'function');
+  bridge.dispose();
+  assert.equal('__workspaceShellOpenSession' in window, false);
+});
+
 test('a pending interaction is reported once and only one bridge installs per page', () => {
   const h = harness();
   const pending = { kind: 'approval', key: 'approval:1', sessionId: SESSION, toolName: 'bash' };

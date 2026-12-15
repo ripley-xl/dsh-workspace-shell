@@ -17,4 +17,4 @@ export {
   terminateRemoteProcess, waitForReplacementCard,
 } from './process.js';
 export { interpreterBinDirectory } from './shell.js';
-export { installRemotePlugin, planDiscoveredSync, readRemoteProfileDependencies } from './sync-plan.js';
+export { dependencyHash, installRemotePlugin, planDiscoveredSync, readRemoteProfileDependencies } from './sync-plan.js';

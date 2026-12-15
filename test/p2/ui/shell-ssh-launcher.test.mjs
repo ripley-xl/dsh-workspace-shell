@@ -86,6 +86,12 @@ const text = (node) => {
   return (node?.children ?? []).map(text).join('');
 };
 const tap = async (node) => flushEffects(() => { node.props.onClick?.({ currentTarget: null }); });
+const switches = (root) => root.findAll((node) => node.type === 'input' && node.props.role === 'switch');
+/** Flips one connection's switch, which is the only way to connect or disconnect. */
+const flipSwitch = (root, index, checked) => flushEffects(() => {
+  switches(root)[index].props.onChange({ target: { checked } });
+});
+const selectConnection = (root, name) => act(async () => { button(root, name).props.onClick({ currentTarget: null }); });
 const menuButton = (root, name) => root.find((node) => node.type === 'button' && label(node).endsWith(name) && /More actions/.test(label(node)));
 async function openMenuFor(root, name) {
   const buttonNode = menuButton(root, name);
@@ -712,10 +718,9 @@ test('unmount cancels reads and drops late responses', async (t) => {
 test('busy state disables conflicting actions but does not block reading another connection', async (t) => {
   const pending = deferred();
   const h = await mountLauncher(t, { handlers: { '/connect': () => pending.promise } });
-  const connectButton = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Connect and refresh')[0];
-  await flushEffects(() => connectButton.props.onClick());
+  await flipSwitch(h.view.root, 1, true);
   assert.equal(h.of('/connect').length, 1);
-  // While connecting, the connect button is replaced by a cancel action and rows stay readable.
+  // While connecting, the switch is held and rows stay readable.
   await act(async () => { button(h.view.root, 'Beta').props.onClick({ currentTarget: null }); });
   assert.equal(h.of('/web/list').at(-1).input.hostId, 'b');
   const cancel = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Cancel')[0];
@@ -728,8 +733,8 @@ test('busy state disables conflicting actions but does not block reading another
 test('cancelling a connect keeps the previous state and reports cancellation', async (t) => {
   const pending = deferred();
   const h = await mountLauncher(t, { handlers: { '/connect': () => pending.promise } });
-  const connectButton = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Connect and refresh')[0];
-  await flushEffects(() => connectButton.props.onClick());
+  await selectConnection(h.view.root, 'Beta');
+  await flipSwitch(h.view.root, 1, true);
   await clickImmediate(h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Cancel')[0]);
   assert.equal(h.of('/connect')[0].signal.aborted, true);
   await flushEffects(() => { pending.resolve({ ok: true, host: { id: 'a', phase: 'connected' } }); });
@@ -802,16 +807,16 @@ const alignedHost = (items = [{ name: '@deepseek-ai/dsh-subagent-codex', fromVer
 
 test('a successful connect reports the aligned remote plugin count', async (t) => {
   const h = await mountLauncher(t, { handlers: { '/connect': () => ({ ok: true, host: alignedHost() }) } });
-  const connectButton = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Connect and refresh')[0];
-  await flushEffects(() => connectButton.props.onClick({ currentTarget: null }));
+  await selectConnection(h.view.root, 'Beta');
+  await flipSwitch(h.view.root, 1, true);
   assert.match(text(h.view.toJSON()), /Remote plugins aligned to local versions: 1/u);
   assert.doesNotMatch(text(h.view.toJSON()), /SSH connected and refreshed/u);
 });
 
 test('the aligned remote plugin notice is localized', async (t) => {
   const h = await mountLauncher(t, { props: { locale: 'zh' }, handlers: { '/connect': () => ({ ok: true, host: alignedHost() }) } });
-  const connectButton = h.view.root.findAll((node) => node.type === 'button' && text(node) === '连接并刷新')[0];
-  await flushEffects(() => connectButton.props.onClick({ currentTarget: null }));
+  await selectConnection(h.view.root, 'Beta');
+  await flipSwitch(h.view.root, 1, true);
   assert.match(text(h.view.toJSON()), /已把远端插件对齐到本机版本：1 个/u);
 });
 
@@ -824,17 +829,17 @@ for (const [name, pluginAlignment] of [
     const h = await mountLauncher(t, {
       handlers: { '/connect': () => ({ ok: true, host: { id: 'a', name: 'Alpha', hostAlias: 'alpha', phase: 'connected', instanceId: 'inst-a', pluginAlignment } }) },
     });
-    const connectButton = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Connect and refresh')[0];
-    await flushEffects(() => connectButton.props.onClick({ currentTarget: null }));
+    await selectConnection(h.view.root, 'Beta');
+    await flipSwitch(h.view.root, 1, true);
     const body = text(h.view.toJSON());
     assert.doesNotMatch(body, /aligned|对齐到本机版本/u);
-    assert.match(body, /Connect and refresh|已连接/u);
+    assert.match(body, /Connected and refreshed|SSH connected and refreshed|Connected/u);
   });
 }
 
-for (const [locale, message, connectLabel] of [
-  ['en', /does not match this plugin build/u, 'Connect and refresh'],
-  ['zh', /远端运行包不可用或与本插件构建不匹配/u, '连接并刷新'],
+for (const [locale, message] of [
+  ['en', /does not match this plugin build/u],
+  ['zh', /远端运行包不可用或与本插件构建不匹配/u],
 ]) {
   test(`REMOTE_VERSION_MISMATCH renders a safe localized failure (${locale})`, async (t) => {
     const h = await mountLauncher(t, {
@@ -843,8 +848,8 @@ for (const [locale, message, connectLabel] of [
         '/connect': () => { throw Object.assign(new Error('raw secret detail'), { code: 'REMOTE_VERSION_MISMATCH' }); },
       },
     });
-    const connectButton = h.view.root.findAll((node) => node.type === 'button' && text(node) === connectLabel)[0];
-    await act(async () => { connectButton.props.onClick({ currentTarget: null }); });
+    await selectConnection(h.view.root, 'Beta');
+    await flipSwitch(h.view.root, 1, true);
     const body = text(h.view.toJSON());
     assert.match(body, message);
     assert.doesNotMatch(body, /raw secret detail/);
@@ -856,7 +861,8 @@ test('Chinese dictionary renders without missing keys', async (t) => {
   const h = await mountLauncher(t, { props: { locale: 'zh' } });
   const body = text(h.view.toJSON());
   assert.match(body, /连接/);
-  assert.match(body, /连接并刷新/);
+  assert.match(body, /添加 OpenSSH 别名/u);
+  assert.equal(switches(h.view.root).length, 2, 'one switch per saved connection');
   assert.doesNotMatch(body, /\bwsh-ssh\b/);
 });
 
@@ -959,7 +965,7 @@ test('a long sync on one connection does not freeze the rows of another', async 
     'the progress label clears with the operation');
 });
 
-test('an idle disconnect keeps the Host row actions on screen', async (t) => {
+test('a dropped channel keeps the Host row actions on screen', async (t) => {
   let disconnected = false;
   const h = await mountLauncher(t, {
     handlers: {
@@ -969,9 +975,12 @@ test('an idle disconnect keeps the Host row actions on screen', async (t) => {
     },
   });
   const syncButton = () => h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Sync & update');
+  await selectConnection(h.view.root, 'Beta');
   assert.equal(syncButton().length, 1, 'the running Host row offers sync');
   disconnected = true;
-  await tap(button(h.view.root, 'Refresh Web Hosts'));
+  // Re-reading the list while the channel is down must not blank the rows.
+  await selectConnection(h.view.root, 'Alpha');
+  await selectConnection(h.view.root, 'Beta');
   await act(async () => {});
   assert.equal(syncButton().length, 1, 'the row survives the disconnect instead of blinking out');
 });
@@ -983,4 +992,84 @@ test('an aligned Host hides the sync action', async (t) => {
   const syncButtons = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Sync & update');
   assert.equal(syncButtons.length, 0, 'nothing to sync, so no action');
   assert.ok(h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Restart').length >= 1);
+});
+
+test('the panel offers no separate connect or refresh action', async (t) => {
+  const h = await mountLauncher(t);
+  const labels = h.view.root.findAll((node) => node.type === 'button').map((node) => text(node));
+  assert.equal(labels.includes('Connect and refresh'), false, 'the connection switch replaced it');
+  assert.equal(labels.includes('Refresh Web Hosts'), false, 'the panel refreshes itself');
+  assert.equal(labels.includes('Refresh connections'), true, 'the connection list still has its own refresh');
+  assert.equal(switches(h.view.root).length, 2);
+});
+
+test('turning the switch on connects and then records the policy', async (t) => {
+  const h = await mountLauncher(t);
+  await selectConnection(h.view.root, 'Beta');
+  await flipSwitch(h.view.root, 1, true);
+  assert.equal(h.of('/connect').length, 1, 'the switch connects through the interactive path');
+  assert.equal(h.of('/connect')[0].input.hostId, 'b');
+  const saved = h.of('/hosts');
+  assert.equal(saved.length, 1);
+  assert.deepEqual(saved[0].input.host, { id: 'b', hostAlias: 'beta', name: 'Beta', autoConnect: true });
+  assert.equal(switches(h.view.root)[1].props.checked, true, 'the switch stays on once connected');
+});
+
+test('a failed connect puts the switch back instead of claiming a state', async (t) => {
+  const h = await mountLauncher(t, { handlers: {
+    '/connect': () => { throw Object.assign(new Error('no route'), { code: 'SSH_CONNECT_FAILED' }); },
+  } });
+  await selectConnection(h.view.root, 'Beta');
+  await flipSwitch(h.view.root, 1, true);
+  assert.equal(switches(h.view.root)[1].props.checked, false, 'the connection was never established');
+  assert.equal(h.of('/hosts').length, 0, 'the policy is not written for a connection that failed');
+});
+
+test('an already connected switch only records the policy', async (t) => {
+  const h = await mountLauncher(t, { handlers: {
+    '/status': () => ({ ok: true, connections: connections([{ autoConnect: false, phase: 'connected', connected: true }]) }),
+  } });
+  await selectConnection(h.view.root, 'Alpha');
+  await flipSwitch(h.view.root, 0, true);
+  assert.equal(h.of('/connect').length, 0, 'nothing to redial');
+  assert.equal(h.of('/hosts').length, 1);
+  assert.equal(h.of('/hosts')[0].input.host.autoConnect, true);
+});
+
+test('the panel refreshes itself while it is on screen and stops when hidden', async (t) => {
+  const h = await mountLauncher(t, { props: { refreshPollMs: 25, connectPollMs: 25 } });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 120)); });
+  const polls = h.of('/status').length;
+  assert.ok(polls >= 3, `the visible panel keeps reading status (saw ${polls})`);
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+  assert.ok(h.of('/status').length > polls, 'and keeps reading it');
+});
+
+test('a paused source stops polling', async (t) => {
+  const h = await mountLauncher(t, { props: { refreshPollMs: 25, connectPollMs: 25 } });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+  const before = h.of('/status').length;
+  await h.view.update({ locale: 'en', active: false });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+  assert.equal(h.of('/status').length, before, 'a hidden source costs no SSH exec');
+});
+
+test('a sync that had entries refused says so instead of claiming alignment', async (t) => {
+  const h = await mountLauncher(t, {
+    props: { locale: 'zh' },
+    handlers: {
+      '/web/discovered': () => ({ ok: true, hosts: [{ instanceId: 'inst-x', profileId: 'web', pid: 10, port: 3080 }] }),
+      '/web/list': () => webList({ hosts: [{ profileId: 'work', profileName: 'Work', instanceId: 'inst-work', state: 'running', views: 2, syncPending: true }] }),
+      '/web/discovered/sync': () => ({ ok: true, items: [], config: { appended: [], dropped: ['refused-entry'] }, preferences: { synced: [] } }),
+    },
+  });
+  await selectConnection(h.view.root, 'Beta');
+  const rows = h.view.root.findAll((node) => node.type === 'button' && text(node) === '同步并更新');
+  await tap(rows[0]);
+  const confirm = h.view.root.findAll((node) => node.type === 'button' && text(node) === '同步并更新').at(-1);
+  await tap(confirm);
+  assert.equal(h.of('/web/discovered/sync').length, 1);
+  await act(async () => {});
+  assert.match(text(h.view.toJSON()), /1 项配置被跳过/u);
+  assert.doesNotMatch(text(h.view.toJSON()), /已对齐/u);
 });

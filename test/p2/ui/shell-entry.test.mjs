@@ -3,9 +3,12 @@ import assert from "node:assert/strict";
 import { createShellPlugin } from "../../../packages/shell/src/entry.js";
 
 function mountEntry(dicts, { fail = false, embedded = false, fragmentEmbedded = false, trackLocale = true, notifications = false, guestBridge = false } = {}) {
-  const effects = []; const calls = [];
+  const effects = []; const calls = []; const injections = [];
   const context = {};
   const ctx = {
+    // Cordis 4.2 resolution: the callback runs with the same scope once every
+    // named service is present. Names are recorded for the status-service test.
+    inject(services, callback) { injections.push([...services]); callback(ctx); },
     effect(setup, label) { const release = setup(); if (typeof release === "function" && (trackLocale || label !== "workspace locale dictionaries")) effects.push(release); return release; },
     locale: { register(ns, value) {
       if (dicts.has(ns)) throw new Error("duplicate namespace: " + ns);
@@ -50,8 +53,14 @@ function mountEntry(dicts, { fail = false, embedded = false, fragmentEmbedded = 
     createFrameViews() { return { makeView() {} }; },
     installFrameAdapter() { if (fail) throw new Error("adapter failed"); calls.push("adapter"); return { dispose() { calls.push("adapter disposed"); } }; },
   };
-  return { calls, context, window, apply() { createShellPlugin({}, deps).apply(ctx); }, async dispose() { for (const release of effects.splice(0).reverse()) await release(); } };
+  return { calls, injections, context, window, apply() { createShellPlugin({}, deps).apply(ctx); }, async dispose() { for (const release of effects.splice(0).reverse()) await release(); } };
 }
+
+test('the notification monitor injects the status service separately from uiSession', () => {
+  const entry = mountEntry(new Map(), { notifications: true });
+  entry.apply();
+  assert.deepEqual(entry.injections, [['uiSession', 'uiSession.sessionStatus']]);
+});
 
 test("entry reload releases its locale before the next instance registers", async () => {
   const dicts = new Map();

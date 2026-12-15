@@ -380,8 +380,13 @@ function createGuestNotificationBridge({ window, ctx }) {
       return Promise.resolve(null);
     }
   };
+  // Reading the dotted service before its injection throws in DSH 0.3; a page
+  // that only owns the base service keeps its notification bridge otherwise.
+  const sessionStatus = (() => {
+    try { return ctx?.uiSession?.sessionStatus; } catch { return undefined; }
+  })();
   const monitor = createSessionNotificationMonitor({
-    status: ctx?.uiSession?.sessionStatus,
+    status: sessionStatus,
     list: ctx?.sessions?.list,
     resolveText: (value) => { try { return locale?.resolveText?.(value) ?? ''; } catch { return ''; } },
     localeOf: () => { try { return locale?.getSnapshot?.(); } catch { return undefined; } },
@@ -1337,12 +1342,21 @@ function createGuestPlugin(React, deps) {
       } catch {
         restart.dispose();
       }
-      const bridge = createGuestNotificationBridge({ window: deps.window, ctx });
-      try {
-        ctx.effect(() => () => bridge.dispose(), 'workspace guest notifications');
-      } catch {
-        bridge.dispose();
-      }
+      // The status table is its own `uiSession.sessionStatus` service in DSH 0.3;
+      // a sub-scope that injects both keeps the rest of the Guest usable when the
+      // profile has no status row.
+      const withStatus = (callback) => {
+        if (typeof ctx.inject === 'function') ctx.inject(['uiSession', 'uiSession.sessionStatus'], callback);
+        else callback(ctx);
+      };
+      withStatus((scope) => {
+        const bridge = createGuestNotificationBridge({ window: deps.window, ctx: scope });
+        try {
+          scope.effect(() => () => bridge.dispose(), 'workspace guest notifications');
+        } catch {
+          bridge.dispose();
+        }
+      });
     },
   };
 }

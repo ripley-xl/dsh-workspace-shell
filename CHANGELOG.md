@@ -1,5 +1,18 @@
 # Changelog
 
+## dsh-workspace-shell 0.5.88 · dsh-workspace-guest 0.5.88 · @local/dsh-ssh-remote 0.5.88（2026-12-16）
+
+- **正式发布 Desktop 到远端 Web 的自动同步。** 包含 Desktop 全局「设置 → Desktop 同步」页、全局不同步白名单、锁定基础设施、预置 Desktop 专属插件、严格镜像插件/配置/偏好、机器专属字段过滤与只读排除记录、API Key / 静态 Token 同步与托管删除、失败回滚、自动不兼容记录、离线待同步补齐，以及旧手动同步入口清理。
+- **包含真实 anydev 验收修复。** 远端偏好扫描按名称、256 KiB 大小与根 JSON 运行态标记过滤，避免大文件导致 SSH 输出超限；patch 重写保留远端已有的凭据字段与机器专属条目；条目等价时沿用远端原始字节，不再因空白差异重写并重启 Host。
+- **补齐验收回归测试。** 新增远端扫描脚本过滤、远端独有及同名凭据/机器 patch 条目保留、纯格式差异不上传不安装不重启的投影层与执行器层断言。三包统一为 `0.5.88`，全量 1,193 项（1,190 通过、3 跳过、0 失败），三包 Client 构建校验通过。
+- 仍未收尾：远端凭据由 SSH stdin 辅助程序原子更新远端凭据文件，尚未改走远端 credentials 服务接口；OAuth/订阅登录尚无逐目标打开登录页按钮。
+
+### 升级方式
+
+```sh
+~/.dsh/bin/pnpm11 add file:/path/to/dsh-workspace-shell-0.5.88.tgz
+```
+
 ## dsh-workspace-shell 0.5.87 · dsh-workspace-guest 0.5.87 · @local/dsh-ssh-remote 0.5.87（2026-12-16）
 
 - **Desktop 自动同步到远端 Web Host（首版）。** Desktop 是唯一来源。协调器轮询 Desktop profile 的 `package.json`、`cordis.patch.yml`、`.dsh-*.json` 与 `storages/<plugin>/*.json`，有变化或重试请求时合并一轮，通过 SSH 读取目标远端 Web profile，计算严格镜像差异后写入；需要时立即按 Host 卡片原 argv 与端口重启，不等待任务空闲。远端离线时目标保留为待同步，重连后重新按最新 Desktop 状态计算。

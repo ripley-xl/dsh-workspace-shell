@@ -23,7 +23,7 @@
 - 「新建页签」优先接管已有卡片；没有卡片时用远端 `dsh --profile <p> --host 127.0.0.1 --port 0 --no-open` 启动，等新卡片上报后接管。两种路径都按顺序对齐：先把远端 DSH 对齐到本机精确版本（必要时远端 npm 安装并复验），再把远端 `dsh-workspace-guest` 对齐到本机 Shell 版本（上传本机 Guest tarball，通过远端 `dsh plugin --profile <p> add file:...` 安装并复验；远端不安装完整的 Shell）。已有 Host 版本不一致时，等两步完成后只按原 argv 和端口重启一次，不等待其任务结束。打开过程中 launcher 会显示当前步骤，并在重启提示中说明该 Host 上运行中的任务会被中断。
 - 启动、重启和远端插件安装都走登录 shell，并把卡片里 Node 解释器所在的 bin 目录放到 `PATH` 最前面。nvm 管理的 `node`、`pnpm`、`dsh` 因此对 Host 及其插件面板可见；登录 shell 不加载 nvm 时，这个目录仍然能兜底。
 - 每一行的「打开 / 重启 / 停止」：重启用卡片里的 argv 重放并钉住卡片端口（argv 是 `--port 0` 或没有 `--port` 时替换成卡片端口，页签不失效）；停止按 pid 发信号。旧的手动「同步并更新」入口已移除，插件与配置同步由 Desktop 自动同步管理。
-- **Desktop 自动同步（0.5.87 起）**：manager Host 轮询 Desktop profile 的依赖、`cordis.patch.yml`、`.dsh-*.json` 与 `storages/<plugin>/*.json`，结合 Desktop credentials 中可同步的 API Key / 静态 Token，为每个已连接的远端 Web profile 计算严格镜像计划。有变更时备份并写入 package.json、补丁、偏好与凭据，按需立即重启 Host；安装或配置失败会恢复备份，不兼容的插件版本记录后跳过，直到 Desktop spec 变化。全局白名单在 DSH 全局「设置 → Desktop 同步」中维护，对所有远端共用；基础设施锁定，已知 Desktop 专属插件预置勾选。机器专属值按条目或字段自动跳过并保留远端原值，只在页面折叠的只读「自动排除项」中记录。
+- **Desktop 自动同步（0.5.88 起）**：manager Host 轮询 Desktop profile 的依赖、`cordis.patch.yml`、`.dsh-*.json` 与 `storages/<plugin>/*.json`，结合 Desktop credentials 中可同步的 API Key / 静态 Token，为每个已连接的远端 Web profile 计算严格镜像计划。有变更时备份并写入 package.json、补丁、偏好与凭据，按需立即重启 Host；安装或配置失败会恢复备份，不兼容的插件版本记录后跳过，直到 Desktop spec 变化。全局白名单在 DSH 全局「设置 → Desktop 同步」中维护，对所有远端共用；基础设施锁定，已知 Desktop 专属插件预置勾选。机器专属值按条目或字段自动跳过并保留远端原值，只在页面折叠的只读「自动排除项」中记录。
 
 ## 已实现
 

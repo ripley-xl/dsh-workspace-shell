@@ -4,11 +4,14 @@
 
 import { SshRemoteError } from './ssh/errors.js';
 import { detachedCommandLine, filterLivePids, readRemoteHostCards } from './remote-hosts.js';
-import { interpreterBinDirectory, searchPathPrefix, shellQuote } from './shell.js';
+import { interpreterBinDirectory, resolveRemoteHome, searchPathPrefix, shellQuote } from './shell.js';
+import { installRemotePlugin } from './sync-plan.js';
+import { prepareLocalGuestArchive } from './local-guest.js';
 
 const PROFILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const VERSION = /^[vV]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/u;
 const NPM_PACKAGE = '@deepseek-ai/dsh';
+const GUEST_PACKAGE = 'dsh-workspace-guest';
 const INSTALL_TIMEOUT_MS = 600_000;
 
 function checkProfile(profileId) {
@@ -138,6 +141,62 @@ export async function ensureGuestDshVersion(channel, { interpreter, localVersion
     throw new SshRemoteError('REMOTE_DSH_ALIGN_FAILED', 'The remote DSH version did not match after installation.');
   }
   return { interpreter: { ...interpreter, version: target }, version: target, target, aligned: true, previousVersion: current };
+}
+
+/** Reads the installed Guest component version from a remote profile. */
+export async function readRemoteGuestVersion(channel, profileId, { signal } = {}) {
+  checkProfile(profileId);
+  const result = await channel.exec({
+    command: 'sh',
+    args: ['-c', `cat "$HOME/.dsh/profiles/${profileId}/node_modules/${GUEST_PACKAGE}/package.json" 2>/dev/null || true`],
+    signal,
+    maxStdoutBytes: 64 * 1024,
+  }).catch(() => null);
+  if (!result || result.code !== 0) return null;
+  try {
+    const manifest = JSON.parse(String(result.stdout ?? '').trim() || 'null');
+    return normalizeDshVersion(manifest?.version);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Aligns the remote Guest component to the local Shell version by uploading
+ * the local Guest tarball and installing it as the remote profile's
+ * `dsh-workspace-guest` dependency. Only the Guest package is installed on a
+ * remote machine; the full Shell is never copied there.
+ */
+export async function ensureRemoteGuestVersion(channel, { interpreter, profileId, targetVersion, source }, { signal, timeoutMs, onProgress } = {}) {
+  const target = normalizeDshVersion(targetVersion);
+  if (!target || !interpreter?.node || !interpreter?.dsh) return { version: null, aligned: false };
+  const installed = await readRemoteGuestVersion(channel, profileId, { signal });
+  if (installed === target) return { version: target, aligned: false };
+  const prepared = prepareLocalGuestArchive(source);
+  if (!prepared || normalizeDshVersion(prepared.version) !== target) {
+    throw new SshRemoteError('REMOTE_GUEST_ALIGN_FAILED', 'The local Guest package for this Shell version is unavailable.');
+  }
+  try {
+    if (typeof onProgress === 'function') onProgress({ phase: 'installing_guest', fromVersion: installed, toVersion: target });
+    const remoteHome = await resolveRemoteHome(channel, { signal });
+    if (!remoteHome) throw new SshRemoteError('REMOTE_GUEST_ALIGN_FAILED', 'The remote home directory is unavailable.');
+    const remoteDir = `${remoteHome}/.dsh/workspace-shell/guest-packages`;
+    const remoteArchive = `${remoteDir}/${GUEST_PACKAGE}-${target}.tgz`;
+    const made = await channel.exec({ command: 'mkdir', args: ['-p', remoteDir], signal }).catch((cause) => ({ code: 1, error: cause }));
+    if (made?.code !== 0) throw new SshRemoteError('REMOTE_GUEST_ALIGN_FAILED', 'The remote Guest package directory could not be created.');
+    await channel.upload(prepared.archive, remoteArchive, { signal }).catch(() => {
+      throw new SshRemoteError('REMOTE_GUEST_ALIGN_FAILED', 'The Guest package could not be uploaded to the remote machine.');
+    });
+    const result = await installRemotePlugin(channel, {
+      argv: [interpreter.node, interpreter.dsh], profileId, spec: `file:${remoteArchive}`,
+    }, { signal, timeoutMs }).catch(() => ({ ok: false }));
+    if (result?.ok !== true) throw new SshRemoteError('REMOTE_GUEST_ALIGN_FAILED', 'The remote Guest component could not be installed.');
+    const verified = await readRemoteGuestVersion(channel, profileId, { signal });
+    if (verified !== target) throw new SshRemoteError('REMOTE_GUEST_ALIGN_FAILED', 'The remote Guest version did not match after installation.');
+    return { version: target, aligned: true, previousVersion: installed, spec: `file:${remoteArchive}` };
+  } finally {
+    prepared.cleanup();
+  }
 }
 
 /** Starts a Host detached; it publishes its card when the Web server is up. */

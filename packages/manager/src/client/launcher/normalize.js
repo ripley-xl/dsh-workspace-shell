@@ -10,7 +10,7 @@ export const PHASES = new Set(['idle', 'connecting', 'resolving', 'verifying_hos
   'reconnecting', 'syncing', 'cancelling', 'failed', 'offline', 'unknown']);
 export const HOST_STATES = new Set(['idle', 'starting', 'running', 'stopping', 'offline', 'failed', 'unknown']);
 export const PORT_STATES = new Set(['opening', 'active', 'closing', 'closed', 'failed', 'unknown']);
-export const OPEN_PROGRESS_PHASES = new Set(['checking', 'installing', 'restarting', 'starting', 'opening']);
+export const OPEN_PROGRESS_PHASES = new Set(['checking', 'installing', 'installing_guest', 'restarting', 'starting', 'opening']);
 
 export function object(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
@@ -339,6 +339,8 @@ export function normalizeOpenProgress(value) {
     fromVersion: version(raw.fromVersion, raw.previousVersion),
     toVersion: version(raw.toVersion, raw.targetVersion, raw.version),
     version: version(raw.version, raw.toVersion, raw.targetVersion),
+    guestVersion: version(raw.guestVersion, raw.targetGuestVersion),
+    targetGuestVersion: version(raw.targetGuestVersion, raw.guestVersion),
   };
 }
 

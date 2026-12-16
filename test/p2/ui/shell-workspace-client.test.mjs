@@ -17,7 +17,7 @@ const catalog = (extra = {}) => ({ currentProfile: 'home', defaultCwd: '/work', 
   { id: 'alpha', isCurrent: false, web: true, tui: true },
   { id: 'beta', isCurrent: false, web: true, tui: true },
 ], runtimes: [], ...extra });
-const response = (payload, ok = true) => ({ response: true, payload, ok });
+const response = (payload, ok = true, status = 200) => ({ response: true, payload, ok, status });
 const tab = (client, id) => client.tabs.getSnapshot().tabs.find((item) => item.id === id);
 const resource = (extra = {}) => ({ disposed: 0, visible: [], focused: 0, resized: 0,
   dispose() { this.disposed++; }, setVisible(value) { this.visible.push(value); }, focus() { this.focused++; }, resize() { this.resized++; }, ...extra,
@@ -91,7 +91,7 @@ const harness = (t, options = {}) => {
     else if (path === '/web/attach') result = { runtimeId: input.runtimeId, url: 'http://127.0.0.1:4567/app?token=secret#thread' };
     else if (path === '/tui/open') result = { runtimeId: 'tui-runtime-' + input.profileId };
     else result = {};
-    return result?.response ? { ok: result.ok, json: async () => result.payload } : { ok: true, json: async () => ({ ok: true, result }) };
+    return result?.response ? { ok: result.ok, status: result.status ?? 200, json: async () => result.payload } : { ok: true, status: 200, json: async () => ({ ok: true, result }) };
   };
   window.fetch = fetcher;
   const guests = [];
@@ -1630,6 +1630,37 @@ test('launcher conversion keeps the tab id, position and active state and starts
   const open = ofPath(h, '/web/open');
   assert.equal(open.length, 1);
   assert.equal(open[0].input.profileId, 'alpha');
+});
+
+test('local Web opening exposes running job progress until the Host is ready', async (t) => {
+  let polls = 0;
+  const h = await loaded(t, { handlers: {
+    '/web/open': () => response({ ok: true, job: { id: 'job-open' } }, true, 202),
+    '/job/get': () => {
+      polls += 1;
+      if (polls === 1) return response({ ok: true, result: { id: 'job-open', phase: 'running', progress: { phase: 'installing_guest', fromVersion: '0.6.5', toVersion: '0.5.84' } } });
+      if (polls === 2) return response({ ok: true, result: { id: 'job-open', phase: 'running', progress: { phase: 'restarting', version: '0.3.0-rc.2', guestVersion: '0.5.84' } } });
+      return response({ ok: true, result: { id: 'job-open', phase: 'done', result: { runtimeId: 'web-runtime-alpha', url: 'http://127.0.0.1:4567/app?token=secret#thread' } } });
+    },
+  } });
+  h.autoSurfaces();
+  const id = await h.client.openLauncher();
+  await h.client.openLauncherWeb(id, { profileId: 'alpha' });
+  for (let i = 0; i < 100 && Object.values(h.client.openProgress.getSnapshot())[0]?.phase !== 'installing_guest'; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  const installing = Object.values(h.client.openProgress.getSnapshot());
+  assert.equal(installing.length, 1);
+  assert.deepEqual({ phase: installing[0].phase, fromVersion: installing[0].fromVersion, toVersion: installing[0].toVersion }, {
+    phase: 'installing_guest', fromVersion: '0.6.5', toVersion: '0.5.84',
+  });
+  for (let i = 0; i < 100 && Object.values(h.client.openProgress.getSnapshot())[0]?.phase !== 'restarting'; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  const restarting = Object.values(h.client.openProgress.getSnapshot());
+  assert.equal(restarting.length, 1);
+  assert.equal(restarting[0].phase, 'restarting');
+  assert.equal(restarting[0].version, '0.3.0-rc.2');
+  assert.equal(restarting[0].guestVersion, '0.5.84');
+  for (let i = 0; i < 100 && Object.keys(h.client.openProgress.getSnapshot()).length; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(h.client.openProgress.getSnapshot(), {});
+  assert.equal(h.guests.length, 1);
 });
 
 test('a stale launcher conversion never mutates the converted record', async (t) => {

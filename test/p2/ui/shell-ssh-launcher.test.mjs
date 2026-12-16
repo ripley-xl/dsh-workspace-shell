@@ -640,6 +640,24 @@ test('opening a remote tab announces DSH version alignment and Host restart befo
   assert.doesNotMatch(text(h.view.root), /Checking the remote DSH version|Aligning remote DSH version|Restarting the remote Host/);
 });
 
+test('remote open progress names the Guest component and includes it in the restart warning', async (t) => {
+  const gate = deferred();
+  let report = null;
+  const h = await mountLauncher(t, {
+    handlers: { '/web/open': (input, count, options) => { report = options.onProgress; return gate.promise; } },
+  });
+  const row = h.view.root.findAll((node) => node.type === 'li' && node.props['data-state'] !== undefined).find((node) => text(node).includes('work'));
+  await flushEffects(() => row.findAll((node) => node.type === 'button' && text(node) === 'New tab')[0].props.onClick());
+  await act(async () => { report({ phase: 'checking', targetVersion: '0.3.0-rc.2', targetGuestVersion: '0.5.84' }); });
+  assert.match(text(h.view.root), /Checking remote DSH and Guest versions \(this machine: DSH 0\.3\.0-rc\.2 \/ Guest 0\.5\.84\)…/);
+  await act(async () => { report({ phase: 'installing_guest', fromVersion: '0.6.5', toVersion: '0.5.84' }); });
+  assert.match(text(h.view.root), /Aligning remote Guest component: 0\.6\.5 → 0\.5\.84…/);
+  assert.match(text(h.view.root), /Aligning Guest…/);
+  await act(async () => { report({ phase: 'restarting', fromVersion: '0.3.0-rc.1', toVersion: '0.3.0-rc.2', guestVersion: '0.5.84' }); });
+  assert.match(text(h.view.root), /Restarting the remote Host to load DSH 0\.3\.0-rc\.2 and Guest 0\.5\.84… Active tasks on that Host will be interrupted\./);
+  await act(async () => { gate.resolve({ ok: true, instanceId: 'inst-work', profileId: 'work', url: SECRET_URL }); await new Promise((resolve) => setImmediate(resolve)); });
+});
+
 test('a non-loopback URL is refused and never handed to onOpenWeb', async (t) => {
   const opened = [];
   const h = await mountLauncher(t, {

@@ -10,8 +10,8 @@ import {
   appendRemotePatch, planPatchSync, readLocalProfileDependencies, readLocalProfilePatch, readRemoteProfilePatch,
 } from './remote-config.js';
 import {
-  ensureGuestDshVersion, interpreterFromCard, normalizeDshVersion, probeGuestDshVersion,
-  resolveGuestInterpreter, startGuestHost, waitForProfileCard,
+  ensureGuestDshVersion, ensureRemoteGuestVersion, interpreterFromCard, normalizeDshVersion, probeGuestDshVersion,
+  readRemoteGuestVersion, resolveGuestInterpreter, startGuestHost, waitForProfileCard,
 } from './guest-hosts.js';
 import { applyPreferenceSync, planPreferenceSync } from './remote-state.js';
 import {
@@ -371,6 +371,7 @@ export class SshRemoteService extends EventEmitter {
     super();
     this.store = options.store;
     this.localVersion = options.localVersion;
+    this.localGuest = options.localGuest ?? null;
     this.localReturnUrl = cleanLocalReturnUrl(options.localReturnUrl);
     this.settings = options.settings;
     this.credentials = options.credentials;
@@ -638,6 +639,17 @@ export class SshRemoteService extends EventEmitter {
     }
   }
 
+  async localGuestTarget() {
+    try {
+      const raw = typeof this.localGuest === 'function' ? await this.localGuest() : this.localGuest;
+      if (!raw) return null;
+      const version = normalizeDshVersion(raw.version);
+      return version ? { ...raw, version } : null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Aligns one running Host to the local DSH version. When the remote CLI is
    * older or newer than this machine's DSH, the exact local version is installed
@@ -645,7 +657,7 @@ export class SshRemoteService extends EventEmitter {
    * A mismatched running Host is always restarted directly; progress is reported
    * before installing and before restarting so the launcher can explain the interruption.
    */
-  async alignGuestHost(runtime, card, { signal, onProgress, targetVersion } = {}) {
+  async alignGuestHost(runtime, card, { signal, onProgress, targetVersion, guestPackage } = {}) {
     const report = typeof onProgress === 'function' ? onProgress : null;
     const channel = runtime.channel;
     if (!channel || channel.closed) return card;
@@ -664,14 +676,29 @@ export class SshRemoteService extends EventEmitter {
     const reported = normalizeDshVersion(card.dshVersion);
     const runningVersion = reported ?? interpreter.version;
     const cliStale = interpreter.version !== local;
-    if (!cliStale && runningVersion === local) {
-      report?.({ phase: 'opening', version: local });
+    const guestTarget = normalizeDshVersion(guestPackage?.version);
+    let installedGuest = null;
+    let guestStale = false;
+    let guestRunningOld = false;
+    if (guestTarget) {
+      installedGuest = await readRemoteGuestVersion(channel, card.profileId, { signal });
+      const runningGuest = normalizeDshVersion(card.guestVersion) ?? installedGuest;
+      guestStale = installedGuest !== guestTarget;
+      guestRunningOld = runningGuest !== guestTarget;
+    }
+    if (!cliStale && runningVersion === local && !guestStale && !guestRunningOld) {
+      report?.({ phase: 'opening', version: local, ...(guestTarget ? { guestVersion: guestTarget } : {}) });
       return card;
     }
     if (cliStale) {
       await ensureGuestDshVersion(channel, { interpreter, localVersion: local }, { signal, onProgress: report });
     }
-    report?.({ phase: 'restarting', fromVersion: runningVersion, toVersion: local });
+    if (guestTarget && guestStale) {
+      await ensureRemoteGuestVersion(channel, {
+        interpreter, profileId: card.profileId, targetVersion: guestTarget, source: guestPackage,
+      }, { signal, onProgress: report });
+    }
+    report?.({ phase: 'restarting', fromVersion: runningVersion, toVersion: local, ...(guestTarget ? { guestVersion: guestTarget } : {}) });
     const restarted = await this.restartDiscoveredCard(runtime, card, { signal });
     const { hosts } = await readRemoteHostCards(channel, { signal });
     const replacement = hosts.find((item) => item.instanceId === restarted.instanceId);
@@ -680,7 +707,11 @@ export class SshRemoteService extends EventEmitter {
     if (reportedAfter && reportedAfter !== local) {
       throw error('REMOTE_DSH_ALIGN_FAILED', 'The restarted Host did not report the aligned DSH version.');
     }
-    report?.({ phase: 'opening', version: local });
+    const reportedGuestAfter = normalizeDshVersion(replacement.guestVersion);
+    if (guestTarget && reportedGuestAfter && reportedGuestAfter !== guestTarget) {
+      throw error('REMOTE_GUEST_ALIGN_FAILED', 'The restarted Host did not report the aligned Guest version.');
+    }
+    report?.({ phase: 'opening', version: local, ...(guestTarget ? { guestVersion: guestTarget } : {}) });
     return replacement;
   }
 
@@ -695,7 +726,9 @@ export class SshRemoteService extends EventEmitter {
     const runtime = this.runtime(hostId);
     if (!runtime.channel || runtime.channel.closed) return null;
     const local = await this.localDshVersion();
-    report?.({ phase: 'checking', targetVersion: local });
+    const guestPackage = await this.localGuestTarget();
+    const guestTarget = guestPackage?.version ?? null;
+    report?.({ phase: 'checking', targetVersion: local, ...(guestTarget ? { targetGuestVersion: guestTarget } : {}) });
     const { hosts } = await readRemoteHostCards(runtime.channel, { signal }).catch(() => ({ hosts: [] }));
     const candidates = hosts.filter((card) => card.profileId === profileId && card.supervised !== true);
     if (candidates.length) {
@@ -703,7 +736,7 @@ export class SshRemoteService extends EventEmitter {
       const live = candidates.filter((card) => alive.has(card.pid))
         .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt))[0];
       if (live) {
-        const aligned = await this.alignGuestHost(runtime, live, { signal, onProgress: report, targetVersion: local });
+        const aligned = await this.alignGuestHost(runtime, live, { signal, onProgress: report, targetVersion: local, guestPackage });
         return this.adoptGuestHost(hostId, aligned, { signal });
       }
     }
@@ -715,13 +748,18 @@ export class SshRemoteService extends EventEmitter {
       const aligned = await ensureGuestDshVersion(runtime.channel, { interpreter, localVersion: local }, { signal, onProgress: report });
       alignedInterpreter = aligned.interpreter;
     }
-    report?.({ phase: 'starting', version: alignedInterpreter.version ?? local });
+    if (guestPackage) {
+      await ensureRemoteGuestVersion(runtime.channel, {
+        interpreter: alignedInterpreter, profileId, targetVersion: guestPackage.version, source: guestPackage,
+      }, { signal, onProgress: report });
+    }
+    report?.({ phase: 'starting', version: alignedInterpreter.version ?? local, ...(guestTarget ? { guestVersion: guestTarget } : {}) });
     // The started Host only needs a valid absolute cwd; DSH keeps all profile
     // state under its own DSH_HOME, so /tmp is a safe neutral choice.
     await startGuestHost(runtime.channel, { interpreter: alignedInterpreter, profileId, workspace: '/tmp' }, { signal });
     const card = await waitForProfileCard(runtime.channel, { profileId }, { signal });
     if (!card) throw error('REMOTE_HOST_START_FAILED', 'The Host did not report itself after starting.');
-    report?.({ phase: 'opening', version: alignedInterpreter.version ?? local });
+    report?.({ phase: 'opening', version: alignedInterpreter.version ?? local, ...(guestTarget ? { guestVersion: guestTarget } : {}) });
     return this.adoptGuestHost(hostId, card, { signal });
   }
 
@@ -991,7 +1029,9 @@ export class SshRemoteService extends EventEmitter {
       throw error('HOST_NOT_CONNECTED', 'The SSH host is not connected.');
     }
     const local = await this.localDshVersion();
-    report?.({ phase: 'checking', targetVersion: local });
+    const guestPackage = await this.localGuestTarget();
+    const guestTarget = guestPackage?.version ?? null;
+    report?.({ phase: 'checking', targetVersion: local, ...(guestTarget ? { targetGuestVersion: guestTarget } : {}) });
     if (typeof instanceId !== 'string' || !/^[a-f0-9]{32}$/u.test(instanceId)) {
       throw error('INVALID_REQUEST', 'instanceId is required.');
     }
@@ -1000,7 +1040,7 @@ export class SshRemoteService extends EventEmitter {
     if (!found || found.supervised === true) throw error('REMOTE_INSTANCE_UNAVAILABLE', 'The discovered Host is no longer running.');
     const alive = await filterLivePids(runtime.channel, [found.pid], { signal });
     if (!alive.has(found.pid)) throw error('REMOTE_INSTANCE_UNAVAILABLE', 'The discovered Host is no longer running.');
-    const card = await this.alignGuestHost(runtime, found, { signal, onProgress: report, targetVersion: local });
+    const card = await this.alignGuestHost(runtime, found, { signal, onProgress: report, targetVersion: local, guestPackage });
     const existing = listPortForwards(this, hostId)
       .find((forward) => forward.state === 'active' && forward.remotePort === card.port && forward.remoteHost === '127.0.0.1');
     const forward = existing ?? await addPortForward(this, hostId, {

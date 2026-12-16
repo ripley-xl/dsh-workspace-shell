@@ -30,10 +30,11 @@ export function createSshLauncher(React, deps = {}) {
   const openingButtonKey = (progress, active) => active && progress?.phase ? `openingButton_${progress.phase}` : active ? 'opening' : 'newTab';
   const openingProgressText = (progress, t) => {
     if (!progress) return '';
-    if (progress.phase === 'checking') return t('openingProgress_checking', progress.toVersion || '');
+    if (progress.phase === 'checking') return t('openingProgress_checking', progress.toVersion || '', progress.targetGuestVersion || '');
     if (progress.phase === 'installing') return t('openingProgress_installing', progress.fromVersion || '', progress.toVersion || '—');
-    if (progress.phase === 'restarting') return t('openingProgress_restarting', progress.toVersion || progress.version || '—');
-    if (progress.phase === 'starting') return t('openingProgress_starting', progress.version || progress.toVersion || '—');
+    if (progress.phase === 'installing_guest') return t('openingProgress_installing_guest', progress.fromVersion || '', progress.toVersion || '—');
+    if (progress.phase === 'restarting') return t('openingProgress_restarting', progress.toVersion || progress.version || '—', progress.guestVersion || progress.targetGuestVersion || '');
+    if (progress.phase === 'starting') return t('openingProgress_starting', progress.version || progress.toVersion || '—', progress.guestVersion || progress.targetGuestVersion || '');
     return t('openingProgress_opening');
   };
   // Optional integration callbacks may be supplied on the factory deps or per mount.

@@ -15,6 +15,8 @@
 // Hosts) a `stopHost` callback. All process access goes through ctx.subprocess.
 
 import { promises as nodeFs } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +26,9 @@ import { createLatestVersionCache, isNewerVersion } from './registry.js';
 import { profileIdentifier, readCombineIds, readProfileInventory } from './profile-inventory.js';
 
 const DSH_PACKAGE = '@deepseek-ai/dsh', BACKUP_DIRECTORY = '.host-upgrades', WORKSPACE_FILE = 'pnpm-workspace.yaml';
+const GUEST_PACKAGE = 'dsh-workspace-guest';
+const localRequire = createRequire(import.meta.url);
+const SEMVER = /^[vV]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/u;
 const BACKUP_FILES = Object.freeze(['package.json', 'cordis.patch.yml', 'pnpm-lock.yaml', 'pnpm-workspace.yaml']);
 const MAX_COMMAND_TEXT = 4 * 1024 * 1024, MAX_IGNORED_BUILDS = 32, MAX_APPROVAL_ROUNDS = 3;
 const SAFE_COMMAND = /^[^\0\r\n]{1,4096}$/u, IGNORED_BUILDS = /Ignored build scripts:[ \t]*([^\n]+)/u;
@@ -137,6 +142,7 @@ export function createProfileUpgradeService(options = {}) {
   if (!profileContext || typeof profileContext.home !== 'string' || !path.isAbsolute(profileContext.home)) throw new TypeError('profileContext.home must be an absolute path');
   const fs = options.fs ?? nodeFs, timers = { setTimeout: options.timers?.setTimeout ?? setTimeout, clearTimeout: options.timers?.clearTimeout ?? clearTimeout }, now = options.now ?? Date.now, cliCommand = options.cliCommand ?? 'dsh', npmCommand = options.npmCommand ?? 'npm';
   const graceMs = options.graceMs ?? 8_000, installTimeoutMs = options.installTimeoutMs ?? INSTALL_TIMEOUT_MS, dumpTimeoutMs = options.dumpTimeoutMs ?? DUMP_TIMEOUT_MS, home = profileContext.home, operations = new Map();
+  const localGuest = options.localGuest ?? defaultLocalGuest;
   const latestVersions = options.latestVersions ?? createLatestVersionCache({ fetch: options.fetch });
   if (typeof latestVersions?.latest !== 'function') throw new TypeError('latestVersions.latest must be a function');
   const keyOf = ({ profileId, runtimeId = null }) => runtimeId ? `runtime:${runtimeId}` : `current:${profileId}`;
@@ -274,6 +280,42 @@ export function createProfileUpgradeService(options = {}) {
     return installed.ignoredBuilds;
   }
 
+  async function installedGuestVersion(inventory) {
+    try {
+      const manifest = JSON.parse(await fs.readFile(path.join(inventory.dir, 'node_modules', GUEST_PACKAGE, 'package.json'), 'utf8'));
+      return normalizeVersion(manifest?.version);
+    } catch { return null; }
+  }
+
+  async function localGuestSource() {
+    if (typeof localGuest !== 'function') return null;
+    let source;
+    try { source = await localGuest(); } catch { return null; }
+    const version = normalizeVersion(source?.version);
+    if (!version || typeof source?.dir !== 'string' || !path.isAbsolute(source.dir)) return null;
+    return (await statOrNull(path.join(source.dir, 'package.json')))?.isFile() ? { version, dir: source.dir } : null;
+  }
+
+  async function materializeGuestSource(source) {
+    const root = path.join(home, 'workspace-shell', 'guest-packages'), target = path.join(root, source.version);
+    try {
+      const cached = JSON.parse(await nodeFs.readFile(path.join(target, 'package.json'), 'utf8'));
+      if (normalizeVersion(cached?.version) === source.version) return target;
+    } catch { /* Copy the installed package into the versioned cache. */ }
+    const staging = path.join(root, `.${source.version}-${process.pid}-${now()}`);
+    try {
+      await nodeFs.mkdir(root, { recursive: true });
+      await nodeFs.rm(staging, { recursive: true, force: true });
+      await nodeFs.cp(source.dir, staging, { recursive: true });
+      await nodeFs.rm(target, { recursive: true, force: true });
+      await nodeFs.rename(staging, target);
+      return target;
+    } catch {
+      await nodeFs.rm(staging, { recursive: true, force: true }).catch(() => {});
+      throw failure('UPGRADE_INSTALL_FAILED');
+    }
+  }
+
   async function restoreOnFailure(state, journal, inventory) {
     try {
       for (const file of [...journal.files].reverse()) {
@@ -306,6 +348,64 @@ export function createProfileUpgradeService(options = {}) {
       const code = safeCode(error);
       if (wrote && journal && await restoreOnFailure(state, journal, inventory)) return;
       Object.assign(state, { phase: 'failed', error: code });
+    }
+  }
+
+  /**
+   * Opening a local Web Host aligns the machine's DSH version first, then the
+   * Guest component version, without applying unrelated Desktop plugins.
+   * Files are backed up and restored on failure; only DSH and
+   * `dsh-workspace-guest` are changed, and only when they differ.
+   */
+  async function alignForOpen({ profileId, currentDshVersion = null, localDshVersion = null, onProgress } = {}) {
+    profileIdentifier(profileId);
+    const report = typeof onProgress === 'function' ? onProgress : () => {};
+    const inventory = await readProfileInventory({ id: profileId, home, fs });
+    if (!inventory.bundles.includes(WEB_BUNDLE)) throw failure('UPGRADE_UNSUPPORTED_PROFILE');
+    const targetDsh = normalizeVersion(localDshVersion), observedDsh = normalizeVersion(currentDshVersion);
+    const guest = await localGuestSource();
+    report({ phase: 'checking', ...(targetDsh ? { targetVersion: targetDsh } : {}), ...(guest ? { targetGuestVersion: guest.version } : {}) });
+    const state = { phase: 'running', step: 'backup', error: null };
+    let changedDsh = false, changedGuest = false, journal = null, wrote = false;
+    try {
+      const executable = await resolveExecutable(cliCommand, 'UPGRADE_PROFILE_UNAVAILABLE');
+      if (targetDsh && !isDesktopCli(executable) && observedDsh !== targetDsh) {
+        report({ phase: 'installing', fromVersion: observedDsh, toVersion: targetDsh });
+        await installDsh(targetDsh);
+        changedDsh = true;
+      }
+      if (guest) {
+        const installed = await installedGuestVersion(inventory);
+        const declared = typeof inventory.dependencies?.[GUEST_PACKAGE] === 'string';
+        const bundled = inventory.bundles.includes(GUEST_PACKAGE);
+        if (installed !== guest.version || !declared || !bundled) {
+          report({ phase: 'installing_guest', fromVersion: installed, toVersion: guest.version });
+          const guestDir = await materializeGuestSource(guest), spec = `file:${guestDir}`;
+          journal = await backupFiles(inventory);
+          wrote = true;
+          const manifest = JSON.parse(JSON.stringify(inventory.manifest));
+          const dependencies = manifest.dependencies && typeof manifest.dependencies === 'object' && !Array.isArray(manifest.dependencies) ? { ...manifest.dependencies } : {};
+          dependencies[GUEST_PACKAGE] = spec;
+          manifest.dependencies = dependencies;
+          const profile = manifest.dsh && typeof manifest.dsh === 'object' ? manifest.dsh.profile : null;
+          if (!profile || typeof profile !== 'object') throw failure('UPGRADE_UNSUPPORTED_PROFILE');
+          const bundles = Array.isArray(profile.bundles) ? [...profile.bundles] : [];
+          if (!bundles.includes(GUEST_PACKAGE)) {
+            const at = bundles.indexOf(WEB_BUNDLE);
+            if (at >= 0) bundles.splice(at + 1, 0, GUEST_PACKAGE); else bundles.push(GUEST_PACKAGE);
+          }
+          profile.bundles = bundles;
+          await fs.writeFile(path.join(inventory.dir, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+          await installProfile(inventory);
+          await dumpProfile(inventory);
+          changedGuest = true;
+        }
+      }
+      return { ok: true, changed: changedDsh || changedGuest, changedDsh, changedGuest, dshVersion: targetDsh ?? observedDsh, guestVersion: guest?.version ?? null };
+    } catch (error) {
+      const code = safeCode(error, 'UPGRADE_INSTALL_FAILED');
+      if (wrote && journal && await restoreOnFailure(state, journal, inventory)) throw failure('UPGRADE_RESTORE_FAILED');
+      throw failure(code);
     }
   }
 
@@ -344,5 +444,19 @@ export function createProfileUpgradeService(options = {}) {
       Array.isArray(value.ignoredBuilds) && value.ignoredBuilds.length && { ignoredBuilds: [...value.ignoredBuilds] });
   }
 
-  return { check, start, state };
+  return { check, start, state, alignForOpen };
+}
+
+function normalizeVersion(value) {
+  if (typeof value !== 'string') return null;
+  const match = SEMVER.exec(value.trim());
+  return match ? match[1] : null;
+}
+
+function defaultLocalGuest() {
+  try {
+    const manifestPath = localRequire.resolve(`${GUEST_PACKAGE}/package.json`);
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    return { version: manifest?.version, dir: path.dirname(manifestPath) };
+  } catch { return null; }
 }

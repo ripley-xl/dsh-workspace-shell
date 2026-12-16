@@ -1040,6 +1040,23 @@ test('restart menu items stay disabled until the tab is ready, and a refusal sur
   assert.ok(rendered.includes('等空闲后重启'), rendered);
 });
 
+test('an opening local Web tab explains DSH alignment, Guest alignment and Host restart', async (t) => {
+  const opening = remoteTab('web:opening', { phase: 'opening' });
+  const f = fixture({ language: 'zh-CN', workspace: true, workspaceOptions: { tabs: [opening], activeId: 'web:opening' } });
+  const progress = observable({ 'web:opening': { phase: 'installing_guest', fromVersion: '0.6.5', toVersion: '0.5.84' } });
+  f.workspace.openProgress = progress;
+  const app = await mount(t, f.views.Frame, f.props, f.desktop);
+  const initial = jsonText(app.toJSON());
+  assert.ok(initial.includes('正在对齐本机 Web 的 dsh-workspace-guest：0.6.5 → 0.5.84…'), initial);
+  assert.equal(app.root.find((node) => node.props?.['data-open-progress'] !== undefined).props['data-open-progress'], 'installing_guest');
+  await flushEffects(() => { progress.set({ 'web:opening': { phase: 'restarting', version: '0.3.0-rc.2', guestVersion: '0.5.84' } }); });
+  const restarting = jsonText(app.toJSON());
+  assert.ok(restarting.includes('正在重启本机 Web Host 以加载 DSH 0.3.0-rc.2 和 Guest 0.5.84；运行中的任务会被中断。'), restarting);
+  assert.equal(app.root.find((node) => node.props?.['data-open-progress'] !== undefined).props['data-open-progress'], 'restarting');
+  await flushEffects(() => { progress.set({}); });
+  assert.ok(jsonText(app.toJSON()).includes('正在打开'));
+});
+
 test('launcher busy state disables conflicting actions but keeps the source list usable', async (t) => {
   const pending = deferred();
   const f = fixture({ workspace: true, workspaceOptions: { tabs: [launcherTab], activeId: 'tab-launcher' } });

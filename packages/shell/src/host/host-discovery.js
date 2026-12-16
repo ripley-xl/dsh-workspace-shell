@@ -52,6 +52,8 @@ function readCard(text, file, instanceId) {
     // The card calls this `profile`; catalog rows call it `profileId`.
     profile: card.profile, profileId: card.profile,
     pid: card.pid, port: card.port, url: card.url, supervised: card.supervised, startedAt: card.startedAt, heartbeatAt: card.heartbeatAt,
+    guestVersion: typeof card.guestVersion === 'string' ? card.guestVersion : null,
+    dshVersion: typeof card.dshVersion === 'string' ? card.dshVersion : null,
   }, startedAtMs: startedAt };
 }
 /**

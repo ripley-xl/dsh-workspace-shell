@@ -1,5 +1,20 @@
 # Changelog
 
+## dsh-workspace-shell 0.5.85 · dsh-workspace-guest 0.5.85 · @local/dsh-ssh-remote 0.5.85（2026-12-16）
+
+- **打开远程或本机 Web 时自动对齐 Guest 组件。** 本机 Shell 更新后，打开远端页签或本机 Web Host 都会检查 `dsh-workspace-guest` 版本，把它更新到与本机 Shell 一致的版本；远端和本机 Web profile 只安装 Guest 组件，不安装完整的 `dsh-workspace-shell`。
+- **严格按顺序对齐。** 先对齐 DSH 版本，再对齐 Guest 组件版本；两步都完成后才启动 Host，已运行的 Host 只需重启一次。已有 Host 版本一致时不重装、不重启。
+- **远端对齐 Guest。** manager 从本机已安装的 Shell 依赖定位 Guest tarball，上传到远端 `~/.dsh/workspace-shell/guest-packages/`，通过远端 `dsh plugin --profile <p> add file:...` 安装并复验版本，然后按原 argv 和端口重启 Host。
+- **本机 Web 对齐 Guest。** Shell 的本地升级服务新增 `alignForOpen`：DSH 使用本机精确版本（Desktop 内置 CLI 不执行全局安装），Guest 从已安装包复制到 `~/.dsh/workspace-shell/guest-packages/<版本>` 后写入 Web profile；保留无关插件依赖，修改前备份，安装或配置校验失败时恢复。
+- **两边都显示分阶段进度。** manager 的 `web/open`、`web/discovered/attach` 与本机 Shell 的 `web/open` 任务都通过 `job/get` 上报进度；远端 launcher 详情区和本机 Web 页签加载提示会显示“检查 DSH 与 Guest 版本 → 对齐 DSH → 对齐 Guest → 重启 Host（运行中的任务会被中断）→ 启动 Host → 打开页签”。
+- 新增中英文文案与测试，覆盖远端/本机 Guest 安装顺序、只安装 Guest、版本一致跳过、运行中 Host 重启一次及两边进度显示。
+
+### 升级方式
+
+```sh
+~/.dsh/bin/pnpm11 add file:/path/to/dsh-workspace-shell-0.5.85.tgz
+```
+
 ## dsh-workspace-shell 0.5.84 · dsh-workspace-guest 0.5.84 · @local/dsh-ssh-remote 0.5.84（2026-12-16）
 
 - **Shell、SSH manager 与 Guest 统一版本号。** 三个包的 `package.json` 统一为 `0.5.84`，以后每次发布使用同一个版本号；打包脚本在生成 tarball 前校验三个清单版本一致，另有测试防止再次各自递增。

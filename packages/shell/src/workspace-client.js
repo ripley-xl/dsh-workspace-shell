@@ -112,6 +112,26 @@ export function createWorkspaceClient(deps) {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(ownerId ?? '')) { ownerId = 'window-' + uuid(); try { window.sessionStorage.setItem('workspace-shell.owner.v1', ownerId); } catch {} }
   const publish = (value) => { infoValue = Object.freeze({ currentHost: null, ...value }); emit(listeners); }; const publishConnections = (value) => { sshConnections = Object.freeze(value); emit(connectionListeners); };
   const info = store(() => infoValue, listeners), connections = store(() => sshConnections, connectionListeners);
+  const progressListeners = new Set(); let openProgressValue = Object.freeze({});
+  const emitProgress = () => { for (const listener of [...progressListeners]) { try { listener(); } catch {} } };
+  const openProgress = store(() => openProgressValue, progressListeners);
+  const PROGRESS_PHASES = new Set(['checking', 'installing', 'installing_guest', 'restarting', 'starting', 'opening']);
+  const progressVersion = (...values) => { for (const value of values) if (typeof value === 'string') { const text = value.trim(); if (/^[0-9A-Za-z.+-]{1,64}$/u.test(text)) return text; } return ''; };
+  const normalizeProgress = (value) => {
+    if (!value || typeof value !== 'object' || !PROGRESS_PHASES.has(value.phase)) return null;
+    return Object.freeze({
+      phase: value.phase, fromVersion: progressVersion(value.fromVersion, value.previousVersion),
+      toVersion: progressVersion(value.toVersion, value.targetVersion, value.version), version: progressVersion(value.version, value.toVersion, value.targetVersion),
+      targetVersion: progressVersion(value.targetVersion, value.toVersion), guestVersion: progressVersion(value.guestVersion, value.targetGuestVersion),
+      targetGuestVersion: progressVersion(value.targetGuestVersion, value.guestVersion),
+    });
+  };
+  const setOpenProgress = (key, value) => {
+    if (typeof key !== 'string' || !key) return;
+    const phase = normalizeProgress(value), next = { ...openProgressValue };
+    if (!phase) delete next[key]; else next[key] = phase;
+    openProgressValue = Object.freeze(next); emitProgress();
+  };
   // Routes that wait on subprocess startup or exit answer with 202 + a job id;
   // the outcome is read back through short job/get polls, so no request is
   // ever held open while the work runs. The caller's signal cancels the job.
@@ -119,7 +139,7 @@ export function createWorkspaceClient(deps) {
     if (signal?.aborted) return reject(error('OPERATION_CANCELLED')); const timer = setTimeout(() => { signal?.removeEventListener?.('abort', onAbort); resolve(); }, ms);
     const onAbort = () => { clearTimeout(timer); reject(error('OPERATION_CANCELLED')); }; signal?.addEventListener?.('abort', onAbort, { once: true });
   });
-  async function api(path, input = {}, signal) {
+  async function api(path, input = {}, signal, onProgress) {
     const post = (target, payload, extra) => fetcher('/api/workspace-shell' + target, { method: 'POST', credentials: 'same-origin', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(payload), ...extra, signal: extra?.signal ?? signal });
     const transportError = () => error(signal?.aborted ? 'OPERATION_CANCELLED' : 'WORKSPACE_UNREACHABLE'); let response, value;
     try { response = await post(path, input); value = await response.json(); } catch { throw transportError(); } if (!response.ok || value?.ok !== true) throw error(codeOf(value?.error));
@@ -127,7 +147,9 @@ export function createWorkspaceClient(deps) {
       for (;;) {
         if (signal?.aborted) { void post('/job/cancel', { id: value.job.id }, { signal: undefined, keepalive: true }).catch(() => {}); throw error('OPERATION_CANCELLED'); }
         let state; try { state = await (await post('/job/get', { id: value.job.id })).json(); } catch { throw transportError(); } if (state?.ok !== true || !state.result) throw error(codeOf(state?.error));
-        const job = state.result; if (job.phase === 'done' || job.phase === 'failed') { value = job.phase === 'done' ? { ok: true, result: job.result } : { ok: false, error: job.error }; break; } await jobDelay(150, signal);
+        const job = state.result;
+        if (job.phase === 'running' && job.progress) { try { onProgress?.(job.progress); } catch { /* Progress rendering must not interrupt polling. */ } }
+        if (job.phase === 'done' || job.phase === 'failed') { value = job.phase === 'done' ? { ok: true, result: job.result } : { ok: false, error: job.error }; break; } await jobDelay(150, signal);
       }
       if (value?.ok !== true) throw error(codeOf(value.error));
     }
@@ -267,7 +289,13 @@ export function createWorkspaceClient(deps) {
         if (attached.instanceId !== spec.instanceId) throw error('REMOTE_INSTANCE_UNAVAILABLE'); return webUrl(attached.url);
       }
       if (typeof spec.url === 'string') return webUrl(spec.url); const track = (result) => { if (typeof result?.runtimeId === 'string') { webRuntimeIds.set(spec.key, result.runtimeId); syncViews(); } return webUrl(result?.url); };
-      return typeof spec.runtimeId === 'string' ? track(await api('/web/attach', { runtimeId: spec.runtimeId, ownerId }, abort.signal)) : track(await api('/web/open', { profileId: spec.profileId, ownerId, confirmIndependentHost: spec.confirmIndependentHost === true }, abort.signal));
+      if (typeof spec.runtimeId === 'string') return track(await api('/web/attach', { runtimeId: spec.runtimeId, ownerId }, abort.signal));
+      setOpenProgress(spec.key, { phase: 'checking' });
+      try {
+        return track(await api('/web/open', { profileId: spec.profileId, ownerId, confirmIndependentHost: spec.confirmIndependentHost === true }, abort.signal, (value) => { if (!closed) setOpenProgress(spec.key, value); }));
+      } finally {
+        setOpenProgress(spec.key, null);
+      }
     };
     const guestNotice = (data) => {
       try { deps.onGuestNotification?.(spec.key, data); } catch {
@@ -293,6 +321,7 @@ export function createWorkspaceClient(deps) {
     }).catch(report);
     const dispose = () => {
       clearRefreshRetry(); if (closing) return closing; closed = true; abort.abort(); window.clearTimeout(readyTimer); sessionTabTokens.delete(spec.key); guestOpeners.delete(spec.key);
+      setOpenProgress(spec.key, null);
       // A cancelled open is not a measurement: retire it without publishing.
       timings.delete(spec.key); if (token) { try { timing.invalidate(spec.key); } catch { /* Timing cleanup never blocks the view. */ } } options.signal?.removeEventListener('abort', dispose);
       closing = Promise.resolve().then(async () => { await guest?.dispose(); await task; await guest?.dispose(); }); closing.catch(() => {}); return closing;
@@ -499,7 +528,7 @@ export function createWorkspaceClient(deps) {
     if (disposed || typeof key !== 'string') return false; const open = guestOpeners.get(key); return typeof open === 'function' ? open(sessionId) === true : false;
   }
   return Object.freeze({
-    tabs, info, connections, sshExtension, registerSshExtension, sessionNavigationExtension, registerSessionNavigation, sessionTabs,
+    tabs, info, connections, openProgress, sshExtension, registerSshExtension, sessionNavigationExtension, registerSessionNavigation, sessionTabs,
     openSessionHost, openSessionInTab, timing, canWeb, canTui, refresh, registerProvider, open, activate, setOverlay, close, closeViews, readDefaultCwd, restartTab,
     appearance, appearanceColors, getTabAppearance, canCustomizeTab, setTabAppearance, openLauncher, launcherSource, readLauncherCwd, openLauncherWeb, openLauncherTui, moveTab,
     openWeb, openTui, getTabStatus, sshRequest, reportSsh, openSshWeb, closeSshViews, sshViewCounts,
@@ -509,7 +538,7 @@ export function createWorkspaceClient(deps) {
       appearanceReady = false; appearanceHydrated = true; appearanceListeners.clear(); try { appearanceMemory?.dispose(); } catch {}
       sessionTabTokens.clear(); guestOpeners.clear(); sessionNavigation = null; sessionNavigationListeners.clear();
       sshRegistration?.unsubscribe?.(); sshRegistration?.abort.abort(); sshRegistration = null; extensionListeners.clear(); sshSpecs.clear();
-      window.removeEventListener('pagehide', pagehide); offTabs(); listeners.clear(); connectionListeners.clear(); for (const [key] of timings) { try { timing.invalidate(key); } catch {} }
+      window.removeEventListener('pagehide', pagehide); offTabs(); listeners.clear(); connectionListeners.clear(); openProgressValue = Object.freeze({}); progressListeners.clear(); for (const [key] of timings) { try { timing.invalidate(key); } catch {} }
       timings.clear(); launchers.clear(); sshTabs.clear(); sshMetrics.clear(); sshConnections = Object.freeze([]); try { timing.dispose(); } catch {}
       disposal = Promise.resolve().then(async () => { await tabs.dispose(); providers.clear(); tabProviders.clear(); terminalCwds.clear(); webCwdReaders.clear(); webRuntimeIds.clear(); await gate.dispose(); });
       disposal.catch(() => {}); return disposal;

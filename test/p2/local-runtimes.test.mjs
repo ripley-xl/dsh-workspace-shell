@@ -1017,3 +1017,91 @@ test('a stopped Web profile is listed with its alignment state and upgrades with
   await expectCode(() => service.upgrade({ ownerId: 'owner', profileId: 'tui' }), 'PROFILE_NOT_FOUND');
   await expectCode(() => service.upgrade({ ownerId: 'owner', profileId: '../web' }), 'PROFILE_NOT_FOUND');
 });
+
+function aligningUpgrades(getResult) {
+  const calls = [];
+  return {
+    calls,
+    async check() { return { latestDshVersion: null, alignPending: false, dshUpgradeAllowed: true }; },
+    start() { throw new Error('manual upgrade should not run during open'); },
+    state() { return null; },
+    async alignForOpen(input) {
+      calls.push(input);
+      const result = typeof getResult === 'function' ? getResult(input, calls.length) : getResult;
+      input.onProgress?.({ phase: 'checking', targetVersion: input.localDshVersion, targetGuestVersion: result.guestVersion });
+      if (result.changedDsh) input.onProgress?.({ phase: 'installing', fromVersion: '0.2.1-rc.4', toVersion: input.localDshVersion });
+      if (result.changedGuest) input.onProgress?.({ phase: 'installing_guest', fromVersion: '0.6.5', toVersion: result.guestVersion });
+      return result;
+    },
+  };
+}
+
+test('opening a local Web Host aligns DSH and Guest before starting and reports progress', async (t) => {
+  const TARGET = '0.3.0-rc.2', GUEST = '0.5.84';
+  const upgrades = aligningUpgrades((input) => {
+    return { ok: true, changed: true, changedDsh: true, changedGuest: true, dshVersion: input.localDshVersion, guestVersion: GUEST };
+  });
+  const { service, subprocess } = await fixture(t, { currentDshVersion: TARGET, upgrades });
+  const progress = [];
+  const opened = await service.openWeb({ profileId: 'web', ownerId: 'owner', confirmIndependentHost: true, onProgress: (value) => progress.push(value) });
+  assert.ok(opened.runtimeId);
+  assert.equal(opened.url, subprocess.webUrl);
+  assert.equal(upgrades.calls.length, 1);
+  assert.equal(upgrades.calls[0].profileId, 'web');
+  assert.equal(upgrades.calls[0].localDshVersion, TARGET);
+  assert.equal(upgrades.calls[0].currentDshVersion, VERSION);
+  assert.equal(subprocess.calls.spawn.filter((spec) => !spec.argv.includes('--version')).length, 1);
+  assert.deepEqual(progress.map((item) => item.phase), ['checking', 'checking', 'installing', 'installing_guest', 'starting', 'opening']);
+  assert.equal(progress[1].targetVersion, TARGET);
+  assert.equal(progress[1].targetGuestVersion, GUEST);
+  assert.equal(progress[3].fromVersion, '0.6.5');
+  assert.equal(progress[3].toVersion, GUEST);
+  assert.equal(progress[4].version, TARGET);
+  assert.equal(progress[4].guestVersion, GUEST);
+});
+
+test('an already aligned local Web Host is opened without restarting or reinstalling', async (t) => {
+  const TARGET = '0.3.0-rc.2', GUEST = '0.5.84';
+  const upgrades = aligningUpgrades({ ok: true, changed: false, changedDsh: false, changedGuest: false, dshVersion: TARGET, guestVersion: GUEST });
+  const { service, subprocess } = await fixture(t, { currentDshVersion: TARGET, upgrades });
+  subprocess.version = TARGET;
+  const first = await service.openWeb({ profileId: 'web', ownerId: 'owner', confirmIndependentHost: true });
+  const progress = [];
+  const second = await service.openWeb({ profileId: 'web', ownerId: 'owner', onProgress: (value) => progress.push(value) });
+  assert.equal(second.runtimeId, first.runtimeId);
+  assert.equal(upgrades.calls.length, 2, 'every open checks the versions');
+  assert.equal(subprocess.calls.spawn.filter((spec) => !spec.argv.includes('--version')).length, 1, 'no second Host is started');
+  assert.equal(subprocess.webHandles.length, 1);
+  assert.equal(subprocess.webHandles[0].terminateCalls, 0);
+  assert.ok(progress.some((item) => item.phase === 'checking' && item.targetGuestVersion === GUEST));
+  assert.ok(progress.some((item) => item.phase === 'opening'));
+});
+
+test('opening an older running local Web Host restarts it after alignment changed', async (t) => {
+  const TARGET = '0.3.0-rc.2', GUEST = '0.5.84';
+  let call = 0;
+  const upgrades = aligningUpgrades((input) => {
+    call += 1;
+    return call === 1
+      ? { ok: true, changed: false, changedDsh: false, changedGuest: false, dshVersion: TARGET, guestVersion: GUEST }
+      : { ok: true, changed: true, changedDsh: false, changedGuest: true, dshVersion: TARGET, guestVersion: GUEST };
+  });
+  const { service, subprocess } = await fixture(t, { currentDshVersion: TARGET, upgrades });
+  subprocess.version = TARGET;
+  await service.openWeb({ profileId: 'web', ownerId: 'owner', confirmIndependentHost: true });
+  const progress = [];
+  const reopened = await service.openWeb({ profileId: 'web', ownerId: 'owner', onProgress: (value) => progress.push(value) });
+  assert.ok(reopened.runtimeId);
+  assert.equal(upgrades.calls.length, 2);
+  assert.equal(upgrades.calls[1].currentDshVersion, TARGET);
+  assert.equal(subprocess.webHandles.length, 2, 'a replacement Host starts after the old one stops');
+  assert.equal(subprocess.webHandles[0].terminateCalls, 1);
+  assert.equal(subprocess.webHandles[1].terminateCalls, 0);
+  const phases = progress.map((item) => item.phase);
+  assert.ok(phases.includes('installing_guest'));
+  assert.ok(phases.indexOf('installing_guest') < phases.indexOf('restarting'));
+  assert.ok(phases.indexOf('restarting') < phases.indexOf('starting'));
+  const restart = progress.find((item) => item.phase === 'restarting');
+  assert.equal(restart.version, TARGET);
+  assert.equal(restart.guestVersion, GUEST);
+});

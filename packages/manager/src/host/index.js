@@ -8,6 +8,7 @@ import { createJobStore } from './jobs.js';
 import { DEFAULT_PROFILE_ID, normalizeProfileId } from './profiles.js';
 import { SshRemoteError } from './ssh/errors.js';
 import { publicError, safeMessage } from './diagnostics.js';
+import { readLocalGuestPackage } from './local-guest.js';
 
 const JSON_HEADERS = { 'cache-control': 'no-store' };
 const MAX_BODY_BYTES = 128 * 1024;
@@ -201,6 +202,7 @@ export async function apply(ctx, config = {}) {
   const service = new SshRemoteService({
     store,
     localVersion: () => dshVersion(ctx),
+    localGuest: () => readLocalGuestPackage(),
     localBundles: () => ctx.pluginManager.listBundles(),
     localHome: () => ctx.profileContext?.home ?? (process.env.DSH_HOME ?? null),
     localReturnUrl: ctx.get('webApp')?.getAdvertisedUrl() ?? 'http://127.0.0.1:54542',

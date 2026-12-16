@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 
@@ -162,6 +163,7 @@ async function fixture(t, options = {}) {
     installTimeoutMs: 2_000,
     dumpTimeoutMs: 2_000,
     now: () => FIXED_NOW,
+    ...(options.localGuest ? { localGuest: options.localGuest } : {}),
   });
   t.after(async () => { await fs.rm(root, { recursive: true, force: true }); });
   return { root, home, webDir, desktopDir, service, subprocess, fake, latest };
@@ -573,4 +575,70 @@ test('the Desktop app CLI keeps its version and never runs a global DSH install'
   assert.deepEqual(fixtureValue.fake.pnpmCalls.map((call) => call.argv), [[PNPM, 'install']], 'plugin alignment still runs');
   const manifest = JSON.parse(await fs.readFile(path.join(fixtureValue.webDir, 'package.json'), 'utf8'));
   assert.equal(manifest.dependencies['dsh-context'], '0.2.0', 'dependencies still align to latest');
+});
+
+const LOCAL_GUEST_DIR = fileURLToPath(new URL('../../../packages/guest', import.meta.url));
+const LOCAL_GUEST_VERSION = JSON.parse(await fs.readFile(new URL('../../../packages/guest/package.json', import.meta.url), 'utf8')).version;
+const localGuestSource = () => ({ version: LOCAL_GUEST_VERSION, dir: LOCAL_GUEST_DIR });
+
+test('opening a local Web Host aligns DSH first, then the local Guest component', async (t) => {
+  const fixtureValue = await fixture(t, { desktop: false, localGuest: localGuestSource });
+  const progress = [];
+  const result = await fixtureValue.service.alignForOpen({
+    profileId: 'web', currentDshVersion: '0.3.0-rc.1', localDshVersion: '0.3.0-rc.2', onProgress: (value) => progress.push(value),
+  });
+  assert.deepEqual(result, {
+    ok: true, changed: true, changedDsh: true, changedGuest: true, dshVersion: '0.3.0-rc.2', guestVersion: LOCAL_GUEST_VERSION,
+  });
+  assert.deepEqual(progress, [
+    { phase: 'checking', targetVersion: '0.3.0-rc.2', targetGuestVersion: LOCAL_GUEST_VERSION },
+    { phase: 'installing', fromVersion: '0.3.0-rc.1', toVersion: '0.3.0-rc.2' },
+    { phase: 'installing_guest', fromVersion: null, toVersion: LOCAL_GUEST_VERSION },
+  ]);
+  assert.deepEqual(fixtureValue.fake.npmCalls, [[NPM, 'install', '-g', '@deepseek-ai/dsh@0.3.0-rc.2']]);
+  assert.deepEqual(fixtureValue.fake.pnpmCalls.map((call) => call.argv), [[PNPM, 'install']]);
+  assert.deepEqual(fixtureValue.fake.calls.spawn.map((call) => call.argv[0]), [NPM, PNPM, DSH], 'DSH install runs before the Guest install and validation');
+  const manifest = JSON.parse(await fs.readFile(path.join(fixtureValue.webDir, 'package.json'), 'utf8'));
+  const cache = path.join(fixtureValue.home, 'workspace-shell', 'guest-packages', LOCAL_GUEST_VERSION);
+  assert.equal(manifest.dependencies['dsh-workspace-guest'], `file:${cache}`);
+  assert.equal(manifest.dependencies['dsh-context'], '0.1.0', 'unrelated profile dependencies stay untouched');
+  assert.equal(manifest.dependencies['dsh-workspace-shell'], 'file:../shell.tgz', 'the full Shell is never installed into the Web profile');
+  assert.ok(manifest.dsh.profile.bundles.includes('dsh-workspace-guest'));
+  assert.equal(JSON.parse(await fs.readFile(path.join(cache, 'package.json'), 'utf8')).version, LOCAL_GUEST_VERSION);
+});
+
+test('opening a local Web Host with the Desktop CLI still aligns only the Guest component', async (t) => {
+  const fixtureValue = await fixture(t, {
+    desktop: false, localGuest: localGuestSource,
+    subprocess: { resolvedDsh: '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh' },
+  });
+  const progress = [];
+  const result = await fixtureValue.service.alignForOpen({
+    profileId: 'web', currentDshVersion: '0.3.0-rc.1', localDshVersion: '0.3.0-rc.2', onProgress: (value) => progress.push(value),
+  });
+  assert.equal(result.changed, true);
+  assert.equal(result.changedDsh, false);
+  assert.equal(result.changedGuest, true);
+  assert.equal(fixtureValue.fake.npmCalls.length, 0, 'the app CLI follows the Desktop app, never npm');
+  assert.deepEqual(progress.map((item) => item.phase), ['checking', 'installing_guest']);
+});
+
+test('opening a local Web Host does nothing when DSH and Guest already match', async (t) => {
+  const fixtureValue = await fixture(t, { desktop: false, localGuest: localGuestSource, webDependencies: { 'dsh-workspace-guest': 'file:/old/guest.tgz' } });
+  const manifest = JSON.parse(await fs.readFile(path.join(fixtureValue.webDir, 'package.json'), 'utf8'));
+  manifest.dsh.profile.bundles.push('dsh-workspace-guest');
+  await writeJson(path.join(fixtureValue.webDir, 'package.json'), manifest);
+  await writeJson(path.join(fixtureValue.webDir, 'node_modules', 'dsh-workspace-guest', 'package.json'), { name: 'dsh-workspace-guest', version: LOCAL_GUEST_VERSION });
+  const before = await fs.readFile(path.join(fixtureValue.webDir, 'package.json'), 'utf8');
+  const progress = [];
+  const result = await fixtureValue.service.alignForOpen({
+    profileId: 'web', currentDshVersion: '0.3.0-rc.2', localDshVersion: '0.3.0-rc.2', onProgress: (value) => progress.push(value),
+  });
+  assert.equal(result.changed, false);
+  assert.equal(result.changedDsh, false);
+  assert.equal(result.changedGuest, false);
+  assert.deepEqual(progress, [{ phase: 'checking', targetVersion: '0.3.0-rc.2', targetGuestVersion: LOCAL_GUEST_VERSION }]);
+  assert.equal(fixtureValue.fake.npmCalls.length, 0);
+  assert.equal(fixtureValue.fake.pnpmCalls.length, 0);
+  assert.equal(await fs.readFile(path.join(fixtureValue.webDir, 'package.json'), 'utf8'), before);
 });

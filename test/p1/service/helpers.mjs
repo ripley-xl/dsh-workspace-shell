@@ -58,7 +58,7 @@ export function guestChannel(state = {}) {
  * overridden for connection tests.
  */
 export async function serviceFixture({
-  version = '1.0.0', localBundles = async () => [], exec = null,
+  version = '1.0.0', localBundles = async () => [], localGuest = null, exec = null,
   openGuestChannel = null, autoConnectOnStart = false, channel = null, idleDisconnectMs,
 } = {}) {
   const store = await createStore();
@@ -69,6 +69,7 @@ export async function serviceFixture({
     store,
     autoConnectOnStart,
     localVersion: async () => version,
+    ...(localGuest ? { localGuest } : {}),
     localBundles,
     localHome: () => process.env.DSH_HOME ?? null,
     localReturnUrl: 'http://127.0.0.1:54542',

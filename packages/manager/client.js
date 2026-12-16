@@ -86,12 +86,16 @@ const messages = {
     errorInstanceUnavailable: 'The remote Host instance is no longer available.', errorTunnel: 'The port forward failed.',
     errorVersionMismatch: 'The remote runtime package is unavailable or does not match this plugin build. Reinstall the SSH Remote plugin and retry.',
     errorDshAlignFailed: 'The remote DSH could not be aligned to this machine\'s version. Check the remote npm installation and retry.',
-    openingProgress_checking: (target) => target ? `Checking the remote DSH version (this machine: ${target})…` : 'Checking the remote DSH version…',
+    errorGuestAlignFailed: 'The remote Guest component could not be aligned to this machine\'s Shell version. Retry the open after checking the remote connection.',
+    openingProgress_checking: (target, targetGuest) => targetGuest
+      ? `Checking remote DSH and Guest versions (this machine: DSH ${target || 'unknown'} / Guest ${targetGuest})…`
+      : target ? `Checking the remote DSH version (this machine: ${target})…` : 'Checking the remote DSH version…',
     openingProgress_installing: (from, to) => `Aligning remote DSH version: ${from || 'unknown'} → ${to}…`,
-    openingProgress_restarting: (to) => `Restarting the remote Host to load DSH ${to}… Active tasks on that Host will be interrupted.`,
-    openingProgress_starting: (version) => `Starting the remote Host with DSH ${version}…`,
+    openingProgress_installing_guest: (from, to) => `Aligning remote Guest component: ${from || 'not installed'} → ${to}…`,
+    openingProgress_restarting: (to, guest) => `Restarting the remote Host to load DSH ${to}${guest ? ` and Guest ${guest}` : ''}… Active tasks on that Host will be interrupted.`,
+    openingProgress_starting: (version, guest) => `Starting the remote Host with DSH ${version}${guest ? ` and Guest ${guest}` : ''}…`,
     openingProgress_opening: 'Opening the remote tab…',
-    openingButton_checking: 'Checking DSH…', openingButton_installing: 'Aligning DSH…', openingButton_restarting: 'Restarting Host…',
+    openingButton_checking: 'Checking DSH…', openingButton_installing: 'Aligning DSH…', openingButton_installing_guest: 'Aligning Guest…', openingButton_restarting: 'Restarting Host…',
     openingButton_starting: 'Starting Host…', openingButton_opening: 'Opening…',
     errorUpgradeBusy: 'Another upgrade is already running for this SSH connection.',
     errorUpgradeUnavailable: 'This remote Host cannot be upgraded safely right now.',
@@ -186,12 +190,16 @@ const messages = {
     errorInstanceUnavailable: '远端 Host 实例已不可用。', errorTunnel: '端口转发失败。',
     errorVersionMismatch: '远端运行包不可用或与本插件构建不匹配，请重装 SSH Remote 插件后重试。',
     errorDshAlignFailed: '无法把远端 DSH 自动对齐到本机版本，请检查远端的 npm 安装后重试。',
-    openingProgress_checking: (target) => target ? `正在检查远端 DSH 版本（本机 ${target}）…` : '正在检查远端 DSH 版本…',
+    errorGuestAlignFailed: '无法把远端 Guest 组件对齐到本机 Shell 版本，请检查远端连接后重试打开。',
+    openingProgress_checking: (target, targetGuest) => targetGuest
+      ? `正在检查远端 DSH 与 Guest 组件版本（本机 DSH ${target || '未知'} / Guest ${targetGuest}）…`
+      : target ? `正在检查远端 DSH 版本（本机 ${target}）…` : '正在检查远端 DSH 版本…',
     openingProgress_installing: (from, to) => `正在对齐远端 DSH 版本：${from || '未知版本'} → ${to}…`,
-    openingProgress_restarting: (to) => `正在重启远端 Host 以加载 DSH ${to}；该 Host 上正在运行的任务会被中断。`,
-    openingProgress_starting: (version) => `正在用 DSH ${version} 启动远端 Host…`,
+    openingProgress_installing_guest: (from, to) => `正在对齐远端 Guest 组件：${from || '未安装'} → ${to}…`,
+    openingProgress_restarting: (to, guest) => `正在重启远端 Host 以加载 DSH ${to}${guest ? ` 和 Guest ${guest}` : ''}；该 Host 上正在运行的任务会被中断。`,
+    openingProgress_starting: (version, guest) => `正在用 DSH ${version}${guest ? ` 和 Guest ${guest}` : ''} 启动远端 Host…`,
     openingProgress_opening: '正在打开远程页签…',
-    openingButton_checking: '检查 DSH…', openingButton_installing: '对齐 DSH…', openingButton_restarting: '重启 Host…',
+    openingButton_checking: '检查 DSH…', openingButton_installing: '对齐 DSH…', openingButton_installing_guest: '对齐 Guest…', openingButton_restarting: '重启 Host…',
     openingButton_starting: '启动 Host…', openingButton_opening: '打开中…',
     errorUpgradeBusy: '这个 SSH 连接已经有一个升级在执行。',
     errorUpgradeUnavailable: '这个远端 Host 现在无法安全升级。',
@@ -218,6 +226,7 @@ const ERROR_KEYS = {
   REMOTE_INSTANCE_UNAVAILABLE: 'errorInstanceUnavailable', TUNNEL_FAILED: 'errorTunnel',
   REMOTE_VERSION_MISMATCH: 'errorVersionMismatch',
   REMOTE_DSH_ALIGN_FAILED: 'errorDshAlignFailed',
+  REMOTE_GUEST_ALIGN_FAILED: 'errorGuestAlignFailed',
   UPGRADE_BUSY: 'errorUpgradeBusy', UPGRADE_RUNTIME_UNAVAILABLE: 'errorUpgradeUnavailable',
   UPGRADE_REGISTRY_UNAVAILABLE: 'errorUpgradeRegistry', UPGRADE_INSTALL_FAILED: 'errorUpgradeFailed',
   UPGRADE_PLUGIN_FAILED: 'errorUpgradeFailed', UPGRADE_BACKUP_FAILED: 'errorUpgradeFailed',
@@ -254,7 +263,7 @@ const PHASES = new Set(['idle', 'connecting', 'resolving', 'verifying_host', 'au
   'reconnecting', 'syncing', 'cancelling', 'failed', 'offline', 'unknown']);
 const HOST_STATES = new Set(['idle', 'starting', 'running', 'stopping', 'offline', 'failed', 'unknown']);
 const PORT_STATES = new Set(['opening', 'active', 'closing', 'closed', 'failed', 'unknown']);
-const OPEN_PROGRESS_PHASES = new Set(['checking', 'installing', 'restarting', 'starting', 'opening']);
+const OPEN_PROGRESS_PHASES = new Set(['checking', 'installing', 'installing_guest', 'restarting', 'starting', 'opening']);
 
 function object(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
@@ -583,6 +592,8 @@ function normalizeOpenProgress(value) {
     fromVersion: version(raw.fromVersion, raw.previousVersion),
     toVersion: version(raw.toVersion, raw.targetVersion, raw.version),
     version: version(raw.version, raw.toVersion, raw.targetVersion),
+    guestVersion: version(raw.guestVersion, raw.targetGuestVersion),
+    targetGuestVersion: version(raw.targetGuestVersion, raw.guestVersion),
   };
 }
 
@@ -825,10 +836,11 @@ function createSshLauncher(React, deps = {}) {
   const openingButtonKey = (progress, active) => active && progress?.phase ? `openingButton_${progress.phase}` : active ? 'opening' : 'newTab';
   const openingProgressText = (progress, t) => {
     if (!progress) return '';
-    if (progress.phase === 'checking') return t('openingProgress_checking', progress.toVersion || '');
+    if (progress.phase === 'checking') return t('openingProgress_checking', progress.toVersion || '', progress.targetGuestVersion || '');
     if (progress.phase === 'installing') return t('openingProgress_installing', progress.fromVersion || '', progress.toVersion || '—');
-    if (progress.phase === 'restarting') return t('openingProgress_restarting', progress.toVersion || progress.version || '—');
-    if (progress.phase === 'starting') return t('openingProgress_starting', progress.version || progress.toVersion || '—');
+    if (progress.phase === 'installing_guest') return t('openingProgress_installing_guest', progress.fromVersion || '', progress.toVersion || '—');
+    if (progress.phase === 'restarting') return t('openingProgress_restarting', progress.toVersion || progress.version || '—', progress.guestVersion || progress.targetGuestVersion || '');
+    if (progress.phase === 'starting') return t('openingProgress_starting', progress.version || progress.toVersion || '—', progress.guestVersion || progress.targetGuestVersion || '');
     return t('openingProgress_opening');
   };
   // Optional integration callbacks may be supplied on the factory deps or per mount.

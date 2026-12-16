@@ -514,9 +514,64 @@ export function createLocalRuntimeService(options) {
       return { ...base, ...upgradeFields(record.profileId, record.dshVersion, record.id, { probe: ACTIVE_PHASES.has(record.phase) }) };
     });
   }
+  async function openWebAligned({ profileId, ownerId, confirmIndependentHost, signal, onProgress } = {}) {
+    if (disposed) fail('SERVICE_DISPOSED'); identifier(profileId, 'profile'); identifier(ownerId, 'owner');
+    if (profileId === profileContext.name) fail('CURRENT_PROFILE_USE_LOCAL');
+    if (signal?.aborted) fail('OPERATION_CANCELLED');
+    const report = typeof onProgress === 'function' ? onProgress : null;
+    const existing = [...records.values()].find((record) => record.profileId === profileId && ACTIVE_PHASES.has(record.phase));
+    if (existing && existing.kind !== 'web') fail('PROFILE_HOST_CONFLICT');
+    if (existing) {
+      if (existing.phase === 'stopping' || existing.startController?.signal.aborted) fail('RUNTIME_NOT_ACTIVE');
+      if (existing.ownerId !== ownerId) fail('PROFILE_HOST_CONFLICT');
+    }
+    if (!existing && confirmIndependentHost !== true) fail('INDEPENDENT_HOST_CONFIRMATION_REQUIRED');
+    if (!existing && [...records.values()].filter((record) => ACTIVE_PHASES.has(record.phase)).length >= MAX_ACTIVE_RUNTIMES) fail('RUNTIME_LIMIT_REACHED');
+    report?.({ phase: 'checking' });
+    const profile = await loadProfile(profileId);
+    if (!profile.web) fail('PROFILE_NOT_FOUND');
+    throwIfAborted(signal);
+    let observed = typeof existing?.dshVersion === 'string' ? existing.dshVersion : null;
+    if (!observed) { const probe = await probeVersion().catch(() => null); observed = typeof probe?.version === 'string' ? probe.version : null; }
+    const targetDsh = await currentVersion();
+    let result = { changed: false, changedDsh: false, changedGuest: false, dshVersion: targetDsh ?? observed, guestVersion: null };
+    if (typeof upgrades?.alignForOpen === 'function') {
+      try {
+        result = await upgrades.alignForOpen({ profileId, currentDshVersion: observed, localDshVersion: targetDsh, onProgress: report });
+      } catch (error) {
+        versionPromise = null;
+        throw safe(error, 'UPGRADE_INSTALL_FAILED');
+      }
+      versionPromise = null;
+    }
+    throwIfAborted(signal);
+    const dshVersion = result.dshVersion ?? targetDsh ?? observed, guestVersion = result.guestVersion ?? null;
+    let restartNeeded = result.changedDsh === true || result.changedGuest === true;
+    if (existing) {
+      const cards = await safeCards(), card = cards?.find((host) => host.hostKey === existing.id);
+      const runningGuest = typeof card?.guestVersion === 'string' ? card.guestVersion : null;
+      if (targetDsh && typeof existing.dshVersion === 'string' && existing.dshVersion && existing.dshVersion !== targetDsh) restartNeeded = true;
+      if (guestVersion && runningGuest && runningGuest !== guestVersion) restartNeeded = true;
+      if (!restartNeeded) {
+        report?.({ phase: 'opening', ...(dshVersion ? { version: dshVersion } : {}), ...(guestVersion ? { guestVersion } : {}) });
+        return waitForWeb(existing, signal);
+      }
+      report?.({ phase: 'restarting', ...(dshVersion ? { version: dshVersion, toVersion: dshVersion } : {}), ...(guestVersion ? { guestVersion } : {}) });
+      await stopRecord(existing);
+      throwIfAborted(signal);
+    }
+    report?.({ phase: 'starting', ...(dshVersion ? { version: dshVersion } : {}), ...(guestVersion ? { guestVersion } : {}) });
+    const opened = await start('web', profileId, ownerId, { confirmIndependentHost: true, signal });
+    report?.({ phase: 'opening', ...(dshVersion ? { version: dshVersion } : {}), ...(guestVersion ? { guestVersion } : {}) });
+    return opened;
+  }
   return {
     catalog,
-    openWeb({ profileId, ownerId, confirmIndependentHost, signal } = {}) { return start('web', profileId, ownerId, { confirmIndependentHost, signal }); },
+    openWeb(input = {}) {
+      const { profileId, ownerId, confirmIndependentHost, signal } = input;
+      if (typeof upgrades?.alignForOpen === 'function') return openWebAligned(input);
+      return start('web', profileId, ownerId, { confirmIndependentHost, signal });
+    },
     async attachWeb({ runtimeId, ownerId } = {}) {
       const record = runtimeById(runtimeId, ownerId, { active: true, kind: 'web' }); await refreshAdopted(record);
       if (typeof record.url !== 'string') fail('RUNTIME_NOT_ACTIVE');

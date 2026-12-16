@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
 import {
   ensureGuestDshVersion, interpreterFromCard, normalizeDshVersion, probeGuestDshVersion,
 } from '../../../packages/manager/src/host/guest-hosts.js';
+import { readLocalGuestPackage } from '../../../packages/manager/src/host/local-guest.js';
 import { serviceFixture } from './helpers.mjs';
 
 const NODE = '/home/u/.nvm/versions/node/v26.14.0/bin/node';
@@ -13,6 +17,8 @@ const LOCAL = '0.3.0-rc.2';
 const OLD = '0.3.0-rc.1';
 const OLD_INSTANCE = 'a'.repeat(32);
 const NEW_INSTANCE = 'b'.repeat(32);
+const GUEST = '0.5.84';
+const OLD_GUEST = '0.6.5';
 
 function card(overrides = {}) {
   const now = new Date().toISOString();
@@ -24,7 +30,7 @@ function card(overrides = {}) {
   };
 }
 
-function fakeGuestEnvironment({ initialCards = [], installedVersion = OLD } = {}) {
+function fakeGuestEnvironment({ initialCards = [], installedVersion = OLD, remoteGuestVersion = null } = {}) {
   const env = {
     cards: initialCards.map((item) => ({ ...item })),
     installedVersion,
@@ -32,6 +38,9 @@ function fakeGuestEnvironment({ initialCards = [], installedVersion = OLD } = {}
     installs: [],
     kills: [],
     spawns: [],
+    guestInstalls: [],
+    events: [],
+    remoteGuestVersion,
     statusProbes: 0,
     alive: new Set(initialCards.map((item) => item.pid)),
     nextPid: 6666,
@@ -52,6 +61,7 @@ function fakeGuestEnvironment({ initialCards = [], installedVersion = OLD } = {}
     }
     if (request.command === 'sh' && script.includes('@deepseek-ai/dsh@')) {
       env.installs.push(script);
+      env.events.push('install_dsh');
       const match = /@deepseek-ai\/dsh@(\S+)/u.exec(script);
       if (!match) return { code: 1, stdout: '', stderr: 'bad spec' };
       env.installedVersion = match[1].replaceAll("'", '');
@@ -59,6 +69,7 @@ function fakeGuestEnvironment({ initialCards = [], installedVersion = OLD } = {}
     }
     if (request.command === 'kill') {
       env.kills.push(request.args?.[1]);
+      env.events.push('kill');
       env.alive.delete(Number(request.args?.[1]));
       return { code: 0, stdout: '', stderr: '' };
     }
@@ -71,6 +82,7 @@ function fakeGuestEnvironment({ initialCards = [], installedVersion = OLD } = {}
     }
     if (request.command === 'sh' && (script.includes('setsid') || script.includes('nohup'))) {
       env.spawns.push(script);
+      env.events.push('spawn');
       const instanceId = env.nextInstance;
       const pid = env.nextPid;
       env.nextPid += 1;
@@ -80,9 +92,25 @@ function fakeGuestEnvironment({ initialCards = [], installedVersion = OLD } = {}
         instanceId, pid, startedAt: now, heartbeatAt: now,
         url: `http://127.0.0.1:3090/?token=token-${instanceId.slice(0, 1)}`,
         dshVersion: env.installedVersion,
+        guestVersion: env.remoteGuestVersion,
         argv: [NODE, DSH, '--profile', 'web', '--host', '127.0.0.1', '--port', '3090', '--no-open'],
       })];
       env.alive.add(pid);
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (request.command === 'sh' && script.includes('printf %s "$HOME"')) return { code: 0, stdout: '/home/u', stderr: '' };
+    if (request.command === 'mkdir') return { code: 0, stdout: '', stderr: '' };
+    if (request.command === 'sh' && script.includes('dsh-workspace-guest/package.json')) {
+      return { code: 0, stdout: env.remoteGuestVersion ? JSON.stringify({ name: 'dsh-workspace-guest', version: env.remoteGuestVersion }) : '', stderr: '' };
+    }
+    if (request.command === 'sh' && script.includes("'plugin'") && script.includes("'add'")) {
+      const matchSpec = /'(file:[^']+)'$/u.exec(script);
+      const spec = matchSpec ? matchSpec[1] : '';
+      env.guestInstalls.push(spec);
+      env.events.push('install_guest');
+      const match = /dsh-workspace-guest-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.tgz$/u.exec(spec);
+      if (!match) return { code: 1, stdout: '', stderr: '' };
+      env.remoteGuestVersion = match[1];
       return { code: 0, stdout: '', stderr: '' };
     }
     return { code: 0, stdout: '', stderr: '' };
@@ -90,8 +118,8 @@ function fakeGuestEnvironment({ initialCards = [], installedVersion = OLD } = {}
   return env;
 }
 
-async function connectedFixture(t, env, { localVersion = LOCAL } = {}) {
-  const fixture = await serviceFixture({ version: localVersion });
+async function connectedFixture(t, env, { localVersion = LOCAL, localGuest = null } = {}) {
+  const fixture = await serviceFixture({ version: localVersion, ...(localGuest ? { localGuest } : {}) });
   t.after(fixture.close);
   const record = await fixture.store.upsert({ hostAlias: 'p0-test', syncPolicy: { appearance: false } });
   await fixture.service.connect(record.id);
@@ -271,4 +299,77 @@ test('a running Host with a matching version is adopted without a restart and re
   assert.equal(env.installs.length, 0);
   assert.equal(env.kills.length, 0);
   assert.deepEqual(progress, [{ phase: 'checking', targetVersion: LOCAL }, { phase: 'opening', version: LOCAL }]);
+});
+
+function localGuestArchive(t) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'guest-align-test-'));
+  const archive = path.join(dir, `dsh-workspace-guest-${GUEST}.tgz`);
+  writeFileSync(archive, 'guest archive');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return { version: GUEST, archive, dir: null };
+}
+
+test('opening a remote Host aligns DSH first, then the Guest component, then restarts once', async (t) => {
+  const env = fakeGuestEnvironment({ initialCards: [card({ guestVersion: OLD_GUEST })], installedVersion: OLD, remoteGuestVersion: OLD_GUEST });
+  const guest = localGuestArchive(t);
+  const { fixture, record, runtime } = await connectedFixture(t, env, { localGuest: () => guest });
+  installForward(runtime);
+  const progress = [];
+  const opened = await fixture.service.webOpen(record.id, { profileId: 'web', onProgress: (value) => progress.push(value) });
+  assert.equal(opened.instanceId, NEW_INSTANCE);
+  assert.equal(env.installs.length, 1);
+  assert.equal(env.guestInstalls.length, 1);
+  assert.equal(env.guestInstalls[0], `file:/home/u/.dsh/workspace-shell/guest-packages/dsh-workspace-guest-${GUEST}.tgz`);
+  assert.equal(fixture.state.uploads.length, 1);
+  assert.equal(fixture.state.uploads[0].remote, `/home/u/.dsh/workspace-shell/guest-packages/dsh-workspace-guest-${GUEST}.tgz`);
+  assert.deepEqual(env.events, ['install_dsh', 'install_guest', 'kill', 'spawn']);
+  assert.equal(env.kills.length, 1);
+  assert.equal(env.spawns.length, 1);
+  assert.equal(env.cards[0].dshVersion, LOCAL);
+  assert.equal(env.cards[0].guestVersion, GUEST);
+  assert.deepEqual(progress, [
+    { phase: 'checking', targetVersion: LOCAL, targetGuestVersion: GUEST },
+    { phase: 'installing', fromVersion: OLD, toVersion: LOCAL },
+    { phase: 'installing_guest', fromVersion: OLD_GUEST, toVersion: GUEST },
+    { phase: 'restarting', fromVersion: OLD, toVersion: LOCAL, guestVersion: GUEST },
+    { phase: 'opening', version: LOCAL, guestVersion: GUEST },
+  ]);
+});
+
+test('a new remote Host with an old Guest aligns both packages before starting once', async (t) => {
+  const env = fakeGuestEnvironment({ installedVersion: OLD, remoteGuestVersion: OLD_GUEST });
+  const guest = localGuestArchive(t);
+  const { fixture, record, runtime } = await connectedFixture(t, env, { localGuest: () => guest });
+  installForward(runtime);
+  const progress = [];
+  const opened = await fixture.service.webOpen(record.id, { profileId: 'web', onProgress: (value) => progress.push(value) });
+  assert.equal(opened.instanceId, NEW_INSTANCE);
+  assert.deepEqual(env.events, ['install_dsh', 'install_guest', 'spawn']);
+  assert.equal(env.spawns.length, 1);
+  assert.deepEqual(progress.map((item) => item.phase), ['checking', 'installing', 'installing_guest', 'starting', 'opening']);
+  assert.equal(progress[3].version, LOCAL);
+  assert.equal(progress[3].guestVersion, GUEST);
+});
+
+test('with DSH already aligned only the old remote Guest is updated before restart', async (t) => {
+  const env = fakeGuestEnvironment({ initialCards: [card({ guestVersion: OLD_GUEST, dshVersion: LOCAL })], installedVersion: LOCAL, remoteGuestVersion: OLD_GUEST });
+  const guest = localGuestArchive(t);
+  const { fixture, record, runtime } = await connectedFixture(t, env, { localGuest: () => guest });
+  installForward(runtime);
+  const progress = [];
+  const opened = await fixture.service.webOpen(record.id, { profileId: 'web', onProgress: (value) => progress.push(value) });
+  assert.equal(opened.instanceId, NEW_INSTANCE);
+  assert.equal(env.installs.length, 0);
+  assert.equal(env.guestInstalls.length, 1);
+  assert.deepEqual(env.events, ['install_guest', 'kill', 'spawn']);
+  assert.deepEqual(progress.map((item) => item.phase), ['checking', 'installing_guest', 'restarting', 'opening']);
+  assert.equal(progress[0].targetVersion, LOCAL);
+  assert.equal(progress[0].targetGuestVersion, GUEST);
+});
+
+test('local guest package discovery reads the installed workspace guest version', () => {
+  const source = readLocalGuestPackage();
+  assert.equal(typeof source?.version, 'string');
+  assert.equal(typeof source?.dir, 'string');
+  assert.ok(source.version);
 });

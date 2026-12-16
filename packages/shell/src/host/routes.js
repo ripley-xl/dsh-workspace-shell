@@ -45,7 +45,7 @@ export function registerShellRoutes(ctx, service, { assetRoot = new URL('../../a
   };
   const handlers = {
     '/catalog': (input) => service.catalog(pick(input, 'ownerId')),
-    '/web/open': (input, signal) => service.openWeb({ profileId: input.profileId, ownerId: input.ownerId, confirmIndependentHost: input.confirmIndependentHost === true, signal }),
+    '/web/open': (input, signal, progress) => service.openWeb({ profileId: input.profileId, ownerId: input.ownerId, confirmIndependentHost: input.confirmIndependentHost === true, signal, onProgress: progress }),
     '/web/attach': (input) => service.attachWeb(pick(input, 'runtimeId', 'ownerId')),
     // A Host discovered through its card was not spawned by this Desktop; its
     // authenticated URL is resolved on demand instead of living in the catalog.
@@ -96,7 +96,7 @@ export function registerShellRoutes(ctx, service, { assetRoot = new URL('../../a
       add(path, ['POST'], async (request) => {
         try {
           const input = await body(request);
-          if (jobHandlers.has(path)) return json({ ok: true, job: { id: jobs.start('workspace-shell:' + path.slice(1), (signal) => handler(input, signal)) } }, 202);
+          if (jobHandlers.has(path)) return json({ ok: true, job: { id: jobs.start('workspace-shell:' + path.slice(1), (signal, progress) => handler(input, signal, progress)) } }, 202);
           return json({ ok: true, result: (await handler(input, request.signal)) ?? null });
         } catch (error) {
           const code = safeCode(error);

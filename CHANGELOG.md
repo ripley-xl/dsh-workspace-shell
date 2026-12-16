@@ -1,5 +1,11 @@
 # Changelog
 
+## dsh-workspace-shell 0.5.86 · dsh-workspace-guest 0.5.86 · @local/dsh-ssh-remote 0.5.86（2026-12-16）
+
+- **修复远端首次打开偶发 `DESKTOP_GUEST_LOAD_FAILED` 的时序问题。** 实测确认：anydev 的 SSH 通道在远端 Web Host 启动、本地端口转发刚建立后偶发断开（`channel closed (client)`），管理器随后自动重连并在约 1 秒内恢复同一本地端口，但 Electron `<webview>` 的首次加载已因 `ERR_CONNECTION_REFUSED (-102)` 失败，不会自行重试。
+- Desktop Guest 的首次加载现在只对瞬时传输错误（连接拒绝/重置/关闭/中止、超时、网络切换、空响应）自动重试最多 3 次，间隔 400 / 800 / 1600 ms；HTTP、证书、TLS、渲染进程崩溃等错误仍立即失败并保持固定错误码。取消或销毁会清除重试定时器。
+- 新增自动重试、重试耗尽仍失败、销毁取消重试的测试。排查中也在隔离 Electron 实例里用完整复制的 `web` profile 连续 5 次打开并停止本机 Web Host，均约 1 秒内完成，未复现 `停止 Host` 卡死。
+
 ## dsh-workspace-shell 0.5.85 · dsh-workspace-guest 0.5.85 · @local/dsh-ssh-remote 0.5.85（2026-12-16）
 
 - **打开远程或本机 Web 时自动对齐 Guest 组件。** 本机 Shell 更新后，打开远端页签或本机 Web Host 都会检查 `dsh-workspace-guest` 版本，把它更新到与本机 Shell 一致的版本；远端和本机 Web profile 只安装 Guest 组件，不安装完整的 `dsh-workspace-shell`。

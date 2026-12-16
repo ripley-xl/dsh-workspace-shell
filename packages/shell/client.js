@@ -733,6 +733,13 @@ const ERROR_CODES = {
   acquire: 'DESKTOP_GUEST_ACQUIRE_FAILED', externalUrl: 'DESKTOP_GUEST_EXTERNAL_URL_REJECTED', lease: 'DESKTOP_GUEST_LEASE_INVALID', load: 'DESKTOP_GUEST_LOAD_FAILED',
   open: 'DESKTOP_GUEST_OPEN_FAILED', release: 'DESKTOP_GUEST_RELEASE_FAILED', render: 'DESKTOP_GUEST_RENDER_GONE', url: 'DESKTOP_GUEST_INVALID_URL', workspace: 'DESKTOP_GUEST_INVALID_WORKSPACE',
 };
+// A remote Guest is reached through the manager's SSH port forward. When that
+// channel drops just as a tab starts loading, the forward is restored on the
+// same local port by auto-reconnect a moment later. Retry only transient
+// transport errors on the initial load; HTTP, certificate or TLS failures and
+// renderer crashes still fail closed with the fixed error code.
+const TRANSIENT_LOAD_ERRORS = new Set([-7, -21, -100, -101, -102, -103, -324]);
+const LOAD_RETRY_DELAYS = [400, 800, 1600];
 const CWD = { request: WORKSPACE_SHELL_CWD_REQUEST, response: WORKSPACE_SHELL_CWD_RESPONSE, version: WORKSPACE_SHELL_CWD_VERSION, timeout: WORKSPACE_SHELL_CWD_TIMEOUT };
 const validParentOrigin = (value) => typeof value === 'string' && WORKSPACE_SHELL_ORIGIN.test(value);
 const validCwd = (value) => typeof value === 'string' && value.length <= 4096 && !value.includes('\u0000') && value.trim() ? value : null;
@@ -761,6 +768,7 @@ function createDesktopGuest({
   const channelOrigin = guestOriginOf(url);
   const parentTarget = validParentOrigin(parentOrigin) ? parentOrigin : validParentOrigin(window?.location?.origin) ? window.location.origin : channelOrigin;
   let pendingCwd = null, closed = false, invalidated = false, visible = true, ready = false, loadStarted = false, loadAborted = false;
+  let loadAttempts = 0, loadRetryTimer = null;
   let webview = null, listeners = [], acquirePromise = null, startPromise = null, closePromise = null, knownLease = null, channelDetach = null, loadTarget = null, unsubscribeOpen = null;
 
   // Consumer callbacks cannot interrupt guest cleanup.
@@ -803,6 +811,10 @@ function createDesktopGuest({
     closePromise = Promise.resolve().then(async () => {
       // Unexpected cleanup failures must not skip the native lease release.
       settleCwd(null);
+      if (loadRetryTimer !== null) {
+        callSafely(() => timers.clearTimeout(loadRetryTimer));
+        loadRetryTimer = null;
+      }
       // Cleanup continues with the guest DOM and native lease.
       callSafely(channelDetach);
       channelDetach = null;
@@ -828,15 +840,42 @@ function createDesktopGuest({
   const dispose = () => shutdown();
   const onAbort = () => { void dispose(); };
 
-  const onDomReady = () => {
-    if (closed || invalidated || loadStarted || !webview) return;
-    const current = webview;
-    loadStarted = true;
+  const transientLoadFailure = (error) => {
+    const code = typeof error === 'number' ? error : error?.errorCode ?? error?.errno ?? error?.code;
+    return TRANSIENT_LOAD_ERRORS.has(Number(code));
+  };
+  const retryLoad = (error, current) => {
+    if (closed || invalidated || webview !== current || !transientLoadFailure(error)) return false;
+    // A failed navigation normally reports both did-fail-load and a rejected
+    // loadURL promise; only one retry timer may be scheduled for the attempt.
+    if (loadRetryTimer !== null) return true;
+    const delay = LOAD_RETRY_DELAYS[loadAttempts - 1];
+    if (delay === undefined) return false;
+    loadRetryTimer = timers.setTimeout(() => {
+      loadRetryTimer = null;
+      if (closed || invalidated || webview !== current) return;
+      startLoad(current);
+    }, delay);
+    return true;
+  };
+  const startLoad = (current) => {
+    loadAttempts += 1;
     let loading;
-    try { loading = current.loadURL(loadTarget ?? url); } catch (error) { if (!abortedLoad(error)) shutdown(ERROR_CODES.load); return; }
+    try { loading = current.loadURL(loadTarget ?? url); } catch (error) {
+      if (!abortedLoad(error) && !retryLoad(error, current)) shutdown(ERROR_CODES.load);
+      return;
+    }
     Promise.resolve(loading).then(() => {
       if (!closed && !invalidated && !loadAborted && webview === current) ready = true, callSafely(onReady);
-    }).catch((error) => { if (!abortedLoad(error) && !closed) shutdown(ERROR_CODES.load); });
+    }).catch((error) => {
+      if (abortedLoad(error) || closed) return;
+      if (!retryLoad(error, current)) shutdown(ERROR_CODES.load);
+    });
+  };
+  const onDomReady = () => {
+    if (closed || invalidated || loadStarted || !webview) return;
+    loadStarted = true;
+    startLoad(webview);
   };
   const onExternalRequest = (requestedUrl) => {
     if (closed || invalidated) return;
@@ -869,7 +908,10 @@ function createDesktopGuest({
       ['dom-ready', onDomReady], ['console-message', onConsoleMessage],
       ['did-fail-load', (event) => {
         if (event?.isMainFrame !== true) return;
-        if (event.errorCode !== -3) return shutdown(ERROR_CODES.load);
+        if (event.errorCode !== -3) {
+          if (!retryLoad(event.errorCode, webview)) shutdown(ERROR_CODES.load);
+          return;
+        }
         if (typeof event.validatedURL === 'string' && URL.canParse(event.validatedURL) && URL.canParse(url) && new URL(event.validatedURL).href === new URL(url).href) loadAborted = true;
       }],
       ['render-process-gone', () => shutdown(ERROR_CODES.render)], ['did-navigate', onNavigated], ['did-navigate-in-page', onNavigated],

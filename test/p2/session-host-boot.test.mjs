@@ -65,11 +65,14 @@ test('real plugin inventory exposes only nested SSH; its persisted switch preser
     await symlink(fileURLToPath(new URL('../../packages/manager', import.meta.url)), root + '/node_modules/@local/dsh-ssh-remote');
     await writeFile(root + '/package.json', JSON.stringify({ dsh: { profile: { bundles: ['dsh-workspace-shell'] } } }));
     await writeFile(root + '/cordis.json', '[]');
-    const profile = { home: root, dir: root, name: 'test', cwd: root, patchPath: root + '/profile.patch.yml',
-      installAnchor: '/opt/homebrew/lib/node_modules/@deepseek-ai/dsh/package.json', startedBundles: [], overlays: [{ insert: [
+    const testOverlays = [{ insert: [
         { id: 'sessions', name: '@deepseek-ai/dsh-session-persistence-jsonl', config: { root: root + '/sessions', compression: 'none' } },
         { id: 'plugin-manager', name: '@deepseek-ai/dsh-plugin-manager', config: {} },
-      ] }] };
+      ] }];
+    const overlayPath = root + '/test-overlay.yml';
+    await writeFile(overlayPath, JSON.stringify(testOverlays));
+    const profile = { home: root, dir: root, name: 'test', cwd: root, patchPath: root + '/profile.patch.yml', overlayPaths: [overlayPath],
+      installAnchor: '/opt/homebrew/lib/node_modules/@deepseek-ai/dsh/package.json', startedBundles: [], overlays: testOverlays };
     ctx = await boot('workspace-test', root + '/cordis.json', readProfilePatches('dsh', profile), (context) => {
       context.provide('profileContext', profile);
       context.provide('agents', { get: () => null });

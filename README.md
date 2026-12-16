@@ -40,6 +40,7 @@
 3. 点击连接。**不再安装或校验任何运行包**，只建立 SSH 通道。
 4. 在「新建工作区」里打开远端 Web Host：先对齐远端与本机 DSH 版本，再对齐远端 Guest 组件与本机 Shell 版本；已有宿主都一致时直接接管，否则两步完成后重启一次，没有就由对齐后的远端 `dsh` 启动。详情区会实时显示检查版本、对齐 DSH、对齐 Guest、重启 Host 或启动 Host 的进度。
 5. 打开本机 Web profile 时同样先对齐本机 DSH 版本，再对齐 Web profile 的 `dsh-workspace-guest` 到本机 Shell 版本；需要的 Web Host 会重启一次，本机 Web 页签的加载提示实时显示当前步骤。Desktop 内置 CLI 只跟随应用版本，不执行全局 npm 安装。
+6. 远端页签通过 SSH 端口转发首次加载时，若正好遇到通道重建或端口恢复带来的瞬时网络错误（如连接被拒绝），Desktop Guest 会在 400 / 800 / 1600 ms 后自动重试最多 3 次；HTTP、证书、TLS 等非瞬时错误仍立即显示 `DESKTOP_GUEST_LOAD_FAILED`，也可以手动点「重试」。
 5. 在「其他 Web Host」里对不是本管理器启动的宿主执行打开、重启、停止、同步并更新。
 
 ## 目录

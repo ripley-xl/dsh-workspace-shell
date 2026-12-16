@@ -692,6 +692,93 @@ test('main-frame failure closes before a late load resolution and never becomes 
   assert.equal(JSON.stringify(errors).includes('secret'), false);
 });
 
+test('transient connection refusal retries the initial load after the forwarded port returns', async () => {
+  const mock = harness();
+  const errors = [];
+  const timers = [];
+  let ready = 0;
+  mock.window.setTimeout = (fn, delay) => { timers.push({ fn, delay, cancelled: false }); return timers.length; };
+  mock.window.clearTimeout = (id) => { if (timers[id - 1]) timers[id - 1].cancelled = true; };
+  const first = deferred(), second = deferred();
+  let loads = 0;
+  const guest = createDesktopGuest(options(mock, {
+    onError: (error) => errors.push(error),
+    onReady: () => { ready += 1; },
+  }));
+  await guest.start();
+  const element = mock.elements[0];
+  element.loadImplementation = () => (++loads === 1 ? first.promise : second.promise);
+  element.emit('dom-ready');
+  const target = element.loadCalls[0];
+  element.emit('did-fail-load', { isMainFrame: true, errorCode: -102, errorDescription: 'ERR_CONNECTION_REFUSED', validatedURL: target });
+  first.reject(Object.assign(new Error('ERR_CONNECTION_REFUSED (-102)'), { errorCode: -102 }));
+  await flush();
+  assert.deepEqual(errors, []);
+  assert.equal(ready, 0);
+  assert.equal(element.loadCalls.length, 1);
+  assert.deepEqual(timers.map((timer) => timer.delay), [400]);
+  timers[0].fn();
+  await flush();
+  assert.deepEqual(element.loadCalls, [target, target]);
+  second.resolve();
+  await flush();
+  assert.equal(ready, 1);
+  assert.deepEqual(errors, []);
+  await guest.dispose();
+});
+
+test('transient load failures stop after three retries and still fail closed', async () => {
+  const mock = harness();
+  const errors = [];
+  const timers = [];
+  let ready = 0;
+  mock.window.setTimeout = (fn, delay) => { timers.push({ fn, delay, cancelled: false }); return timers.length; };
+  mock.window.clearTimeout = (id) => { if (timers[id - 1]) timers[id - 1].cancelled = true; };
+  const guest = createDesktopGuest(options(mock, { onError: (error) => errors.push(error), onReady: () => { ready += 1; } }));
+  await guest.start();
+  const element = mock.elements[0];
+  element.loadImplementation = () => Promise.reject(Object.assign(new Error('connection reset'), { errorCode: -101 }));
+  element.emit('dom-ready');
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (attempt > 0) timers[attempt - 1].fn();
+    await flush();
+    assert.equal(element.loadCalls.length, attempt + 1);
+    if (attempt < 3) assert.deepEqual(errors, []);
+  }
+  assert.deepEqual(timers.map((timer) => timer.delay), [400, 800, 1600]);
+  assert.deepEqual(errors, [{ code: 'DESKTOP_GUEST_LOAD_FAILED' }]);
+  assert.equal(ready, 0);
+  assert.deepEqual(mock.calls.release, ['lease-1']);
+});
+
+test('disposal cancels a pending transient-load retry without reloading or reporting an error', async () => {
+  const mock = harness();
+  const errors = [];
+  const timers = [];
+  let ready = 0;
+  mock.window.setTimeout = (fn, delay) => { timers.push({ fn, delay, cancelled: false }); return timers.length; };
+  mock.window.clearTimeout = (id) => { if (timers[id - 1]) timers[id - 1].cancelled = true; };
+  const loading = deferred();
+  const guest = createDesktopGuest(options(mock, { onError: (error) => errors.push(error), onReady: () => { ready += 1; } }));
+  await guest.start();
+  const element = mock.elements[0];
+  element.loadImplementation = () => loading.promise;
+  element.emit('dom-ready');
+  element.emit('did-fail-load', { isMainFrame: true, errorCode: -102 });
+  await flush();
+  assert.equal(timers.length, 1);
+  await guest.dispose();
+  assert.equal(timers[0].cancelled, true);
+  timers[0].fn();
+  await flush();
+  loading.reject(Object.assign(new Error('refused'), { errorCode: -102 }));
+  await flush();
+  assert.equal(element.loadCalls.length, 1);
+  assert.equal(ready, 0);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(mock.calls.release, ['lease-1']);
+});
+
 test('loadURL rejection and synchronous throw use the fixed load error code', async () => {
   for (const synchronous of [false, true]) {
     const mock = harness();

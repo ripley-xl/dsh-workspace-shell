@@ -1,5 +1,18 @@
 # Changelog
 
+## dsh-workspace-shell 0.5.89 · dsh-workspace-guest 0.5.89（2026-12-16）
+
+- **SSH Remote 并入 `dsh-workspace-shell`，不再有独立的 `@local/dsh-ssh-remote` 包。** Host 侧的 SSH 连接、端口转发、远端 Host 控制、Guest 对齐和 Desktop 自动同步协调器迁入 `packages/shell/src/host/ssh-remote/`；launcher、`Desktop 同步` 设置页与启动器快捷入口迁入 `packages/shell/src/ssh-client/`，由同一个 Shell Client bundle 加载。DSH 插件列表只显示 `dsh-workspace-shell`。
+- **安装与打包收敛为两个包。** `dsh-workspace-shell` 直接声明 `ssh2` 与 `dsh-workspace-guest` 依赖；打包只生成 Shell 与 Guest 两个 tgz，不再生成 manager tarball 或第二份 Client 构建产物。`/api/ssh-remote/*` 路由与界面行为保持不变。
+- **兼容旧 profile 与同步状态。** Shell 会忽略旧配置里残留的嵌套 `ssh-remote` 子插件；自动同步状态与插件列表过滤旧的 `@local/dsh-ssh-remote` 名称，基础设施锁定只保留 Desktop 侧 `dsh-workspace-shell` 与 Web 侧 `dsh-workspace-guest`。Guest 包继续保持独立，供远端 Web 单独安装。
+- **测试与构建同步更新。** 真实 Cordis 加载测试验证单 Shell bundle 同时拥有核心与 SSH 路由；UI 测试验证生成产物只有 `dsh-workspace-shell` 一个 Client 模块，并保留 launcher 与设置页注册。全量 1,195 项（1,192 通过、3 跳过、0 失败），Shell 与 Guest Client 构建校验通过。
+
+### 升级方式
+
+```sh
+~/.dsh/bin/pnpm11 add file:/path/to/dsh-workspace-shell-0.5.89.tgz
+```
+
 ## dsh-workspace-shell 0.5.88 · dsh-workspace-guest 0.5.88 · @local/dsh-ssh-remote 0.5.88（2026-12-16）
 
 - **正式发布 Desktop 到远端 Web 的自动同步。** 包含 Desktop 全局「设置 → Desktop 同步」页、全局不同步白名单、锁定基础设施、预置 Desktop 专属插件、严格镜像插件/配置/偏好、机器专属字段过滤与只读排除记录、API Key / 静态 Token 同步与托管删除、失败回滚、自动不兼容记录、离线待同步补齐，以及旧手动同步入口清理。

@@ -120,6 +120,15 @@ const sessions = deps.createSessionHostPlugin?.(React, deps.primitives, deps); r
     service.move = workspace.moveTab; ctx.provide('workspaceShell', Object.freeze(service)); const views = createFrameViews(React, {
       solveFrame, createPointerResize, css: shellCss, classes, ctx, document, window, workspace, workspaceSelection,
       getController: () => controller, chromeTabs, launcher: launcherModule, });
+    // The SSH launcher, its global settings section and the retry bridge live
+    // in this same Client plugin now. The extension is registered against the
+    // local workspace service, so no second Client module has to load it.
+    if (typeof deps.createSshComponentPlugin === 'function') {
+      const sshPlugin = safeFactory(deps.createSshComponentPlugin, React, {
+        ...deps, createSshLauncher: deps.createSshLauncher, workspaceShell: workspace, window, document,
+      });
+      if (sshPlugin) sshPlugin.apply(ctx);
+    }
     ctx.effect(() => {
       // DSH 0.3 mounts the Client plugins before the stock frame's first render,
       // so the class probe can legitimately find no frame yet. Retry for a while

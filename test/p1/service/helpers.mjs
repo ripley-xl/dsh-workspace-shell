@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 
-import { ConnectionStore } from '../../../packages/manager/src/host/store.js';
-import { SshRemoteService } from '../../../packages/manager/src/host/service.js';
+import { ConnectionStore } from '../../../packages/shell/src/host/ssh-remote/store.js';
+import { SshRemoteService } from '../../../packages/shell/src/host/ssh-remote/service.js';
 
 export function memoryStorage() {
   const tables = new Map();

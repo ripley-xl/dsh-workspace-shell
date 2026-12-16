@@ -20,6 +20,10 @@ test('registration mounts through the real Cordis loader with the actual JSONL p
       context.provide('agents', { get: (id) => id === 'live' ? {} : null });
       context.provide('subprocess', {});
       context.provide('tools', { register: () => () => {} });
+      context.provide('pluginManager', { async listBundles() { return []; } });
+      context.provide('settings', {});
+      context.provide('credentials', {});
+      context.provide('storageDomain', { async open() { return { table: () => new Map(), close() {} }; } });
       context.provide('sessionQuery', { readSurface: () => { throw new Error('Not used'); } });
       context.provide('connection', { fetch: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path); } } });
     }, 'file:///opt/homebrew/lib/node_modules/@deepseek-ai/dsh/');
@@ -36,7 +40,7 @@ test('registration mounts through the real Cordis loader with the actual JSONL p
   } finally { await ctx?.fiber.dispose(); await rm(root, { recursive: true, force: true }); }
 });
 
-test('real plugin inventory exposes only nested SSH; its persisted switch preserves core services', async (t) => {
+test('SSH manager is part of the single Shell bundle; disabling and re-enabling Shell owns all routes', async (t) => {
   // This boot uses the global CLI install as its anchor, and the bundle's
   // `engines.dsh` is the gate the real launcher applies: a machine whose global
   // CLI predates that range cannot load this bundle at all. The real 0.3.x
@@ -59,10 +63,9 @@ test('real plugin inventory exposes only nested SSH; its persisted switch preser
   const ownedRoutes = () => [...routes.keys()].filter((path) => /^\/api\/(?:workspace-shell|workspace-session-hosts|ssh-remote)\//u.test(path));
   try {
     await mkdir(root + '/sessions');
-    await mkdir(root + '/node_modules/@local', { recursive: true });
+    await mkdir(root + '/node_modules', { recursive: true });
     await symlink('/opt/homebrew/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai', root + '/node_modules/@deepseek-ai');
     await symlink(fileURLToPath(new URL('../../packages/shell', import.meta.url)), root + '/node_modules/dsh-workspace-shell');
-    await symlink(fileURLToPath(new URL('../../packages/manager', import.meta.url)), root + '/node_modules/@local/dsh-ssh-remote');
     await writeFile(root + '/package.json', JSON.stringify({ dsh: { profile: { bundles: ['dsh-workspace-shell'] } } }));
     await writeFile(root + '/cordis.json', '[]');
     const testOverlays = [{ insert: [
@@ -92,25 +95,14 @@ test('real plugin inventory exposes only nested SSH; its persisted switch preser
     const registry = ctx.workspaceSessionHosts, runtimes = ctx.workspaceLocalRuntimes;
     const coreRoute = routes.get('/api/workspace-shell/catalog');
     const rows = await ctx.pluginManager.listPlugins();
-    assert.equal(rows.some((row) => row.moduleName === 'dsh-workspace-shell'), false);
+    assert.equal(rows.some((row) => String(row.moduleName ?? '').includes('@local/dsh-ssh-remote')), false, 'no separate SSH manager plugin row');
     assert.equal(rows.some((row) => row.moduleName.includes('session-host')), false);
-    const ssh = rows.find((row) => row.moduleName === '@local/dsh-ssh-remote');
-    assert.equal(ssh.readOnlyReason, undefined);
-    assert.equal(ssh.patchId, 'ssh-remote');
-    assert.equal(ssh.enabled, true);
     assert.ok(routes.has('/api/ssh-remote/status'));
-    for (const enabled of [false, true, false]) {
-      const result = await ctx.pluginManager.setPluginEnabled(ssh.entryId, enabled);
-      assert.equal(result.application, 'applied', JSON.stringify(result));
-      assert.equal(routes.has('/api/ssh-remote/status'), enabled);
-      assert.equal(ctx.workspaceSessionHosts, registry);
-      assert.equal(ctx.workspaceLocalRuntimes, runtimes);
-      assert.equal(routes.get('/api/workspace-shell/catalog'), coreRoute);
-      assert.equal((await ctx.pluginManager.listPlugins()).find((row) => row.entryId === ssh.entryId).enabled, enabled);
-    }
-    // The storage domain may be supplied by the boot layer rather than this
-    // test's provision; what matters is that disabling the manager removed its
-    // routes and enabling it brought them back (asserted in the loop above).
+    assert.ok(routes.has('/api/workspace-shell/catalog'));
+    assert.equal(ctx.workspaceSessionHosts, registry);
+    assert.equal(ctx.workspaceLocalRuntimes, runtimes);
+    assert.equal(routes.get('/api/workspace-shell/catalog'), coreRoute);
+    // The storage domain is opened by the SSH manager inside the Shell.
     assert.ok(opens >= 0); assert.ok(closes >= 0);
     assert.equal((await ctx.pluginManager.setBundleEnabled('dsh-workspace-shell', false)).application, 'applied');
     // DSH 0.2.2's plugin-manager registers its own /api/plugin-manager route through the same
@@ -121,15 +113,13 @@ test('real plugin inventory exposes only nested SSH; its persisted switch preser
     assert.equal((await ctx.pluginManager.setBundleEnabled('dsh-workspace-shell', true)).application, 'applied');
     assert.ok(ctx.get('workspaceSessionHosts'));
     assert.notEqual(ctx.workspaceSessionHosts, registry);
-    assert.equal(routes.has('/api/ssh-remote/status'), false, 'persisted SSH disable survives a fresh bundle activation');
+    assert.ok(routes.has('/api/ssh-remote/status'), 'SSH routes return with the single Shell bundle');
     assert.equal(opens, 2);
-    assert.equal((await ctx.pluginManager.setPluginEnabled(ssh.entryId, true)).application, 'applied');
-    assert.ok(routes.has('/api/ssh-remote/status'));
     const renewedRegistry = ctx.workspaceSessionHosts;
     const shellEntry = [...ctx.loader.entries()].find((entry) => entry.options.id === 'workspace-shell');
     await shellEntry.fiber.update({}, true);
     await ctx.loader.await();
-    assert.ok(routes.has('/api/ssh-remote/status'), 'legacy empty core config defaults to the SSH child');
+    assert.ok(routes.has('/api/ssh-remote/status'), 'updating Shell preserves its internal SSH manager');
     assert.equal(ctx.workspaceSessionHosts, renewedRegistry);
     await ctx.fiber.dispose(); ctx = null;
     assert.deepEqual(ownedRoutes(), [], 'unloading the complete bundle releases its routes');

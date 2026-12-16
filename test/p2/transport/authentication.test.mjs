@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { connectResolvedSsh } from '../../../packages/manager/src/host/ssh/connection.js';
+import { connectResolvedSsh } from '../../../packages/shell/src/host/ssh-remote/ssh/connection.js';
 import { baseConfig, FakeClient, wireKey } from '../../p0/transport/helpers.mjs';
 
 const encryptedKeyError = () => new Error('Encrypted private OpenSSH key detected, but no passphrase given');

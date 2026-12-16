@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { SshRemoteService } from '../../../packages/manager/src/host/service.js';
-import { ConnectionStore } from '../../../packages/manager/src/host/store.js';
+import { SshRemoteService } from '../../../packages/shell/src/host/ssh-remote/service.js';
+import { ConnectionStore } from '../../../packages/shell/src/host/ssh-remote/store.js';
 import { guestChannel, memoryStorage } from '../../p1/service/helpers.mjs';
 
 function harness({ autoConnectOnStart = true, connectResolves = true } = {}) {

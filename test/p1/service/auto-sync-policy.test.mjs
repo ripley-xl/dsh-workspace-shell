@@ -5,11 +5,14 @@ import {
   defaultWhitelist, normalizeWhitelist, pluginGroup, planPluginMirror, planPatchMirror,
   planPreferenceMirror, planCredentialMirror, buildTargetProjection, preferenceOwner, patchExclusion,
   collectCredentialOwners,
-} from '../../../packages/manager/src/host/auto-sync/policy.js';
+  LOCKED_DESKTOP, LEGACY_SSH_MANAGER,
+} from '../../../packages/shell/src/host/ssh-remote/auto-sync/policy.js';
 
 test('infrastructure is locked and known Desktop-only plugins are editable presets', () => {
   assert.equal(pluginGroup('dsh-workspace-shell'), 'locked-desktop');
-  assert.equal(pluginGroup('@local/dsh-ssh-remote'), 'locked-desktop');
+  assert.deepEqual(LOCKED_DESKTOP, ['dsh-workspace-shell']);
+  assert.equal(LEGACY_SSH_MANAGER, '@local/dsh-ssh-remote');
+  assert.equal(pluginGroup('@local/dsh-ssh-remote'), 'third-party');
   assert.equal(pluginGroup('dsh-workspace-guest'), 'locked-target');
   assert.equal(pluginGroup('@deepseek-ai/dsh-context'), 'official');
   assert.equal(pluginGroup('dsh-ide-git'), 'third-party');

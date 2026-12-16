@@ -2,7 +2,7 @@
 // here, its dictionaries in launcher/messages.js, its payload normalization in
 // launcher/normalize.js and its presentation primitives in
 // launcher/components.js. The client bundle concatenates all four in that
-// order (scripts/build-manager-client.mjs).
+// order (scripts/build-shell-client.mjs) inside the single Shell Client bundle.
 //
 // createSshLauncher(React, deps) returns { SshLauncher, css }.
 // deps.api(path, input, signal) is the only way this module reaches the network:

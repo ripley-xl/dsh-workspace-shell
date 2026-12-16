@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 
-const connectionUrl = new URL('../../../packages/manager/src/host/ssh/connection.js', import.meta.url).href;
+const connectionUrl = new URL('../../../packages/shell/src/host/ssh-remote/ssh/connection.js', import.meta.url).href;
 const helpersUrl = new URL('./helpers.mjs', import.meta.url).href;
 
 for (const mode of ['fresh', 'stale-esm', 'stale-barrel']) {

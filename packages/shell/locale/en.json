@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Workspace Shell",
-    "description": "Redraws the application frame while preserving existing DSH Slots and services."
+    "title": "Workspace Shell & SSH Remote",
+    "description": "Redraws the application frame while preserving existing DSH Slots and services. Includes SSH connections, remote tabs, port forwards and Desktop sync."
   }
 }

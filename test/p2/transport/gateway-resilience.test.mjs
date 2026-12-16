@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import test from 'node:test';
-import { LoopbackGateway } from '../../../packages/manager/src/host/ssh/gateway.js';
+import { LoopbackGateway } from '../../../packages/shell/src/host/ssh-remote/ssh/gateway.js';
 
 async function delayedEchoServer() {
   const server = net.createServer((socket) => {

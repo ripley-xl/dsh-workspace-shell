@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import test from 'node:test';
 
-import { connectResolvedSsh } from '../../../packages/manager/src/host/ssh/connection.js';
-import { SshRemoteError } from '../../../packages/manager/src/host/ssh/errors.js';
+import { connectResolvedSsh } from '../../../packages/shell/src/host/ssh-remote/ssh/connection.js';
+import { SshRemoteError } from '../../../packages/shell/src/host/ssh-remote/ssh/errors.js';
 import { baseConfig, FakeClient, wireKey } from './helpers.mjs';
 
 function verifiedClient(events = [], key = wireKey()) {

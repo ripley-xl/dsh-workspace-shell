@@ -7,7 +7,7 @@ import {
   execJson,
   execRemote,
   shellQuote,
-} from '../../../packages/manager/src/host/ssh/exec.js';
+} from '../../../packages/shell/src/host/ssh-remote/ssh/exec.js';
 
 function execFixture(onReady) {
   const input = [];

@@ -8,7 +8,7 @@ import { createWorkspaceClient } from '../../../packages/shell/src/workspace-cli
 import { createWebTiming } from '../../../packages/shell/src/web-timing.js';
 import { createTabOrderMemory } from '../../../packages/shell/src/tab-order.js';
 import { TAB_APPEARANCE_COLORS, createTabAppearanceMemory } from '../../../packages/shell/src/tab-appearance.js';
-import { createSshRequest } from '../../../packages/manager/src/client/workspace-extension.js';
+import { createSshRequest } from '../../../packages/shell/src/ssh-client/workspace-extension.js';
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const deferred = () => { let resolve; let reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };

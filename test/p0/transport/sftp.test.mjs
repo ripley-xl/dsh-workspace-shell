@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Writable } from 'node:stream';
 import test from 'node:test';
 
-import { uploadFile } from '../../../packages/manager/src/host/ssh/sftp.js';
+import { uploadFile } from '../../../packages/shell/src/host/ssh-remote/ssh/sftp.js';
 
 async function directoryFixture(t) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-sftp-'));

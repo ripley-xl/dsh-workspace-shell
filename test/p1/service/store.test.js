@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { ConnectionStore, validateConnectionRecord } from '../../../packages/manager/src/host/store.js';
+import { ConnectionStore, validateConnectionRecord } from '../../../packages/shell/src/host/ssh-remote/store.js';
 import { memoryStorage } from './helpers.mjs';
 
 test('connection store persists only declared non-secret fields', async () => {

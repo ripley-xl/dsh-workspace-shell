@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { AutoSyncStore } from './store.js';
 import { readDesktopState, digest } from './desktop-state.js';
 import {
-  LOCKED_DESKTOP, LOCKED_TARGET, PRESET_DESKTOP_ONLY, normalizeWhitelist, pluginGroup,
+  LOCKED_DESKTOP, LOCKED_TARGET, LEGACY_SSH_MANAGER, PRESET_DESKTOP_ONLY, normalizeWhitelist, pluginGroup,
   buildTargetProjection, defaultWhitelist, collectCredentialOwners,
 } from './policy.js';
 import { readRemoteTargetState, applyRemoteProjection, restartArgvFromCard } from './remote-ops.js';
@@ -110,7 +110,8 @@ export function createAutoSyncCoordinator(options = {}) {
       patchText: state.patchText, preferences: state.preferences,
       knownRefs: Object.keys(state.credentials ?? {}),
     });
-    const known = [...new Set([...Object.keys(state.dependencies), ...(targetState.knownPlugins ?? []), ...(existing.knownPlugins ?? [])])].sort();
+    const known = [...new Set([...Object.keys(state.dependencies), ...(targetState.knownPlugins ?? []), ...(existing.knownPlugins ?? [])])]
+      .filter((name) => name !== LEGACY_SSH_MANAGER).sort();
     const rejections = (existing.rejectedConfig ?? []).filter((item) => {
       const entry = parseEntriesSafe(state.patchText).find((row) => row.id === item.id);
       return entry && digest(entry.block) === item.hash;
@@ -305,7 +306,7 @@ export function createAutoSyncCoordinator(options = {}) {
     const snapshot = await storeInstance.load().then(() => storeInstance.snapshot());
     const state = await readDesktopStateNow().catch(() => ({ dependencies: {}, knownPlugins: [], preferences: [], credentials: {} }));
     const names = new Set([...Object.keys(state.dependencies ?? {}), ...snapshot.whitelist]);
-    for (const target of Object.values(snapshot.targets)) for (const name of target.knownPlugins ?? []) names.add(name);
+    for (const target of Object.values(snapshot.targets)) for (const name of target.knownPlugins ?? []) if (name !== LEGACY_SSH_MANAGER) names.add(name);
     for (const name of [...LOCKED_DESKTOP, ...LOCKED_TARGET]) names.add(name);
     const plugins = [...names].sort().map((name) => {
       const group = pluginGroup(name);

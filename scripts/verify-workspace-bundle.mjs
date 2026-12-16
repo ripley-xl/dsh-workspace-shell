@@ -10,10 +10,9 @@ const home = await mkdtemp('/tmp/wsh-package-');
 try {
   const expected = {
     shell: ['index.js', 'client.js'],
-    manager: ['client.js'],
     guest: ['index.js', 'client.js', 'session-host/index.js', 'session-host/controller.js', 'src/host/session-hosts.js'],
   };
-  for (const name of ['shell', 'manager', 'guest']) {
+  for (const name of ['shell', 'guest']) {
     const manifest = JSON.parse(await readFile(join(release, name, 'package.json'), 'utf8'));
     const filename = manifest.name.replace('@', '').replace('/', '-') + '-' + manifest.version + '.tgz';
     const directory = join(home, name);
@@ -24,9 +23,8 @@ try {
     }
   }
   const profile = join(home, 'profile');
-  await mkdir(join(profile, 'node_modules/@local'), { recursive: true });
+  await mkdir(join(profile, 'node_modules'), { recursive: true });
   await symlink(join(home, 'shell'), join(profile, 'node_modules/dsh-workspace-shell'));
-  await symlink(join(home, 'manager'), join(profile, 'node_modules/@local/dsh-ssh-remote'));
   await symlink(join(home, 'guest'), join(profile, 'node_modules/dsh-workspace-guest'));
   await writeFile(join(profile, 'package.json'), JSON.stringify({ dsh: { profile: { bundles: ['dsh-workspace-shell'] } } }));
   const loaded = loadProfileDirectory('workspace-test', profile, '/opt/homebrew/lib/node_modules/@deepseek-ai/dsh/package.json');
@@ -35,9 +33,8 @@ try {
   assert.deepEqual(entries.map((entry) => entry.id), ['workspace-shell']);
   assert.equal(entries.some((entry) => entry.disabled), false);
   assert.equal(entries[0].group, true);
-  assert.deepEqual(entries[0].config.map((entry) => entry.id), ['ssh-remote']);
-  assert.equal(entries[0].config[0].disabled, undefined);
-  console.log('Release tar contents, mandatory core and default-enabled nested SSH verified');
+  assert.equal(Array.isArray(entries[0].config) ? entries[0].config.some((entry) => entry.name === '@local/dsh-ssh-remote') : false, false);
+  console.log('Release tar contents and single Shell bundle verified');
 } finally {
   await rm(home, { recursive: true, force: true });
 }

@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 
-import { apply as applyManager } from '../../../packages/manager/src/host/index.js';
+import { apply as applyManager } from '../../../packages/shell/src/host/ssh-remote/index.js';
 import { registerShellRoutes } from '../../../packages/shell/src/host/routes.js';
 import { apply as applySessionHost } from '../../../packages/guest/session-host/index.js';
 

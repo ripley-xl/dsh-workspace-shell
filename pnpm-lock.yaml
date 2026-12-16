@@ -38,12 +38,6 @@ importers:
 
   packages/guest: {}
 
-  packages/manager:
-    dependencies:
-      ssh2:
-        specifier: ^1.17.0
-        version: 1.17.0
-
   packages/shell:
     dependencies:
       '@deepseek-ai/cordis':
@@ -55,12 +49,12 @@ importers:
       '@deepseek-ai/dsh-tools':
         specifier: 0.3.0-rc.1
         version: 0.3.0-rc.1(b225dbe2830b5556a4b78b27829ed859)
-      '@local/dsh-ssh-remote':
-        specifier: file:../manager
-        version: link:../manager
       dsh-workspace-guest:
         specifier: file:../guest
         version: link:../guest
+      ssh2:
+        specifier: ^1.17.0
+        version: 1.17.0
 
   packages/tianshu-profile:
     dependencies:

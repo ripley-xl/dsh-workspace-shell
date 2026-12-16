@@ -3,7 +3,7 @@ import { EventEmitter, once } from 'node:events';
 import net from 'node:net';
 import test from 'node:test';
 
-import { LoopbackGateway } from '../../../packages/manager/src/host/ssh/gateway.js';
+import { LoopbackGateway } from '../../../packages/shell/src/host/ssh-remote/ssh/gateway.js';
 
 async function listen(server) {
   server.listen(0, '127.0.0.1');

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createShellPlugin } from "../../../packages/shell/src/entry.js";
 
-function mountEntry(dicts, { fail = false, embedded = false, fragmentEmbedded = false, trackLocale = true, notifications = false, guestBridge = false } = {}) {
+function mountEntry(dicts, { fail = false, embedded = false, fragmentEmbedded = false, trackLocale = true, notifications = false, guestBridge = false, ssh = false } = {}) {
   const effects = []; const calls = []; const injections = [];
   const context = {};
   const ctx = {
@@ -28,8 +28,20 @@ function mountEntry(dicts, { fail = false, embedded = false, fragmentEmbedded = 
     createWorkspaceClient(input) {
       calls.push("workspace");
       context.onGuestNotification = input.onGuestNotification;
-      return { tabs: {}, dispose() { calls.push("workspace disposed"); } };
+      return { tabs: {}, registerSshExtension() { calls.push("ssh extension registered"); return () => calls.push("ssh extension removed"); }, dispose() { calls.push("workspace disposed"); } };
     },
+    ...(ssh ? {
+      createSshLauncher() { calls.push("ssh launcher factory"); return {}; },
+      createSshComponentPlugin(React, sshDeps) {
+        calls.push("ssh plugin created");
+        assert.equal(typeof sshDeps.createSshLauncher, "function");
+        assert.equal(typeof sshDeps.workspaceShell?.registerSshExtension, "function");
+        return { inject: ["workspaceShell", "slots"], apply(sshCtx) {
+          calls.push("ssh plugin applied");
+          sshCtx.effect(() => () => calls.push("ssh plugin disposed"), "ssh workspace component");
+        } };
+      },
+    } : {}),
     ...(guestBridge ? {
       createGuestNotificationBridge(input) {
         calls.push("guest bridge");
@@ -180,4 +192,17 @@ test('core session navigation still activates in embedded views without a nested
   });
   plugin.apply({});
   assert.deepEqual(calls, ['sessions']);
+});
+
+test('the single Shell Client mounts the built-in SSH launcher and settings page only outside embedded Guests', async () => {
+  const dicts = new Map();
+  const entry = mountEntry(dicts, { ssh: true });
+  entry.apply();
+  assert.ok(entry.calls.includes('ssh plugin created'));
+  assert.ok(entry.calls.includes('ssh plugin applied'));
+  await entry.dispose();
+  assert.ok(entry.calls.includes('ssh plugin disposed'));
+  const embedded = mountEntry(new Map(), { ssh: true, embedded: true });
+  embedded.apply();
+  assert.equal(embedded.calls.includes('ssh plugin created'), false, 'embedded Guest views never register the Desktop SSH panel');
 });

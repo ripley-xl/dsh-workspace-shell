@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { apply, inject } from '../../../packages/manager/src/host/index.js';
+import { apply, inject } from '../../../packages/shell/src/host/ssh-remote/index.js';
 import { memoryStorage } from '../../p1/service/helpers.mjs';
 
 async function routesFixture(t) {

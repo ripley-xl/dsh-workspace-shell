@@ -4,10 +4,10 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { AutoSyncStore } from '../../../packages/manager/src/host/auto-sync/store.js';
-import { createAutoSyncCoordinator } from '../../../packages/manager/src/host/auto-sync/coordinator.js';
-import { digest } from '../../../packages/manager/src/host/auto-sync/desktop-state.js';
-import { defaultWhitelist } from '../../../packages/manager/src/host/auto-sync/policy.js';
+import { AutoSyncStore } from '../../../packages/shell/src/host/ssh-remote/auto-sync/store.js';
+import { createAutoSyncCoordinator } from '../../../packages/shell/src/host/ssh-remote/auto-sync/coordinator.js';
+import { digest } from '../../../packages/shell/src/host/ssh-remote/auto-sync/desktop-state.js';
+import { defaultWhitelist } from '../../../packages/shell/src/host/ssh-remote/auto-sync/policy.js';
 
 function desktop(overrides = {}) {
   const dependencies = overrides.dependencies ?? { 'dsh-ok': '1.0.0' };
@@ -260,4 +260,21 @@ test('machine-specific and rejected config exclusions are stored as safe read-on
   assert.ok(ui.targets[0].autoExcluded.length >= 1);
   assert.equal('attention' in ui.targets[0], true);
   assert.equal(ui.targets[0].attention.length, 0);
+});
+
+test('legacy standalone SSH manager name from old sync state is hidden and not carried forward', async (t) => {
+  const f = await fixture(t);
+  await f.store.load();
+  await f.store.setTarget('host-1:web', {
+    hostId: 'host-1', hostName: 'anydev', profileId: 'web', status: 'synced', fingerprint: null,
+    knownPlugins: ['@local/dsh-ssh-remote', 'dsh-ok'],
+  });
+  await f.coordinator.tick(true);
+  const stored = f.store.snapshot().targets['host-1:web'];
+  assert.equal(stored.knownPlugins.includes('@local/dsh-ssh-remote'), false);
+  assert.ok(stored.knownPlugins.includes('dsh-ok'));
+  const ui = await f.coordinator.stateForUi();
+  assert.equal(ui.plugins.some((plugin) => plugin.name === '@local/dsh-ssh-remote'), false);
+  assert.equal(ui.locked.includes('@local/dsh-ssh-remote'), false);
+  assert.deepEqual(ui.plugins.find((plugin) => plugin.name === 'dsh-workspace-shell')?.platformOnly, 'desktop');
 });

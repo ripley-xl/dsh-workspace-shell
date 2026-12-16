@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { authenticationCallbacks, InteractionBroker, interactiveHostKeyVerifier } from '../../../packages/manager/src/host/interactions.js';
+import { authenticationCallbacks, InteractionBroker, interactiveHostKeyVerifier } from '../../../packages/shell/src/host/ssh-remote/interactions.js';
 
 test('interaction broker exposes only public prompts and returns secrets to the waiting callback', async () => {
   const broker = new InteractionBroker();

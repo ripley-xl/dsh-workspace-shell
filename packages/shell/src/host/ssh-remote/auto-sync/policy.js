@@ -4,7 +4,10 @@
 
 import { parsePatchEntries } from '../remote-config.js';
 
-export const LOCKED_DESKTOP = Object.freeze(['dsh-workspace-shell', '@local/dsh-ssh-remote']);
+export const LOCKED_DESKTOP = Object.freeze(['dsh-workspace-shell']);
+// Former standalone package name kept only to filter old clients/state; it is
+// an internal part of dsh-workspace-shell now.
+export const LEGACY_SSH_MANAGER = '@local/dsh-ssh-remote';
 export const LOCKED_TARGET = Object.freeze(['dsh-workspace-guest']);
 export const PRESET_DESKTOP_ONLY = Object.freeze(['dsh-codex-cua', 'dsh-pet', '@xmanrui/dsh-im']);
 const LOCKED_DESKTOP_SET = new Set(LOCKED_DESKTOP);

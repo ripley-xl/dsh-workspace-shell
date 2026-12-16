@@ -1,23 +1,26 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
-import vm from 'node:vm';
 import { React, mount, flushEffects, deferred, click } from './react-harness.mjs';
-import { createSshLauncher } from '../../../packages/manager/src/client/ssh-launcher.js';
-import { createSshWorkspaceExtension, createSshRequest, createSshComponentPlugin } from '../../../packages/manager/src/client/workspace-extension.js';
+import { createSshLauncher } from '../../../packages/shell/src/ssh-client/ssh-launcher.js';
+import { createSshWorkspaceExtension, createSshRequest, createSshComponentPlugin } from '../../../packages/shell/src/ssh-client/workspace-extension.js';
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
-test('workspace bundle includes SSH by default and SSH is not a separate bundle', async () => {
+test('SSH launcher and Desktop sync UI live inside the single Shell bundle; Guest remains independent', async () => {
   const read = (name) => readFile(new URL('../../../packages/' + name, import.meta.url), 'utf8');
   const shell = JSON.parse(await read('shell/package.json'));
-  const manager = JSON.parse(await read('manager/package.json'));
+  const guest = JSON.parse(await read('guest/package.json'));
   const patch = await read('shell/cordis.patch.yml');
-  assert.ok(shell.dependencies['@local/dsh-ssh-remote']);
-  assert.deepEqual([...patch.matchAll(/id: ([\w-]+)/g)].map((match) => match[1]), ['workspace-shell', 'ssh-remote']);
+  assert.equal(shell.dependencies['@local/dsh-ssh-remote'], undefined);
+  assert.equal(shell.dependencies['dsh-workspace-guest'], 'file:../guest');
+  assert.equal(shell.dependencies.ssh2, '^1.17.0');
+  assert.deepEqual([...patch.matchAll(/id: ([\w-]+)/g)].map((match) => match[1]), ['workspace-shell']);
   assert.match(patch, /group:\s*true/);
   assert.doesNotMatch(patch, /disabled:\s*true/);
-  assert.equal(manager.dsh.bundle, undefined);
-  assert.deepEqual(manager.dsh.client.inject, ['dsh-workspace-shell']);
+  assert.doesNotMatch(patch, /@local\/dsh-ssh-remote/u);
+  assert.equal(shell.name, 'dsh-workspace-shell');
+  assert.equal(guest.name, 'dsh-workspace-guest');
+  await assert.rejects(read('manager/package.json'), { code: 'ENOENT' });
 });
 function fixture(t, handler = () => ({ ok: true, connections: [] })) {
   const calls = [], inputs = [{ value: '' }];
@@ -68,11 +71,12 @@ test('component registers with the workspace shell and contributes a settings sl
   const settled = f.polls();
   await new Promise((resolve) => setTimeout(resolve, 60));
   assert.equal(f.polls(), settled, 'dispose stops polling');
-  const source = await readFile(new URL('../../../packages/manager/client.js', import.meta.url), 'utf8');
+  const source = await readFile(new URL('../../../packages/shell/client.js', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /sidebar\.panellist|sidebar\.footer|ManagerPage|EnvironmentView|selectPanel/);
-  let definition;
-  vm.runInNewContext(source, { URLSearchParams, window: { __ModuleLoader__: { load(value) { definition = value; } } }, document: {} });
-  assert.deepEqual(Array.from(definition.factory(() => React).inject), ['workspaceShell', 'slots']);
+  assert.match(source, /id:'dsh-workspace-shell'/u);
+  assert.doesNotMatch(source, /id:'@local\/dsh-ssh-remote'/u);
+  assert.match(source, /desktop-sync/u, 'generated Shell bundle carries the Desktop sync settings section');
+  assert.match(source, /createSshComponentPlugin/u, 'generated Shell bundle carries the SSH launcher registration');
 });
 test('component registers the global Desktop sync settings section and launcher open bridge', async (t) => {
   const f = fixture(t);
@@ -101,12 +105,9 @@ for (const location of [{ search: '?workspaceShellEmbedded=1' }, { search: '', h
     const plugin = createSshComponentPlugin(React, f.deps);
     assert.deepEqual(plugin.inject, []);
     plugin.apply({ effect() { assert.fail('must not mount'); } });
-    const source = await readFile(new URL('../../../packages/manager/client.js', import.meta.url), 'utf8');
-    let definition;
-    vm.runInNewContext(source, { URLSearchParams, window: { location, __ModuleLoader__: { load(value) { definition = value; } } }, document: {} });
-    const built = definition.factory(() => React);
-    assert.deepEqual(Array.from(built.inject), []);
-    built.apply({ effect() { assert.fail('must not mount'); } });
+    const source = await readFile(new URL('../../../packages/shell/client.js', import.meta.url), 'utf8');
+    assert.match(source, /id:'dsh-workspace-shell'/u);
+    assert.doesNotMatch(source, /id:'@local\/dsh-ssh-remote'/u);
   });
 }
 test('component status events update sanitized snapshots and dispose drops late responses', async (t) => {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createJobStore } from '../../../packages/manager/src/host/jobs.js';
+import { createJobStore } from '../../../packages/shell/src/host/ssh-remote/jobs.js';
 import { createJobStore as createGuestJobStore } from '../../../packages/guest/src/host/jobs.js';
 
 test('running jobs expose progress and settled jobs carry only their outcome', async () => {

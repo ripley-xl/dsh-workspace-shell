@@ -8,7 +8,7 @@ import {
   publicError,
   safeDetails,
   safeMessage,
-} from '../../../packages/manager/src/host/diagnostics.js';
+} from '../../../packages/shell/src/host/ssh-remote/diagnostics.js';
 
 const secrets = [
   'auth-secret',

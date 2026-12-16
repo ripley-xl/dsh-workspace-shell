@@ -60,7 +60,7 @@ Desktop profile 中由用户维护的状态：
 
 | 对象 | 规则 |
 | --- | --- |
-| `dsh-workspace-shell`、`@local/dsh-ssh-remote` | Shell 基础设施，锁定仅 Desktop；不参与镜像，不在白名单中提供勾选框 |
+| `dsh-workspace-shell` | Shell 基础设施，锁定仅 Desktop；不参与镜像，不在白名单中提供勾选框 |
 | `dsh-workspace-guest` | Shell 基础设施，锁定仅 Web；由打开/连接时自动对齐管理，不参与镜像 |
 | 未列入白名单的第三方插件 | 严格镜像：缺失安装、Desktop 更新则升级、Desktop 卸载则从远端移除；启用/停用状态跟随 Desktop；同步该插件的配置项和偏好 |
 | 未列入白名单的官方内置插件 | 不安装、升级或卸载包本身；只同步启用/停用状态和该插件自己的配置项、偏好 |
@@ -74,7 +74,7 @@ Desktop profile 中由用户维护的状态：
 
 锁定项不显示可操作复选框，只在页面上作为不可修改的行显示原因。它们不能通过白名单、配置文件或接口强制加入同步。
 
-`dsh-workspace-shell` 和 `@local/dsh-ssh-remote` 即使出现在 Desktop 依赖中也不会安装到 Web；`dsh-workspace-guest` 即使出现在某个 Desktop 侧依赖中也不会同步到另一台机器的 Desktop。
+`dsh-workspace-shell` 即使出现在 Desktop 依赖中也不会安装到 Web；`dsh-workspace-guest` 即使出现在某个 Desktop 侧依赖中也不会同步到另一台机器的 Desktop。旧版本留下的 `@local/dsh-ssh-remote` 名称只用于过滤历史同步状态，不再作为独立插件显示或安装。
 
 ### 4.2 Desktop 全局白名单
 
@@ -238,7 +238,7 @@ Desktop profile 中由用户维护的状态：
 
 职责：维护全局白名单、目标状态、兼容性记录、凭据托管记录和串行执行队列；处理防抖、离线补齐、立即重启、校验、回滚和并发合并。通过现有 SSH manager 对目标执行命令、上传和重启，不引入远端常驻控制器。
 
-建议新增模块集中在 manager Host 侧，例如 `packages/manager/src/host/auto-sync/`，按 `desired-state`、`policy`、`watcher`、`compatibility`、`credentials`、`coordinator` 拆分，复用现有 `sync-plan`、`remote-config`、`remote-state`、`guest-hosts` 能力并逐步吸收旧的“同步并更新”实现。
+建议新增模块集中在 manager Host 侧，例如 `packages/shell/src/host/ssh-remote/auto-sync/`，按 `desired-state`、`policy`、`watcher`、`compatibility`、`credentials`、`coordinator` 拆分，复用现有 `sync-plan`、`remote-config`、`remote-state`、`guest-hosts` 能力并逐步吸收旧的“同步并更新”实现。
 
 ### 7.4 配置页
 

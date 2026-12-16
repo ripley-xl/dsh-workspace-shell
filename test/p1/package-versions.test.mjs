@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 
-test('workspace shell, ssh manager and guest share one package version', async () => {
-  const names = ['shell', 'manager', 'guest'];
+test('workspace shell and guest share one package version', async () => {
+  const names = ['shell', 'guest'];
   const manifests = await Promise.all(names.map(async (name) => JSON.parse(
     await readFile(new URL(`../../packages/${name}/package.json`, import.meta.url), 'utf8'),
   )));

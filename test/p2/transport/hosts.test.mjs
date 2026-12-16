@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { listConfiguredSshHosts } from '../../../packages/manager/src/host/ssh/hosts.js';
+import { listConfiguredSshHosts } from '../../../packages/shell/src/host/ssh-remote/ssh/hosts.js';
 
 async function fixture(t) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-host-discovery-'));

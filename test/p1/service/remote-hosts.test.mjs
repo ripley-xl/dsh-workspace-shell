@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   detachedCommandLine, forwardedUrl, installRemotePlugin, interpreterBinDirectory, parseHostCards, pinnedArgv, publicHost,
   readHostCard, readRemoteHostCards, respawnRemoteProcess,
-} from '../../../packages/manager/src/host/remote-hosts.js';
+} from '../../../packages/shell/src/host/ssh-remote/remote-hosts.js';
 
 const ID = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
 
@@ -85,7 +85,7 @@ test('the forwarded URL keeps the token and only moves host and port', () => {
 });
 
 test('sync plans missing plugins and upgrades, never downgrades or pushes local paths', async () => {
-  const { planDiscoveredSync } = await import('../../../packages/manager/src/host/remote-hosts.js');
+  const { planDiscoveredSync } = await import('../../../packages/shell/src/host/ssh-remote/remote-hosts.js');
   const plan = planDiscoveredSync({
     localBundles: [
       { name: 'dsh-missing', version: '1.0.0' },
@@ -116,7 +116,7 @@ test('sync plans missing plugins and upgrades, never downgrades or pushes local 
 });
 
 test('range specs from remote manifests compare by their pinned version', async () => {
-  const { planDiscoveredSync } = await import('../../../packages/manager/src/host/remote-hosts.js');
+  const { planDiscoveredSync } = await import('../../../packages/shell/src/host/ssh-remote/remote-hosts.js');
   // pnpm writes `^x.y.z` into a profile manifest when a plugin was installed
   // without an explicit version; comparing the raw strings used to throw and
   // collapse into "remote-newer", silently skipping real upgrades.
@@ -146,7 +146,7 @@ test('range specs from remote manifests compare by their pinned version', async 
 });
 
 test('machine-local specs never leave this computer', async () => {
-  const { planDiscoveredSync } = await import('../../../packages/manager/src/host/remote-hosts.js');
+  const { planDiscoveredSync } = await import('../../../packages/shell/src/host/ssh-remote/remote-hosts.js');
   const plan = planDiscoveredSync({
     localBundles: [
       { name: 'dsh-file', version: 'file:../local-plugin' },

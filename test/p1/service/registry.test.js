@@ -6,7 +6,7 @@ import {
   createLatestVersionCache,
   fetchLatestVersion,
   isNewerVersion,
-} from '../../../packages/manager/src/host/registry.js';
+} from '../../../packages/shell/src/host/ssh-remote/registry.js';
 
 test('compareVersions follows SemVer, including prerelease precedence', () => {
   assert.equal(compareVersions('1.0.0', '1.0.0'), 0);

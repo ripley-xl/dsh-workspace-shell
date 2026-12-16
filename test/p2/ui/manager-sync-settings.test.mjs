@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { React, act, flushEffects, mount } from './react-harness.mjs';
-import { createDesktopSyncSettings } from '../../../packages/manager/src/client/settings-page.js';
+import { createDesktopSyncSettings } from '../../../packages/shell/src/ssh-client/settings-page.js';
 
 const text = (node) => {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
@@ -13,7 +13,7 @@ function state() {
   return {
     ok: true,
     whitelist: ['dsh-codex-cua', 'dsh-pet', '@xmanrui/dsh-im'],
-    locked: ['dsh-workspace-shell', '@local/dsh-ssh-remote', 'dsh-workspace-guest'],
+    locked: ['dsh-workspace-shell', 'dsh-workspace-guest'],
     presets: ['dsh-codex-cua', 'dsh-pet', '@xmanrui/dsh-im'],
     plugins: [
       { name: 'dsh-workspace-shell', group: 'locked-desktop', locked: true, checked: true, preset: false, platformOnly: 'desktop', autoIncompatible: false },

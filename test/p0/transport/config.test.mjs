@@ -6,7 +6,7 @@ import {
   parseSshGOutput,
   resolveSshConfig,
   splitSshConfigWords,
-} from '../../../packages/manager/src/host/ssh/config.js';
+} from '../../../packages/shell/src/host/ssh-remote/ssh/config.js';
 
 const options = {
   cwd: '/work',

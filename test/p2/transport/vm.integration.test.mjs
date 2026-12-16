@@ -6,8 +6,8 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import test from 'node:test';
 
-import { connectResolvedSsh } from '../../../packages/manager/src/host/ssh/connection.js';
-import { appendKnownHostKey } from '../../../packages/manager/src/host/ssh/known-hosts.js';
+import { connectResolvedSsh } from '../../../packages/shell/src/host/ssh-remote/ssh/connection.js';
+import { appendKnownHostKey } from '../../../packages/shell/src/host/ssh-remote/ssh/known-hosts.js';
 import { createIsolatedSshd, runVm, VM_NAME } from './vm-fixture.mjs';
 
 const execute = promisify(execFile);

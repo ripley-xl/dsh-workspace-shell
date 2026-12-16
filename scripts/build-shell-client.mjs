@@ -13,13 +13,30 @@ const outputRoot = outputFlag < 0 ? root : pathToFileURL(resolve(process.argv[ou
 const names = [
   'adapter', 'geometry', 'tab-state', 'tab-controller', 'tab-order', 'tab-appearance', 'input-gate',
   'web-timing', 'desktop-guest', 'browser-guest', 'tui-provider',
-  'chrome-tabs', 'workspace-client', 'notifications', 'launcher', 'styles', 'frame', 'entry',
+  'chrome-tabs', 'workspace-client', 'notifications', 'launcher', 'styles', 'frame',
+  'ssh-ui-launcher', 'ssh-ui-extension', 'entry',
   '../../guest/session-host/submissions', '../../guest/session-host/controller', '../../guest/session-host/ui',
 ];
+// The SSH launcher and Desktop-sync settings used to ship as their own Client
+// module. They are authored as ordinary ES modules under src/ssh-client and
+// concatenated here into two import-free modules inside the single Shell bundle.
+const localSshImport = /^import\s[^;]*from\s'\.\/(?:launcher\/)?(?:messages|normalize|components|settings-page)\.js';\s*$/gm;
+async function readSshModule(paths) {
+  const bodies = [];
+  for (const name of paths) {
+    const text = await readFile(new URL('src/ssh-client/' + name + '.js', root), 'utf8');
+    bodies.push(text.replace(localSshImport, '').trim());
+  }
+  return bodies.join('\n\n');
+}
+const syntheticModules = new Map([
+  ['ssh-ui-launcher', await readSshModule(['launcher/messages', 'launcher/normalize', 'launcher/components', 'ssh-launcher'])],
+  ['ssh-ui-extension', await readSshModule(['settings-page', 'workspace-extension'])],
+]);
 const modules = [];
 const missingModules = [];
 for (const name of names) {
-  try { modules.push(await readFile(new URL('src/' + name + '.js', root), 'utf8')); }
+  try { modules.push(syntheticModules.get(name) ?? await readFile(new URL('src/' + name + '.js', root), 'utf8')); }
   catch (error) {
     if (error?.code === 'ENOENT') { missingModules.push(name); continue; }
     throw error;
@@ -49,6 +66,7 @@ const candidates = [
   'createTabState', 'createTabController', 'createTabOrderMemory', 'createTabAppearanceMemory', 'installInputGate', 'createWebTiming',
   'createDesktopGuest', 'createBrowserGuest', 'createTuiProvider',
   'createChromeTabs', 'createWorkspaceClient', 'createLauncher',
+  'createSshLauncher', 'createSshComponentPlugin',
   'createSessionNotificationMonitor', 'createGuestNotificationBridge', 'createNotificationCenter',
   'createSessionHostPlugin', 'createSessionHostClient', 'observeSessionSubmissions',
   'applyTransferredDraft', 'sessionHostCss',

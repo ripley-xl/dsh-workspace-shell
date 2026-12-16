@@ -3,12 +3,12 @@ import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 
-import { connectResolvedSsh } from '../../../packages/manager/src/host/ssh/connection.js';
-import { SshRemoteError } from '../../../packages/manager/src/host/ssh/errors.js';
+import { connectResolvedSsh } from '../../../packages/shell/src/host/ssh-remote/ssh/connection.js';
+import { SshRemoteError } from '../../../packages/shell/src/host/ssh-remote/ssh/errors.js';
 import {
   openProxyCommandTransport,
   openProxyJumpTransport,
-} from '../../../packages/manager/src/host/ssh/proxy.js';
+} from '../../../packages/shell/src/host/ssh-remote/ssh/proxy.js';
 import { baseConfig, FakeClient, wireKey } from '../../p0/transport/helpers.mjs';
 
 class FakeChild extends EventEmitter {

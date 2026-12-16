@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { startGuestHost } from '../../../packages/manager/src/host/guest-hosts.js';
+import { startGuestHost } from '../../../packages/shell/src/host/ssh-remote/guest-hosts.js';
 
 const NODE = '/home/u/.nvm/versions/node/v26.13.0/bin/node';
 const DSH = '/home/u/.nvm/versions/node/v26.13.0/bin/dsh';

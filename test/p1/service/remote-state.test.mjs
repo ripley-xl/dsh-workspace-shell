@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { applyPreferenceSync, planPreferenceSync } from '../../../packages/manager/src/host/remote-state.js';
+import { applyPreferenceSync, planPreferenceSync } from '../../../packages/shell/src/host/ssh-remote/remote-state.js';
 
 async function home(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-pref-'));

@@ -5,8 +5,8 @@ import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 
-import { TARGET_STATE_SCRIPT, readRemoteTargetState, applyRemoteProjection } from '../../../packages/manager/src/host/auto-sync/remote-ops.js';
-import { buildTargetProjection } from '../../../packages/manager/src/host/auto-sync/policy.js';
+import { TARGET_STATE_SCRIPT, readRemoteTargetState, applyRemoteProjection } from '../../../packages/shell/src/host/ssh-remote/auto-sync/remote-ops.js';
+import { buildTargetProjection } from '../../../packages/shell/src/host/ssh-remote/auto-sync/policy.js';
 
 const HOME = '/home/remote';
 const stamp = 'fixedstamp';

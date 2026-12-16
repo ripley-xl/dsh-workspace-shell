@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import {
   appendRemotePatch, missingPatchEntries, parsePatchEntries, planPatchSync, readLocalProfilePatch,
-} from '../../../packages/manager/src/host/remote-config.js';
+} from '../../../packages/shell/src/host/ssh-remote/remote-config.js';
 
 const LOCAL = `- id: ui-theme
   name: "@deepseek-ai/dsh-client-ui-theme"

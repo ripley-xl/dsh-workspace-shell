@@ -6,8 +6,8 @@ import test from 'node:test';
 
 import {
   ensureGuestDshVersion, interpreterFromCard, normalizeDshVersion, probeGuestDshVersion,
-} from '../../../packages/manager/src/host/guest-hosts.js';
-import { readLocalGuestPackage } from '../../../packages/manager/src/host/local-guest.js';
+} from '../../../packages/shell/src/host/ssh-remote/guest-hosts.js';
+import { readLocalGuestPackage } from '../../../packages/shell/src/host/ssh-remote/local-guest.js';
 import { serviceFixture } from './helpers.mjs';
 
 const NODE = '/home/u/.nvm/versions/node/v26.14.0/bin/node';

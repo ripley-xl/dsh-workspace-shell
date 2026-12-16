@@ -6,15 +6,14 @@
 
 **0.5.82 起要求 DSH 0.3.0-rc.1。** 版本门、登录 URL 来源、Client 会话状态服务与 AppFrame 样式标记都按 0.3.0 的接口改过；0.2.x 上加载会被 `engines.dsh` 拒绝，需要旧版本请用 0.5.81。
 
-**0.5.84 起三个包统一版本号。** `dsh-workspace-shell`、`@local/dsh-ssh-remote` 与 `dsh-workspace-guest` 使用同一个版本号，不再分别递增；打包脚本会拒绝版本不一致的清单。
+**0.5.89 起 SSH Remote 并入 Shell，发布只保留两个包。** SSH 连接、端口转发、远端 Host 控制与 Desktop 同步都在 `dsh-workspace-shell` 内，不再有独立的 `@local/dsh-ssh-remote` 包或插件行；`dsh-workspace-guest` 仍需独立安装到远端 Web profile。Shell 与 Guest 使用同一个版本号，打包脚本会拒绝版本不一致的清单。
 
 ## 包结构
 
 | 包 | 安装位置 | 职责 |
 | --- | --- | --- |
-| `dsh-workspace-shell` | 仅 Desktop 的 `desktop` profile | 页签框架、launcher、本机 Web/TUI 运行时、通知中心、Host 卡片发现与接管 |
+| `dsh-workspace-shell` | 仅 Desktop 的 `desktop` profile | 页签框架、launcher、本机 Web/TUI 运行时、通知中心、SSH 连接与端口转发、远端 Host 管理及 Desktop 自动同步 |
 | `dsh-workspace-guest` | 所有 guest Web profile | 会话状态上报、Host 卡片与自重启、cwd 读取、跨 Host 会话登记 |
-| `@local/dsh-ssh-remote` | 由 Shell 作为依赖带入 Desktop | SSH 连接、端口转发、上报宿主的发现/接管/停止/重启/清理，以及 Desktop 到远端 Web Host 的自动同步协调器与「Desktop 同步」设置页 |
 
 ## 远端宿主怎么被管理
 
@@ -48,16 +47,14 @@
 
 ## 目录
 
-- `packages/manager`：SSH 连接、端口转发、上报宿主控制。
-- `packages/shell`：Desktop 页签框架与 launcher。
+- `packages/shell`：Desktop 页签框架、launcher、SSH 远端管理（`src/host/ssh-remote` 与 `src/ssh-client`）和自动同步。
 - `packages/guest`：Guest 端上报、Host 卡片、自重启。
 - `test/p0`、`test/p1`、`test/p2`：单元、集成和真实环境验证。
 
 ## 验证
 
 ```sh
-# 管理页与 Shell Client
-node scripts/build-manager-client.mjs --check
+# Shell Client（包含 SSH launcher 与 Desktop 同步设置页）
 node scripts/build-shell-client.mjs --check
 
 # 全量具名测试

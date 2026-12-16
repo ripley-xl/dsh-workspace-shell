@@ -106,8 +106,8 @@ test('guest transport opens the reported Host instead of starting a controller o
 });
 
 test('a dropped SSH channel reconnects in the background', async (t) => {
-  const { SshRemoteService } = await import('../../../packages/manager/src/host/service.js');
-  const { ConnectionStore } = await import('../../../packages/manager/src/host/store.js');
+  const { SshRemoteService } = await import('../../../packages/shell/src/host/ssh-remote/service.js');
+  const { ConnectionStore } = await import('../../../packages/shell/src/host/ssh-remote/store.js');
   const { guestChannel, memoryStorage, waitForPhase } = await import('./helpers.mjs');
   const store = await new ConnectionStore(memoryStorage()).open();
   const channels = [];
@@ -134,8 +134,8 @@ test('a dropped SSH channel reconnects in the background', async (t) => {
 });
 
 test('a switched-off connection is not redialled after the channel drops', async (t) => {
-  const { SshRemoteService } = await import('../../../packages/manager/src/host/service.js');
-  const { ConnectionStore } = await import('../../../packages/manager/src/host/store.js');
+  const { SshRemoteService } = await import('../../../packages/shell/src/host/ssh-remote/service.js');
+  const { ConnectionStore } = await import('../../../packages/shell/src/host/ssh-remote/store.js');
   const { guestChannel, memoryStorage } = await import('./helpers.mjs');
   const store = await new ConnectionStore(memoryStorage()).open();
   const channels = [];
@@ -162,8 +162,8 @@ test('a switched-off connection is not redialled after the channel drops', async
 });
 
 test('a transient transport failure retries once after reconnecting', async (t) => {
-  const { SshRemoteService } = await import('../../../packages/manager/src/host/service.js');
-  const { ConnectionStore } = await import('../../../packages/manager/src/host/store.js');
+  const { SshRemoteService } = await import('../../../packages/shell/src/host/ssh-remote/service.js');
+  const { ConnectionStore } = await import('../../../packages/shell/src/host/ssh-remote/store.js');
   const { guestChannel, memoryStorage } = await import('./helpers.mjs');
   const store = await new ConnectionStore(memoryStorage()).open();
   let dials = 0;
@@ -193,8 +193,8 @@ test('a transient transport failure retries once after reconnecting', async (t) 
 });
 
 test('a connected host stays connected: no idle disconnect, no redial', async (t) => {
-  const { SshRemoteService } = await import('../../../packages/manager/src/host/service.js');
-  const { ConnectionStore } = await import('../../../packages/manager/src/host/store.js');
+  const { SshRemoteService } = await import('../../../packages/shell/src/host/ssh-remote/service.js');
+  const { ConnectionStore } = await import('../../../packages/shell/src/host/ssh-remote/store.js');
   const { guestChannel, memoryStorage } = await import('./helpers.mjs');
   const store = await new ConnectionStore(memoryStorage()).open();
   let dials = 0;
@@ -217,8 +217,8 @@ test('a connected host stays connected: no idle disconnect, no redial', async (t
 });
 
 test('an open tab forward keeps the channel alive', async (t) => {
-  const { SshRemoteService } = await import('../../../packages/manager/src/host/service.js');
-  const { ConnectionStore } = await import('../../../packages/manager/src/host/store.js');
+  const { SshRemoteService } = await import('../../../packages/shell/src/host/ssh-remote/service.js');
+  const { ConnectionStore } = await import('../../../packages/shell/src/host/ssh-remote/store.js');
   const { guestChannel, memoryStorage } = await import('./helpers.mjs');
   const store = await new ConnectionStore(memoryStorage()).open();
   const service = new SshRemoteService({

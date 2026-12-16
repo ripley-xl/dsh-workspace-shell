@@ -24,10 +24,6 @@ async function loadClient(path) {
   });
 }
 
-export function loadManagerClient() {
-  return loadClient('../../../packages/manager/client.js');
-}
-
 export function loadStatusClient() {
   return loadClient('../../../packages/status/client.js');
 }

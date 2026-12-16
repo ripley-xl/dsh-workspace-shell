@@ -4,7 +4,7 @@ import test from 'node:test';
 import {
   parseProxyJump,
   parseSshGOutput,
-} from '../../../packages/manager/src/host/ssh/config.js';
+} from '../../../packages/shell/src/host/ssh-remote/ssh/config.js';
 
 const baseOutput = `
 host target

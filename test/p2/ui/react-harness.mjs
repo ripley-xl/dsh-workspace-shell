@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import vm from 'node:vm';
 import React from 'react';
 import { act, create } from 'react-test-renderer';
 
@@ -93,63 +91,6 @@ export function createDesktopHarness(options = {}) {
     return container;
   }
   return { bridge, document, elements, containers, calls, openListeners, createNodeMock };
-}
-
-export async function loadReactManagerClient(options = {}) {
-  const desktop = options.desktop ?? createDesktopHarness();
-  const eventSources = [];
-  const requests = [];
-  const assignments = [];
-  const clipboard = [];
-  class EventSource {
-    constructor(url, init) {
-      this.url = url;
-      this.init = init;
-      this.listeners = new Map();
-      this.closed = false;
-      eventSources.push(this);
-    }
-    addEventListener(type, listener) {
-      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
-      this.listeners.get(type).add(listener);
-    }
-    removeEventListener(type, listener) { this.listeners.get(type)?.delete(listener); }
-    emit(type, value) {
-      assert.equal(this.closed, false, 'An already closed event source cannot deliver new events');
-      const event = { data: typeof value === 'string' ? value : JSON.stringify(value) };
-      if (type === 'message') this.onmessage?.(event);
-      for (const listener of [...(this.listeners.get(type) ?? [])]) listener(event);
-    }
-    close() { this.closed = true; }
-  }
-  const window = {
-    dshDesktop: { browser: desktop.bridge },
-    location: { assign(url) { assignments.push(url); } },
-    open(...args) { desktop.calls.external.push(args); return {}; },
-    navigator: { clipboard: { async writeText(value) { clipboard.push(value); } } },
-    ...options.window,
-  };
-  const fetch = async (url, init) => {
-    requests.push({ url, init });
-    assert.equal(typeof options.fetch, 'function', `Unexpected HTTP request: ${url}`);
-    return options.fetch(url, init);
-  };
-  let definition;
-  window.__ModuleLoader__ = { load(value) { definition = value; } };
-  const context = vm.createContext({
-    window, document: desktop.document, navigator: window.navigator, fetch, EventSource,
-    console, URL, Response, Request, Headers, AbortController,
-    setTimeout, clearTimeout, queueMicrotask,
-    IS_REACT_ACT_ENVIRONMENT: true,
-  });
-  const source = await readFile(new URL('../../../packages/manager/client.js', import.meta.url), 'utf8');
-  vm.runInContext(source, context, { filename: 'packages/manager/client.js' });
-  assert.equal(typeof definition?.factory, 'function', 'Client must register its real factory');
-  const manager = definition.factory((id) => {
-    assert.equal(id, 'react', `Unexpected Client dependency: ${id}`);
-    return React;
-  });
-  return { manager, desktop, window, eventSources, requests, assignments, clipboard };
 }
 
 export async function mount(t, Component, props = {}, desktop = createDesktopHarness()) {

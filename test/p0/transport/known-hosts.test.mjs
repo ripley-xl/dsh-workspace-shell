@@ -10,7 +10,7 @@ import {
   matchKnownHostKey,
   sshKeyType,
   verifyHostKey,
-} from '../../../packages/manager/src/host/ssh/known-hosts.js';
+} from '../../../packages/shell/src/host/ssh-remote/ssh/known-hosts.js';
 import { knownHostsLine, wireKey } from './helpers.mjs';
 
 async function fixture(t) {

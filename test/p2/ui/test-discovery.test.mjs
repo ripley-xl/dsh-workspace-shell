@@ -48,8 +48,8 @@ test('guest Client matches the authored sources', () => {
   assert.equal(result.status, 0, result.stderr || result.stdout);
 });
 
-test('distributed SSH component Client matches the authored modules', () => {
-  const result = spawnSync(process.execPath, ['scripts/build-manager-client.mjs', '--check'], {
+test('the single Shell Client bundle matches authored Shell and SSH UI sources', () => {
+  const result = spawnSync(process.execPath, ['scripts/build-shell-client.mjs', '--check'], {
     cwd: projectRoot, encoding: 'utf8', timeout: 10000,
   });
   assert.equal(result.status, 0, result.stderr || result.stdout);

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "工作区框架",
-    "description": "重绘页面框架，保留现有 DSH Slot、会话和插件服务。"
+    "title": "工作区框架与 SSH Remote",
+    "description": "重绘页面框架，保留现有 DSH Slot、会话和插件服务；内置 SSH 连接、远端页签、端口转发与 Desktop 同步。"
   }
 }

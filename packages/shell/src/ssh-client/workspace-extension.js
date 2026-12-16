@@ -260,7 +260,8 @@ export function createSshComponentPlugin(React, deps) {
       if (embedded) return;
       const extension = createSshWorkspaceExtension(React, deps);
       ctx.effect(() => {
-        const remove = ctx.workspaceShell.registerSshExtension(extension);
+        const shell = deps.workspaceShell ?? ctx.workspaceShell;
+        const remove = shell.registerSshExtension(extension);
         extension.start();
         return () => { extension.dispose(); return remove(); };
       }, 'SSH workspace component');

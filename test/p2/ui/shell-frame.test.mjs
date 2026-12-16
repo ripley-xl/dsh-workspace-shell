@@ -928,7 +928,7 @@ test('portal fence hides and reverses sibling branches without touching document
 });
 
 test('the real SSH panel renders inside the launcher with the connection catalog and opens a view', async (t) => {
-  const { createSshLauncher } = await import('../../../packages/manager/src/client/ssh-launcher.js');
+  const { createSshLauncher } = await import('../../../packages/shell/src/ssh-client/ssh-launcher.js');
   const requests = [];
   const ssh = createSshLauncher(React, {
     document: { documentElement: { lang: 'en' } },

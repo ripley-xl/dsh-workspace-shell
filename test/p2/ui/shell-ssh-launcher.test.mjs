@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
-import { createSshLauncher } from '../../../packages/manager/src/client/ssh-launcher.js';
-import { parseSshGOutput } from '../../../packages/manager/src/host/ssh/config.js';
+import { createSshLauncher } from '../../../packages/shell/src/ssh-client/ssh-launcher.js';
+import { parseSshGOutput } from '../../../packages/shell/src/host/ssh-remote/ssh/config.js';
 import { serviceFixture } from '../../p1/service/helpers.mjs';
 import { React, act, createDesktopHarness, deferred, flushEffects, mount, plain } from './react-harness.mjs';
 
@@ -256,10 +256,10 @@ test('module shape: factory, css tokens, no ambient I/O, fragment imports only',
   // The build concatenates the launcher fragments and dissolves their local
   // imports; those imports are the only ones the sources may carry.
   const fragmentImport = /^import\s[^;]*from\s'\.\/(?:launcher\/)?(messages|normalize|components)\.js';\s*$/gm;
-  const source = await readFile(new URL('../../../packages/manager/src/client/ssh-launcher.js', import.meta.url), 'utf8');
+  const source = await readFile(new URL('../../../packages/shell/src/ssh-client/ssh-launcher.js', import.meta.url), 'utf8');
   assert.doesNotMatch(source.replace(fragmentImport, ''), /^\s*import\s/m);
   for (const name of ['messages', 'normalize', 'components']) {
-    const fragment = await readFile(new URL(`../../../packages/manager/src/client/launcher/${name}.js`, import.meta.url), 'utf8');
+    const fragment = await readFile(new URL(`../../../packages/shell/src/ssh-client/launcher/${name}.js`, import.meta.url), 'utf8');
     assert.doesNotMatch(fragment.replace(fragmentImport, ''), /^\s*import\s/m, `${name}.js only imports from the fragment set`);
   }
   assert.doesNotMatch(source, /\bfetch\s*\(/u);

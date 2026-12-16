@@ -3,8 +3,8 @@ import { EventEmitter, once } from 'node:events';
 import net from 'node:net';
 import test from 'node:test';
 
-import { PortForwardManager } from '../../../packages/manager/src/host/ports.js';
-import { SshControlChannel } from '../../../packages/manager/src/host/ssh/control-channel.js';
+import { PortForwardManager } from '../../../packages/shell/src/host/ssh-remote/ports.js';
+import { SshControlChannel } from '../../../packages/shell/src/host/ssh-remote/ssh/control-channel.js';
 
 async function listen(server, port = 0) {
   server.listen({ host: '127.0.0.1', port });

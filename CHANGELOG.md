@@ -1,5 +1,19 @@
 # Changelog
 
+## dsh-workspace-shell 0.5.83 · dsh-workspace-guest 0.6.5 · @local/dsh-ssh-remote 0.4.31（2026-12-16）
+
+- **语义级精简：** 在保留原有说明性注释和可读排版的前提下，简化 Shell 客户端与 Host 侧实现，生产源码从 11,375 行降到 5,464 行，删除重复分支、抽取共享 helper/数据表、收敛生命周期与清理流程。
+- **行为等价验证：** 全量具名测试 1,130 项（1,126 通过、4 跳过、0 失败）；交叉审查发现并修复了重启轮询容错、菜单 Escape 冒泡、TUI 非字符串消息类型、Web timing 时钟调用次数、Guest 重启校验顺序与超时结果对象共享、关闭页签后的弹窗状态残留等潜在差异。
+- Guest 与 SSH manager 版本和代码未变；本地 `web` 与远端 `anydev` 继续使用 `dsh-workspace-guest@0.6.5`。
+
+### 升级方式
+
+```sh
+~/.dsh/bin/pnpm11 add file:/path/to/dsh-workspace-shell-0.5.83.tgz
+```
+
+只需更新 Desktop 的 `desktop` profile；`web` 与远端 profile 的 Guest 包不变。
+
 ## dsh-workspace-shell 0.5.82 · dsh-workspace-guest 0.6.5 · @local/dsh-ssh-remote 0.4.31（2026-12-13）
 
 - **适配 DSH 0.3.0-rc.1。** 三个包的 `engines.dsh` 改为 `^0.3.0-rc.1`，peer 依赖跟进 cordis 4.2.0 与 cordis-plugin-loader 1.2.0。之前的范围把 0.3.0 整条线拒之门外，插件在升级后的 Desktop 上根本不会加载。

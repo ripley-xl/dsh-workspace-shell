@@ -1,5 +1,21 @@
 # Changelog
 
+## dsh-workspace-shell 0.5.87 · dsh-workspace-guest 0.5.87 · @local/dsh-ssh-remote 0.5.87（2026-12-16）
+
+- **Desktop 自动同步到远端 Web Host（首版）。** Desktop 是唯一来源。协调器轮询 Desktop profile 的 `package.json`、`cordis.patch.yml`、`.dsh-*.json` 与 `storages/<plugin>/*.json`，有变化或重试请求时合并一轮，通过 SSH 读取目标远端 Web profile，计算严格镜像差异后写入；需要时立即按 Host 卡片原 argv 与端口重启，不等待任务空闲。远端离线时目标保留为待同步，重连后重新按最新 Desktop 状态计算。
+- **全局不同步白名单。** DSH 全局「设置」新增「Desktop 同步」页。白名单对所有远端共用，勾选表示整项插件不同步，取消勾选恢复严格镜像。`dsh-workspace-shell`、`@local/dsh-ssh-remote` 锁定为仅 Desktop，`dsh-workspace-guest` 锁定为仅 Web。Computer Use（`dsh-codex-cua`）等已知 Desktop 专属插件预置为已勾选，可取消勾选尝试同步。服务端拒绝修改锁定项。
+- **插件、配置、偏好与凭据投影。** 未列入白名单的第三方插件严格镜像依赖 spec、启用 bundle、自有配置项与偏好，远端多出的项删除；官方插件不安装、不升级、不卸载包，只同步启用/停用状态和自有配置。白名单插件在白名单内时其包、配置、偏好和显式引用的专属凭据都不参与同步。API Key / 静态 Token 通过本地 credentials 解析值，经 SSH stdin 交给远端 Node 辅助程序原子更新凭据文件的 `refs`，不进入命令行参数、状态文件、日志或界面；只删除 Shell 曾托管过的凭据，远端独有凭据保留。同步状态只记录名称、指纹与归属。
+- **机器专属值与自动排除记录。** 本机绝对路径、`file:`/`link:` 本地包源、本机命令、端口、会话/设备标识及凭据字段等按条目或字段跳过，保留远端原值；桌面端状态只记录归属、字段标识和原因，不保存原值。页面只在折叠的只读「自动排除项」里展示。
+- **失败回滚与自动不兼容记录。** 写入前备份 profile 文件；补丁由远端 `dsh --dump-config` 验证，未知条目单独丢弃并记录，其他验证或安装失败时恢复备份。新变更插件导致安装或重启失败时按插件名与 spec 记录自动不兼容，下一轮跳过该版本；Desktop spec 变化后自动重试，页面也提供重试入口。凭据写入失败单独记录，不回滚已成功的插件与设置。
+- **移除重复旧同步入口。** SSH 连接行与「其他 Web Host」的旧「同步并更新」按钮、确认窗和进度文案不再显示；本机 launcher 的「同步并升级」按钮改为只读状态说明，由 Desktop 自动同步负责插件与配置。DSH/Guest 打开时的版本自动对齐 `alignForOpen` 保留。anydev 连接 `⋯` 菜单新增「同步设置」/「Desktop sync settings」，通过设置的 launcher bridge 打开「Desktop 同步」并定位对应远端卡片。
+- **自动化验证。** 新增纯投影、持久化状态、协调器、远端执行器回滚/未知条目/凭据隔离、设置页渲染与快捷入口测试；全量测试与三包 Client 构建通过。本版本未修改当前运行中的 anydev Host，真实环境验收尚未执行。远端凭据目前由 SSH stdin 辅助程序更新远端凭据文件，尚未改为调用远端 credentials 服务接口；OAuth/订阅登录目前只在页面提示，尚未提供逐目标打开登录页按钮。
+
+### 升级方式
+
+```sh
+~/.dsh/bin/pnpm11 add file:/path/to/dsh-workspace-shell-0.5.87.tgz
+```
+
 ## dsh-workspace-shell 0.5.86 · dsh-workspace-guest 0.5.86 · @local/dsh-ssh-remote 0.5.86（2026-12-16）
 
 - **修复远端首次打开偶发 `DESKTOP_GUEST_LOAD_FAILED` 的时序问题。** 实测确认：anydev 的 SSH 通道在远端 Web Host 启动、本地端口转发刚建立后偶发断开（`channel closed (client)`），管理器随后自动重连并在约 1 秒内恢复同一本地端口，但 Electron `<webview>` 的首次加载已因 `ERR_CONNECTION_REFUSED (-102)` 失败，不会自行重试。

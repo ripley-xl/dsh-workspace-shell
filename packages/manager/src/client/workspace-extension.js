@@ -1,13 +1,16 @@
 // The event channel is polled, never held open: DSH Desktop drains every
 // in-flight /api request before an update, and an open stream never drains.
+import { createDesktopSyncSettings } from './settings-page.js';
+
 const EVENT_POLL_MS = 500;
 
 export function createSshRequest(fetcher, lifetime) {
-  const getPaths = new Set(['/status', '/ssh-hosts']);
+  const getPaths = new Set(['/status', '/ssh-hosts', '/sync/state']);
   const postPaths = new Set([
     '/hosts', '/connect', '/disconnect', '/stop', '/interaction', '/ports',
     '/web/list', '/web/open', '/web/attach', '/web/stop', '/web/discovered', '/web/discovered/attach',
     '/web/discovered/stop', '/web/discovered/restart', '/web/discovered/sync', '/cleanup-runtime',
+    '/sync/whitelist', '/sync/retry',
     '/job/get', '/job/cancel', '/events',
   ]);
   const error = (code) => Object.assign(new Error(code), { code });
@@ -252,7 +255,7 @@ export function createSshComponentPlugin(React, deps) {
   const embedded = [location.search, (location.hash ?? '').slice(1)]
     .some((value) => new URLSearchParams(value).get('workspaceShellEmbedded') === '1');
   return {
-    inject: embedded ? [] : ['workspaceShell'],
+    inject: embedded ? [] : ['workspaceShell', 'slots'],
     apply(ctx) {
       if (embedded) return;
       const extension = createSshWorkspaceExtension(React, deps);
@@ -261,6 +264,15 @@ export function createSshComponentPlugin(React, deps) {
         extension.start();
         return () => { extension.dispose(); return remove(); };
       }, 'SSH workspace component');
+      const settings = createDesktopSyncSettings(React, deps);
+      if (ctx.slots && typeof ctx.slots.inject === 'function') {
+        ctx.slots.inject('settings.section', () => ctx.slots.register({
+          name: 'settings.section', id: 'desktop-sync', order: 20, label: settings.label, inject: () => ({}),
+        }, settings.DesktopSyncPage));
+        ctx.slots.inject('settings.launcher', () => ctx.slots.register({
+          name: 'settings.launcher', id: 'desktop-sync-open-bridge', inject: () => ({}),
+        }, settings.DesktopSyncOpenBridge));
+      }
     },
   };
 }

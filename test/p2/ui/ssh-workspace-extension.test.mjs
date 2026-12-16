@@ -54,11 +54,11 @@ function fixture(t, handler = () => ({ ok: true, connections: [] })) {
   };
 }
 
-test('component only registers with the workspace shell and has no old navigation slots', async (t) => {
+test('component registers with the workspace shell and contributes a settings slot instead of old navigation panels', async (t) => {
   const f = fixture(t);
   let extension, cleanup, removed = 0;
   const plugin = createSshComponentPlugin(React, f.deps);
-  assert.deepEqual(plugin.inject, ['workspaceShell']);
+  assert.deepEqual(plugin.inject, ['workspaceShell', 'slots']);
   plugin.apply({ workspaceShell: { registerSshExtension(value) { extension = value; return () => { removed++; }; } }, effect(fn) { cleanup = fn(); } });
   await flush();
   assert.equal(typeof extension.SshLauncher, 'function');
@@ -72,7 +72,28 @@ test('component only registers with the workspace shell and has no old navigatio
   assert.doesNotMatch(source, /sidebar\.panellist|sidebar\.footer|ManagerPage|EnvironmentView|selectPanel/);
   let definition;
   vm.runInNewContext(source, { URLSearchParams, window: { __ModuleLoader__: { load(value) { definition = value; } } }, document: {} });
-  assert.deepEqual(Array.from(definition.factory(() => React).inject), ['workspaceShell']);
+  assert.deepEqual(Array.from(definition.factory(() => React).inject), ['workspaceShell', 'slots']);
+});
+test('component registers the global Desktop sync settings section and launcher open bridge', async (t) => {
+  const f = fixture(t);
+  let cleanup;
+  const registered = [];
+  const slots = {
+    inject(name, callback) { return callback(); },
+    register(options, component) { registered.push({ name: options.name, id: options.id, order: options.order, label: options.label, component }); return () => {}; },
+  };
+  const plugin = createSshComponentPlugin(React, f.deps);
+  plugin.apply({
+    workspaceShell: { registerSshExtension() { return () => {}; } },
+    slots,
+    effect(fn) { cleanup = fn(); },
+  });
+  await cleanup();
+  assert.deepEqual(registered.map((entry) => entry.name), ['settings.section', 'settings.launcher']);
+  assert.equal(registered[0].id, 'desktop-sync');
+  assert.equal(typeof registered[0].label(), 'string');
+  assert.equal(registered[0].component.name, 'DesktopSyncPage');
+  assert.equal(registered[1].component.name, 'DesktopSyncOpenBridge');
 });
 for (const location of [{ search: '?workspaceShellEmbedded=1' }, { search: '', hash: '#workspaceShellEmbedded=1' }]) {
   test('embedded Guests activate without waiting for a missing shell: ' + JSON.stringify(location), async (t) => {

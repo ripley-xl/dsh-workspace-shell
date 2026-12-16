@@ -576,7 +576,7 @@ test('current Host row shows its DSH version, is marked current and has no stop 
   assert.equal(row.findAllByProps({ 'data-launcher-action': 'stop-host' }).length, 0, 'the current Host cannot be stopped');
   assert.equal(app.root.findAllByProps({ 'data-launcher-action': 'upgrade-host' }).length, 0, 'no update means no button');
 });
-test('upgrade buttons appear only when offered and call the workspace per Host', async (t) => {
+test('legacy per-Host sync-upgrade buttons are gone; old updates render only as read-only compatibility status', async (t) => {
   const runtimes = [{ id: 'runtime-a', kind: 'web', profileId: 'web-other', phase: 'running', canStop: true, source: 'local', views: 0,
     dshVersion: '0.2.1-rc.5', latestDshVersion: '0.2.2-rc.1', checking: false, upgradeAvailable: true }];
   const f = fixture({ workspace: true, workspaceOptions: {
@@ -586,20 +586,11 @@ test('upgrade buttons appear only when offered and call the workspace per Host',
   } });
   const app = await mount(t, f.views.Frame, f.props, f.desktop);
   assert.ok(jsonText(app.toJSON()).includes('DSH 0.2.1-rc.5'));
-  const buttons = app.root.findAll((node) => node.props?.['data-launcher-action'] === 'upgrade-host');
-  assert.equal(buttons.length, 2, 'one button per row at most');
-  const current = buttons.find((node) => node.props['data-upgrade-target'] === 'current');
-  assert.ok(textOf(current.props.children).includes('同步并升级'));
-  await flushEffects(() => current.props.onClick());
-  assert.ok(f.calls.some((call) => call[0] === 'upgradeHost' && call[1] == null && call[2] === 'web'), 'the current Host posts without a runtime id');
-  const runtime = app.root.findAll((node) => node.props?.['data-launcher-action'] === 'upgrade-host')
-    .find((node) => node.props['data-upgrade-target'] === 'runtime-a');
-  assert.ok(textOf(runtime.props.children).includes('升级'));
-  await flushEffects(() => runtime.props.onClick());
-  assert.ok(f.calls.some((call) => call[0] === 'upgradeHost' && call[1] === 'runtime-a' && call[2] === 'web-other'));
-  assert.ok(f.calls.filter((call) => call[0] === 'refresh').length >= 2, 'the row refreshes after starting');
+  assert.equal(app.root.findAll((node) => node.props?.['data-launcher-action'] === 'upgrade-host').length, 0);
+  assert.ok(jsonText(app.toJSON()).includes('Desktop 同步自动管理'));
+  assert.equal(f.calls.some((call) => call[0] === 'upgradeHost'), false);
 });
-test('a stopped Web profile row offers sync without start or stop controls', async (t) => {
+test('a stopped Web profile row has no manual sync, start or stop controls', async (t) => {
   const runtimes = [{ id: 'profile:web', kind: 'web', profileId: 'web', phase: 'stopped', canStop: false, source: 'local', views: 0,
     dshVersion: '0.2.2-rc.1', latestDshVersion: '0.2.2-rc.1', checking: false, alignPending: true, upgradeAvailable: true }];
   const f = fixture({ workspace: true, workspaceOptions: {
@@ -619,12 +610,8 @@ test('a stopped Web profile row offers sync without start or stop controls', asy
     && node.props['data-runtime-id'] === 'profile:web').length, 0);
   assert.equal(app.root.findAll((node) => node.props?.['data-launcher-action'] === 'stop-host'
     && node.props['data-runtime-id'] === 'profile:web').length, 0);
-  const button = app.root.findAll((node) => node.props?.['data-launcher-action'] === 'upgrade-host'
-    && node.props['data-upgrade-target'] === 'profile:web')[0];
-  assert.ok(button);
-  assert.ok(jsonText(button.props.children).includes('同步并升级'));
-  await flushEffects(() => button.props.onClick());
-  assert.ok(f.calls.some((call) => call[0] === 'upgradeHost' && call[1] == null && call[2] === 'web'));
+  assert.equal(keyed('upgrade-host').length, 0);
+  assert.ok(rendered.includes('Desktop 同步自动管理'));
 });
 
 test('running upgrades disable the button, failed ones surface only a safe code', async (t) => {
@@ -638,8 +625,7 @@ test('running upgrades disable the button, failed ones surface only a safe code'
   const rendered = jsonText(app.toJSON());
   assert.ok(rendered.includes('正在安装插件'));
   assert.ok(rendered.includes('升级失败 UPGRADE_INSTALL_FAILED'));
-  const running = app.root.findAll((node) => node.props?.['data-launcher-action'] === 'upgrade-host' && node.props.disabled === true);
-  assert.equal(running.length, 1, 'the running row keeps a disabled button');
+  assert.equal(app.root.findAll((node) => node.props?.['data-launcher-action'] === 'upgrade-host').length, 0);
   assert.equal(rendered.includes('secret'), false);
 });
 test('launcher polls the catalog while a version probe is pending and stops when it settles', async (t) => {

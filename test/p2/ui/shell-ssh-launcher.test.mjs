@@ -340,7 +340,7 @@ test('more menu exposes settings, restart, disconnect and delete; Escape restore
   const menu = h.view.root.find((node) => node.props.role === 'menu');
   assert.equal(menu.props['aria-label'], 'More actions: Alpha');
   const items = h.view.root.findAll((node) => node.props.role === 'menuitem').map((node) => text(node));
-  assert.deepEqual(items, ['Settings', 'Restart connection', 'Clean up remote runtime', 'Disconnect', 'Delete']);
+  assert.deepEqual(items, ['Settings', 'Desktop sync settings', 'Restart connection', 'Clean up remote runtime', 'Disconnect', 'Delete']);
   let event = { key: 'Escape', prevented: false, stopped: false, preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; } };
   await flushEffects(() => menu.props.onKeyDown(event));
   assert.equal(event.prevented, true);
@@ -922,25 +922,16 @@ test('Chinese dictionary renders without missing keys', async (t) => {
   assert.doesNotMatch(body, /\bwsh-ssh\b/);
 });
 
-test('the sync confirmation closes once the sync finishes', async (t) => {
-  const sync = deferred();
+test('legacy discovered sync buttons are gone; Desktop automatic sync owns plugins and settings', async (t) => {
   const h = await mountLauncher(t, {
     handlers: {
-      '/web/discovered': () => ({ ok: true, hosts: [{ instanceId: 'inst-x', profileId: 'web', pid: 10, port: 3080 }] }),
-      '/web/discovered/sync': () => sync.promise,
+      '/web/discovered': () => ({ ok: true, hosts: [{ instanceId: 'inst-x', profileId: 'web', pid: 10, port: 3080, syncPending: true }] }),
     },
   });
-  const rows = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Sync & update');
-  assert.ok(rows.length >= 1);
-  await tap(rows[0]);
-  // The dialog repeats the label; the last one belongs to the confirm panel.
-  const confirm = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Sync & update').at(-1);
-  await tap(confirm);
-  assert.equal(h.of('/web/discovered/sync').length, 1);
-  await flushEffects(() => sync.resolve({ ok: true, items: [], config: { appended: [] }, preferences: { synced: [] } }));
-  await act(async () => {});
-  const headings = h.view.root.findAll((node) => typeof node.props?.title === 'string' && node.props.title.includes('Sync this Web Host profile'));
-  assert.equal(headings.length, 0, 'the dialog is gone after the sync completes');
+  assert.equal(h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Sync & update').length, 0);
+  assert.equal(h.view.root.findAll((node) => node.props?.['data-launcher-action'] === 'sync-host').length, 0);
+  assert.equal(h.view.root.findAll((node) => node.props?.['data-launcher-action'] === 'sync-discovered').length, 0);
+  assert.equal(h.of('/web/discovered/sync').length, 0);
 });
 
 test('a fully connected panel stops its background re-reads', async (t) => {
@@ -962,63 +953,24 @@ test('a fully connected panel stops its background re-reads', async (t) => {
   assert.equal(statusCalls, afterMount, 'no further status reads once every connection is connected');
 });
 
-test('a sync whose restart failed says so instead of claiming success', async (t) => {
-  const sync = deferred();
-  const notices = [];
+test('legacy sync progress and result messages are not reachable from connection rows', async (t) => {
   const h = await mountLauncher(t, {
-    props: { notify: (value) => { notices.push(value.message); } },
     handlers: {
-      '/web/discovered': () => ({ ok: true, hosts: [{ instanceId: 'inst-x', profileId: 'web', pid: 10, port: 3080 }] }),
-      '/web/discovered/sync': () => sync.promise,
+      '/web/discovered': () => ({ ok: true, hosts: [{ instanceId: 'inst-x', profileId: 'web', pid: 10, port: 3080, syncPending: true }] }),
+      '/web/list': () => webList({ hosts: [{ profileId: 'work', profileName: 'Work', instanceId: 'inst-work', state: 'running', syncPending: true }] }),
     },
   });
-  const row = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Sync & update')[0];
-  await tap(row);
-  const confirm = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Sync & update').at(-1);
-  await tap(confirm);
-  await flushEffects(() => sync.resolve({
-    ok: true,
-    items: [{ name: 'demo', ok: true }],
-    config: { appended: ['demo-entry'] },
-    preferences: { synced: [], unchanged: [] },
-    restarted: null,
-    restartFailed: true,
-  }));
-  await act(async () => {});
-  assert.ok(notices.some((message) => /did not restart/u.test(message)),
-    `the restart failure is reported: ${JSON.stringify(notices)}`);
-  assert.equal(notices.some((message) => /the Host restarted/u.test(message)), false,
-    'the success wording is not used for a failed restart');
+  assert.equal(h.view.root.findAll((node) => text(node) === 'Sync & update').length, 0);
+  assert.equal(h.of('/web/discovered/sync').length, 0);
+  assert.ok(h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Restart').length >= 1, 'Host lifecycle controls remain');
 });
 
-test('a long sync on one connection does not freeze the rows of another', async (t) => {
-  const sync = deferred();
-  const h = await mountLauncher(t, {
-    handlers: {
-      '/web/discovered': () => ({ ok: true, hosts: [{ instanceId: 'inst-x', profileId: 'web', pid: 10, port: 3080 }] }),
-      '/web/discovered/sync': () => sync.promise,
-    },
-  });
-  const switches = () => h.view.root.findAll((node) => node.type === 'input' && node.props.type === 'checkbox');
-  const moreButtons = () => h.view.root.findAll((node) => node.type === 'button' && /More actions/.test(label(node)));
-  const row = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Sync & update')[0];
-  await tap(row);
-  const confirm = h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Sync & update').at(-1);
-  await tap(confirm);
-  assert.equal(h.of('/web/discovered/sync').length, 1);
-  // The row says what it is doing instead of going silently busy.
-  assert.ok(h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Syncing…').length >= 1,
-    'the row shows the sync in progress');
-  // Alpha is syncing; only Alpha's own controls block, Beta stays usable.
-  assert.equal(switches()[0].props.disabled, true, 'the syncing connection blocks its own switch');
-  assert.equal(switches()[1].props.disabled, false, 'the other connection is not blocked');
-  assert.equal(moreButtons()[0].props.disabled, true);
-  assert.equal(moreButtons()[1].props.disabled, false);
-  await flushEffects(() => sync.resolve({ ok: true, items: [], config: { appended: [] }, preferences: { synced: [], unchanged: [] } }));
-  await act(async () => {});
-  assert.equal(switches()[0].props.disabled, false, 'the switch recovers after the sync');
-  assert.equal(h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Syncing…').length, 0,
-    'the progress label clears with the operation');
+test('connection rows keep independent AutoConnect switches without a manual sync operation', async (t) => {
+  const h = await mountLauncher(t);
+  const switches = h.view.root.findAll((node) => node.type === 'input' && node.props.type === 'checkbox');
+  assert.equal(switches.length, 2);
+  assert.equal(h.view.root.findAll((node) => text(node) === 'Syncing…').length, 0);
+  assert.equal(h.of('/web/discovered/sync').length, 0);
 });
 
 test('a dropped channel keeps the Host row actions on screen', async (t) => {
@@ -1030,15 +982,15 @@ test('a dropped channel keeps the Host row actions on screen', async (t) => {
         : webList()),
     },
   });
-  const syncButton = () => h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Sync & update');
+  const hostAction = () => h.view.root.findAll((node) => node.type === 'button' && text(node) === 'Restart');
   await selectConnection(h.view.root, 'Beta');
-  assert.equal(syncButton().length, 1, 'the running Host row offers sync');
+  assert.equal(hostAction().length, 1, 'the running Host row keeps its lifecycle action');
   disconnected = true;
   // Re-reading the list while the channel is down must not blank the rows.
   await selectConnection(h.view.root, 'Alpha');
   await selectConnection(h.view.root, 'Beta');
   await act(async () => {});
-  assert.equal(syncButton().length, 1, 'the row survives the disconnect instead of blinking out');
+  assert.equal(hostAction().length, 1, 'the row survives the disconnect instead of blinking out');
 });
 
 test('an aligned Host hides the sync action', async (t) => {
@@ -1110,7 +1062,7 @@ test('a paused source stops polling', async (t) => {
   assert.equal(h.of('/status').length, before, 'a hidden source costs no SSH exec');
 });
 
-test('a sync that had entries refused says so instead of claiming alignment', async (t) => {
+test('legacy Chinese sync controls are removed from the connection panel', async (t) => {
   const h = await mountLauncher(t, {
     props: { locale: 'zh' },
     handlers: {
@@ -1120,12 +1072,8 @@ test('a sync that had entries refused says so instead of claiming alignment', as
     },
   });
   await selectConnection(h.view.root, 'Beta');
-  const rows = h.view.root.findAll((node) => node.type === 'button' && text(node) === '同步并更新');
-  await tap(rows[0]);
-  const confirm = h.view.root.findAll((node) => node.type === 'button' && text(node) === '同步并更新').at(-1);
-  await tap(confirm);
-  assert.equal(h.of('/web/discovered/sync').length, 1);
-  await act(async () => {});
-  assert.match(text(h.view.toJSON()), /1 项配置被跳过/u);
-  assert.doesNotMatch(text(h.view.toJSON()), /已对齐/u);
+  assert.equal(h.view.root.findAll((node) => text(node) === '同步并更新').length, 0);
+  assert.equal(h.view.root.findAll((node) => node.props?.['data-launcher-action'] === 'sync-host').length, 0);
+  assert.equal(h.of('/web/discovered/sync').length, 0);
+  assert.match(text(h.view.toJSON()), /重启/u);
 });

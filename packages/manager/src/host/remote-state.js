@@ -10,7 +10,7 @@ import { SshRemoteError } from './ssh/errors.js';
 const EXCLUDED = /(?:secret|token|grant|credential|password|running|history|cache|discovery|session|ledger)/iu;
 // Session-scoped bookkeeping (ids, branches, resumes) means nothing on another
 // machine and would point a Host at sessions it does not have.
-const STATEFUL = /(?:^|[.-])(?:active|resume|branch|tree|worktree|worktrees|complete|predict|later|installed|board|turkish|untangle|auto-backup|goal|memory|secrets)(?:[.-]|$)/iu;
+const STATEFUL = /(?:^|[.-])(?:active|resume|branch|tree|worktree|worktrees|complete|predict|later|installed|board|turkish|untangle|auto-backup|goal|memory|secrets|state)(?:[.-]|$)/iu;
 const PROFILE_FILE = /^\.dsh-[A-Za-z0-9._-]+\.json$/u;
 const MAX_BYTES = 256 * 1024;
 

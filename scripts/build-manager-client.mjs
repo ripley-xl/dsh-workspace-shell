@@ -15,9 +15,9 @@ const output = flag < 0 ? fileURLToPath(root) : resolve(process.argv[flag + 1]);
 // then components).
 const entries = [
   { name: 'ssh-launcher', fragments: ['launcher/messages', 'launcher/normalize', 'launcher/components'] },
-  { name: 'workspace-extension', fragments: [] },
+  { name: 'workspace-extension', fragments: ['settings-page'] },
 ];
-const FRAGMENT_BASENAMES = '(?:messages|normalize|components)';
+const FRAGMENT_BASENAMES = '(?:messages|normalize|components|settings-page)';
 const localImport = () => new RegExp(`^import\\s[^;]*from\\s'\\.\\/(?:launcher\\/)?${FRAGMENT_BASENAMES}\\.js';\\s*$`, 'gm');
 
 async function readSource(path) {

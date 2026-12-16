@@ -213,13 +213,8 @@ export function createSshLauncher(React, deps = {}) {
           disabled: Boolean(busy), 'data-launcher-action': 'restart-host',
           'aria-busy': restarting || undefined,
         }, t(restarting ? 'operation_restart' : 'discoveredRestart')) : null,
-        // Aligned Hosts have nothing to sync; only show the action when the
-        // server reports installable plugins or patch entries.
-        host?.instanceId && host.syncPending === true ? h(Button, {
-          onClick: () => onSyncDiscovered?.({ instanceId: host.instanceId, profileId: profile.id, pid: host.pid ?? null, port: host.port ?? null }),
-          disabled: Boolean(busy), 'data-launcher-action': 'sync-host',
-          'aria-busy': syncing || undefined,
-        }, t(syncing ? 'operation_sync' : 'discoveredSync')) : null,
+        // Plugin and configuration sync is owned by Desktop's automatic sync
+        // (DSH global Settings -> Desktop sync). No second manual sync entry.
         showUpgrade ? h(Button, {
           onClick: () => onUpgrade?.(profile),
           disabled: upgrading || Boolean(busy),
@@ -263,7 +258,6 @@ export function createSshLauncher(React, deps = {}) {
         h('div', { className: 'wsh-ssh-host-actions' },
           h(Button, { onClick: () => onOpenDiscovered?.(card), disabled: Boolean(busy), 'data-launcher-action': 'open-discovered', 'aria-busy': opening || undefined }, openLabel),
           h(Button, { onClick: () => onRestartDiscovered?.(card), disabled: Boolean(busy), 'data-launcher-action': 'restart-discovered', 'aria-busy': restarting || undefined }, t(restarting ? 'operation_restart' : 'discoveredRestart')),
-          h(Button, { onClick: () => onSyncDiscovered?.(card), disabled: Boolean(busy), 'data-launcher-action': 'sync-discovered', 'aria-busy': syncing || undefined }, t(syncing ? 'operation_sync' : 'discoveredSync')),
           h(Button, { kind: 'danger', onClick: () => onStopDiscovered?.(card), disabled: Boolean(busy), 'data-launcher-action': 'stop-discovered' }, t('discoveredStop'))));
     });
     const anyRow = profileNodes.length + cardNodes.length > 0;
@@ -1202,6 +1196,9 @@ export function createSshLauncher(React, deps = {}) {
       const connection = status.value.connections.find((item) => item.id === currentMenu.hostId);
       if (!connection) return;
       if (action === 'settings') { setPortNotice(null); setDialog({ type: 'settings', hostId: connection.id }); void loadDetail(connection.id); }
+      else if (action === 'desktop-sync') {
+        try { window.dispatchEvent(new window.CustomEvent('dsh-desktop-sync-open', { detail: { hostId: connection.id } })); } catch { /* shortcut is best effort */ }
+      }
       else if (action === 'restart') void requestConnect(connection, { regenerate: true });
       else if (action === 'cleanup-runtime') { dropNotice('confirm'); setDialog({ type: 'cleanup-runtime', hostId: connection.id }); }
       else if (action === 'disconnect') void disconnect(connection);
@@ -1212,6 +1209,7 @@ export function createSshLauncher(React, deps = {}) {
     const menuBusy = menuConnection ? rowBusy(menuConnection.id) : busyAny();
     const menuItems = [
       { action: 'settings', label: t('menuSettings') },
+      { action: 'desktop-sync', label: t('menuDesktopSync') },
       { action: 'restart', label: t('menuRestart'), disabled: menuBusy || !menuConnected },
       { action: 'cleanup-runtime', label: t('menuCleanupRuntime'), disabled: menuBusy || !menuConnected },
       { action: 'disconnect', label: t('menuDisconnect'), disabled: menuBusy || !menuConnected },

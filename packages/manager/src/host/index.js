@@ -9,6 +9,7 @@ import { DEFAULT_PROFILE_ID, normalizeProfileId } from './profiles.js';
 import { SshRemoteError } from './ssh/errors.js';
 import { publicError, safeMessage } from './diagnostics.js';
 import { readLocalGuestPackage } from './local-guest.js';
+import { createAutoSyncCoordinator } from './auto-sync/coordinator.js';
 
 const JSON_HEADERS = { 'cache-control': 'no-store' };
 const MAX_BODY_BYTES = 128 * 1024;
@@ -214,6 +215,21 @@ export async function apply(ctx, config = {}) {
   });
   const events = createEventChannel(service);
   ctx.effect(() => () => events.dispose(), 'ssh-remote: event channel');
+  const syncHome = ctx.profileContext?.home ?? (typeof ctx.get === 'function' ? ctx.get('profileContext')?.home : null);
+  const autoSync = typeof syncHome === 'string' && path.isAbsolute(syncHome)
+    ? createAutoSyncCoordinator({
+      service, home: syncHome, credentials: ctx.credentials,
+      configEditor: () => ctx.get?.('configEditor') ?? null,
+    })
+    : null;
+  if (autoSync) {
+    ctx.effect(() => () => autoSync.dispose(), 'ssh-remote: Desktop auto sync');
+    const wakeAutoSync = () => autoSync.markDirty();
+    service.on('connection', wakeAutoSync);
+    service.on('channelClose', wakeAutoSync);
+    ctx.effect(() => () => { service.off('connection', wakeAutoSync); service.off('channelClose', wakeAutoSync); }, 'ssh-remote: auto sync wakeups');
+    autoSync.start();
+  }
   // SSH dials, remote exec round trips and a full sync can run for minutes.
   // They are jobs: the route answers 202 + { ok: true, job: { id } } at once
   // and the work keeps running here, so DSH Desktop's ten-second drain of
@@ -341,10 +357,25 @@ export async function apply(ctx, config = {}) {
     else if (input.action !== undefined && input.action !== 'list') throw new SshRemoteError('INVALID_REQUEST', 'ports action must be add, remove, or list.');
     return { ok: true, result, forwards: service.listPorts(id) };
   });
+  const syncState = async () => autoSync
+    ? autoSync.stateForUi()
+    : { ok: true, whitelist: [], locked: [], presets: [], plugins: [], targets: [] };
+  route('/api/ssh-remote/sync/state', ['GET', 'POST'], async () => syncState());
+  route('/api/ssh-remote/sync/whitelist', ['POST'], async (input) => {
+    if (typeof input?.name !== 'string' || typeof input?.checked !== 'boolean') throw new SshRemoteError('INVALID_REQUEST', 'name and checked are required.');
+    if (!autoSync) throw new SshRemoteError('INVALID_REQUEST', 'Desktop sync is unavailable on this Host.');
+    await autoSync.setWhitelisted(input.name, input.checked);
+    return syncState();
+  });
+  route('/api/ssh-remote/sync/retry', ['POST'], async (input) => {
+    if (autoSync) await autoSync.retry(typeof input?.hostId === 'string' ? input.hostId : null);
+    return syncState();
+  });
 
   // Hot reload replaces this plugin without restarting the app: the storage
   // domain must be closed here or the next instance cannot open it.
   ctx.effect(() => async () => {
+    if (autoSync) await autoSync.dispose();
     jobs.dispose();
     await service.close();
     await store.close();

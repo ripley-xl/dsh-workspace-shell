@@ -1,5 +1,19 @@
 # Changelog
 
+## dsh-workspace-shell 0.5.84 · dsh-workspace-guest 0.6.5 · @local/dsh-ssh-remote 0.4.32（2026-12-16）
+
+- **打开远程页签时自动对齐 DSH 版本。** 本机以 Desktop 的 DSH 版本为目标，远端的 `dsh` 无论是旧版还是新版，都通过远端 npm 全局安装为与本机完全一致的 `@deepseek-ai/dsh@<版本>`，并复验 `--version`。
+- **已在运行的 Host 在版本不一致时自动重启到新版本。** 重启复用卡片里的原始 argv，并把 `--port 0` 钉回当前端口，页签、转发和登录 cookie 保持不变；`dshVersion` 与 CLI 版本不一致时也会触发重启。
+- **安全处理运行中的任务。** 重启前通过 Host 的 `/api/workspace-host/status` 读取任务状态；有活跃 tasks/jobs 时拒绝自动重启并返回 `REMOTE_HOST_RESTART_BUSY`，不安装也不杀进程，等宿主空闲后重试即可。
+- **范围覆盖两种打开方式。** `web/open`（新建页签）与 `web/discovered/attach`（其他 Host）都会在返回 URL 前对齐版本；版本探测失败或无本机版本时保持原有行为。
+- 新增中英文错误提示与测试，覆盖升级、降级、CLI 已是目标版本但运行中 Host 仍旧、忙碌保护、新启动 Host 和 discovered Host 接入。
+
+### 升级方式
+
+```sh
+~/.dsh/bin/pnpm11 add file:/path/to/dsh-workspace-shell-0.5.84.tgz
+```
+
 ## dsh-workspace-shell 0.5.83 · dsh-workspace-guest 0.6.5 · @local/dsh-ssh-remote 0.4.31（2026-12-16）
 
 - **语义级精简：** 在保留原有说明性注释和可读排版的前提下，简化 Shell 客户端与 Host 侧实现，生产源码从 11,375 行降到 5,464 行，删除重复分支、抽取共享 helper/数据表、收敛生命周期与清理流程。

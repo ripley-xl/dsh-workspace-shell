@@ -80,6 +80,7 @@ export function readHostCard(text, instanceId) {
       cwd: value.cwd,
       argv: [...value.argv],
       guestVersion: typeof value.guestVersion === 'string' ? value.guestVersion : null,
+      dshVersion: typeof value.dshVersion === 'string' ? value.dshVersion : null,
     },
   };
 }

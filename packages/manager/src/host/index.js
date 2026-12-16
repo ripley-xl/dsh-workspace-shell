@@ -20,6 +20,7 @@ function httpStatus(code) {
   if (code === 'HOST_NOT_FOUND' || code === 'REMOTE_JOB_NOT_FOUND') return 404;
   if (code === 'SERVICE_DISPOSED') return 503;
   if (code === 'SYNC_CONFIRMATION_REQUIRED' || code === 'HOST_BUSY'
+    || code === 'REMOTE_HOST_RESTART_BUSY'
     || code === 'HOST_NOT_CONNECTED' || code === 'PROFILE_NOT_WEB' || code === 'REMOTE_INSTANCE_UNAVAILABLE'
     || code === 'UPGRADE_BUSY' || code === 'UPGRADE_RUNTIME_UNAVAILABLE'
     || code === 'UPGRADE_UNSUPPORTED_PROFILE' || code === 'UPGRADE_PROFILE_UNAVAILABLE') return 409;

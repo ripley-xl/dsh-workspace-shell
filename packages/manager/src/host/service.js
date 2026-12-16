@@ -9,7 +9,10 @@ import { addPortForward, createRemoteDiagnosticReport, listPortForwards, removeP
 import {
   appendRemotePatch, planPatchSync, readLocalProfileDependencies, readLocalProfilePatch, readRemoteProfilePatch,
 } from './remote-config.js';
-import { resolveGuestInterpreter, startGuestHost, waitForProfileCard } from './guest-hosts.js';
+import {
+  ensureGuestDshVersion, guestHostBusy, interpreterFromCard, normalizeDshVersion, probeGuestDshVersion,
+  readGuestHostStatus, resolveGuestInterpreter, startGuestHost, waitForProfileCard,
+} from './guest-hosts.js';
 import { applyPreferenceSync, planPreferenceSync } from './remote-state.js';
 import {
   dependencyHash, filterLivePids, forwardedUrl, installRemotePlugin as installRemotePluginOverSsh, planDiscoveredSync,
@@ -627,11 +630,55 @@ export class SshRemoteService extends EventEmitter {
     };
   }
 
+  async localDshVersion() {
+    try {
+      return normalizeDshVersion(await this.localVersion());
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Aligns one running Host to the local DSH version. When the remote CLI is
+   * older or newer than this machine's DSH, the exact local version is installed
+   * into the CLI's npm prefix and the Host is replayed on the same command line.
+   * A Host with reported active tasks is never interrupted; callers surface a
+   * busy error and the user can reopen once those tasks finish.
+   */
+  async alignGuestHost(runtime, card, { signal } = {}) {
+    const channel = runtime.channel;
+    if (!channel || channel.closed) return card;
+    let interpreter = interpreterFromCard(card);
+    if (!interpreter) interpreter = await resolveGuestInterpreter(channel, { profileId: card.profileId, signal }).catch(() => null);
+    if (interpreter) interpreter = { ...interpreter, version: await probeGuestDshVersion(channel, interpreter, { signal }) };
+    if (!interpreter?.version) return card;
+    const local = await this.localDshVersion();
+    if (!local) return card;
+    const reported = normalizeDshVersion(card.dshVersion);
+    const runningVersion = reported ?? interpreter.version;
+    const cliStale = interpreter.version !== local;
+    if (!cliStale && runningVersion === local) return card;
+    const status = await readGuestHostStatus(channel, { interpreter, card }, { signal }).catch(() => null);
+    if (guestHostBusy(status)) {
+      throw error('REMOTE_HOST_RESTART_BUSY', 'The remote Host has active tasks. Open it again after they finish to align its DSH version safely.');
+    }
+    await ensureGuestDshVersion(channel, { interpreter, localVersion: local }, { signal });
+    const restarted = await this.restartDiscoveredCard(runtime, card, { signal });
+    const { hosts } = await readRemoteHostCards(channel, { signal });
+    const replacement = hosts.find((item) => item.instanceId === restarted.instanceId);
+    if (!replacement) throw error('REMOTE_HOST_START_FAILED', 'The aligned Host card is no longer available.');
+    const reportedAfter = normalizeDshVersion(replacement.dshVersion);
+    if (reportedAfter && reportedAfter !== local) {
+      throw error('REMOTE_DSH_ALIGN_FAILED', 'The restarted Host did not report the aligned DSH version.');
+    }
+    return replacement;
+  }
+
   /**
    * The guest path for opening a profile: adopt a Host that already reports
-   * itself, or start one with the remote machine's own `dsh`. Returns null when
-   * this Host cannot be served this way (no channel, no dsh, version mismatch),
-   * which keeps the controller path as the fallback until it is removed.
+   * itself, or start one with the remote machine's own `dsh`. Before either,
+   * align the remote DSH CLI to this machine's exact version and restart a
+   * running Host when needed. Returns null when no remote interpreter exists.
    */
   async guestProfileHost(hostId, profileId, { signal, reuseOnly = false } = {}) {
     const runtime = this.runtime(hostId);
@@ -642,19 +689,20 @@ export class SshRemoteService extends EventEmitter {
       const alive = await filterLivePids(runtime.channel, candidates.map((card) => card.pid), { signal });
       const live = candidates.filter((card) => alive.has(card.pid))
         .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt))[0];
-      if (live) return this.adoptGuestHost(hostId, live, { signal });
+      if (live) return this.adoptGuestHost(hostId, await this.alignGuestHost(runtime, live, { signal }), { signal });
     }
     if (reuseOnly) return null;
     const interpreter = await resolveGuestInterpreter(runtime.channel, { profileId, signal }).catch(() => null);
     if (!interpreter?.version) return null;
-    let local = null;
-    try { local = await this.localVersion(); } catch { local = null; }
-    // A version we cannot vouch for is refused here; the controller fallback
-    // can still pin its own runtime for hosts that need one.
-    if (typeof local === 'string' && local && interpreter.version !== local) return null;
+    const local = await this.localDshVersion();
+    let alignedInterpreter = interpreter;
+    if (local) {
+      const aligned = await ensureGuestDshVersion(runtime.channel, { interpreter, localVersion: local }, { signal });
+      alignedInterpreter = aligned.interpreter;
+    }
     // The started Host only needs a valid absolute cwd; DSH keeps all profile
     // state under its own DSH_HOME, so /tmp is a safe neutral choice.
-    await startGuestHost(runtime.channel, { interpreter, profileId, workspace: '/tmp' }, { signal });
+    await startGuestHost(runtime.channel, { interpreter: alignedInterpreter, profileId, workspace: '/tmp' }, { signal });
     const card = await waitForProfileCard(runtime.channel, { profileId }, { signal });
     if (!card) throw error('REMOTE_HOST_START_FAILED', 'The Host did not report itself after starting.');
     return this.adoptGuestHost(hostId, card, { signal });
@@ -928,14 +976,15 @@ export class SshRemoteService extends EventEmitter {
       throw error('INVALID_REQUEST', 'instanceId is required.');
     }
     const { hosts } = await readRemoteHostCards(runtime.channel, { signal });
-    const card = hosts.find((host) => host.instanceId === instanceId);
-    if (!card || card.supervised === true) throw error('REMOTE_INSTANCE_UNAVAILABLE', 'The discovered Host is no longer running.');
-    const alive = await filterLivePids(runtime.channel, [card.pid], { signal });
-    if (!alive.has(card.pid)) throw error('REMOTE_INSTANCE_UNAVAILABLE', 'The discovered Host is no longer running.');
+    const found = hosts.find((host) => host.instanceId === instanceId);
+    if (!found || found.supervised === true) throw error('REMOTE_INSTANCE_UNAVAILABLE', 'The discovered Host is no longer running.');
+    const alive = await filterLivePids(runtime.channel, [found.pid], { signal });
+    if (!alive.has(found.pid)) throw error('REMOTE_INSTANCE_UNAVAILABLE', 'The discovered Host is no longer running.');
+    const card = await this.alignGuestHost(runtime, found, { signal });
     const existing = listPortForwards(this, hostId)
       .find((forward) => forward.state === 'active' && forward.remotePort === card.port && forward.remoteHost === '127.0.0.1');
     const forward = existing ?? await addPortForward(this, hostId, {
-      name: `workspace-host-${instanceId.slice(0, 8)}`,
+      name: `workspace-host-${card.instanceId.slice(0, 8)}`,
       remotePort: card.port,
     });
     if (!forward || !Number.isInteger(forward.localPort) || forward.localPort < 1) {

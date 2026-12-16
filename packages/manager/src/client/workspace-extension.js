@@ -20,7 +20,7 @@ export function createSshRequest(fetcher, lifetime) {
     const onAbort = () => { clearTimeout(timer); reject(error('OPERATION_CANCELLED')); };
     signal?.addEventListener?.('abort', onAbort, { once: true });
   });
-  return async (path, { body = {}, signal } = {}) => {
+  return async (path, { body = {}, signal, onProgress } = {}) => {
     if (!getPaths.has(path) && !postPaths.has(path)) throw error('WORKSPACE_INVALID_REQUEST');
     const combined = lifetime && signal ? AbortSignal.any([lifetime, signal]) : lifetime ?? signal;
     if (combined?.aborted) throw error('OPERATION_CANCELLED');
@@ -62,6 +62,9 @@ export function createSshRequest(fetcher, lifetime) {
         }
         if (state.job.phase === 'done') { value = state.job.result ?? null; break; }
         if (state.job.phase === 'failed') { value = { ok: false, error: state.job.error }; break; }
+        if (state.job.progress) {
+          try { onProgress?.(state.job.progress); } catch { /* Progress rendering must not interrupt polling. */ }
+        }
         try { await jobDelay(JOB_POLL_MS, combined); } catch { cancel(); throw error('OPERATION_CANCELLED'); }
       }
     }
@@ -135,7 +138,7 @@ export function createSshWorkspaceExtension(React, { window, document, createSsh
     else if (['/connect', '/disconnect', '/hosts'].includes(path)) void refresh();
     return result;
   };
-  const ui = createSshLauncher(React, { document, window, api: (path, body, signal) => request(path, { body, signal }) });
+  const ui = createSshLauncher(React, { document, window, api: (path, body, signal, options) => request(path, { ...(options ?? {}), body, signal }) });
   const words = {
     en: { close: 'Close', cancel: 'Cancel', busy: 'Working', continue: 'Continue', trust: 'Verify SSH host key', auth: 'SSH authentication', submit: 'Submit', accept: 'Trust and connect', review: 'Connection synchronization', partial: 'Some configuration could not be synchronized. The remote Host is available.', backup: 'Remote configuration backup requires review:', password: 'Password or key passphrase' },
     zh: { close: '关闭', cancel: '取消', busy: '处理中', continue: '继续', trust: '校验 SSH 主机密钥', auth: 'SSH 认证', submit: '提交', accept: '信任并连接', review: '连接同步结果', partial: '部分配置未同步成功，远端 Host 仍可使用。', backup: '远端配置备份需要检查：', password: '密码或密钥口令' },

@@ -137,6 +137,9 @@ export function buildCss() {
     '.wsh-ssh-button:hover:not(:disabled){background:var(--ssh-hover)}.wsh-ssh-button[data-kind=primary]{background:var(--ssh-primary);border-color:var(--ssh-primary);color:var(--ssh-inverted)}.wsh-ssh-button[data-kind=danger]{color:var(--ssh-error)}.wsh-ssh-button:disabled{opacity:.5;cursor:not-allowed}',
     '.wsh-ssh-muted{color:var(--ssh-muted);font-size:12px}.wsh-ssh-status{color:var(--ssh-muted);font-size:12px;padding:2px 0}.wsh-ssh-error-text{color:var(--ssh-error);font-size:12px}',
     '.wsh-ssh-notice{margin:0;padding:8px 10px;border:1px solid var(--ssh-border);border-radius:var(--dsw-radius-sm);display:flex;align-items:flex-start;justify-content:space-between;gap:10px;font-size:12px;overflow-wrap:anywhere}.wsh-ssh-notice-error{border-color:var(--ssh-error);color:var(--ssh-error)}',
+    '.wsh-ssh-progress{margin:0;padding:8px 10px;border:1px solid var(--ssh-border-strong);border-radius:var(--dsw-radius-sm);background:var(--ssh-panel);display:flex;align-items:center;gap:8px;font-size:12px;line-height:1.5;overflow-wrap:anywhere}',
+    '.wsh-ssh-progress:before{content:"";width:12px;height:12px;flex:none;border-radius:50%;border:2px solid var(--ssh-border-strong);border-top-color:var(--ssh-primary);animation:wsh-ssh-spin .9s linear infinite}',
+    '@keyframes wsh-ssh-spin{to{transform:rotate(360deg)}}',
     '.wsh-ssh-link{align-self:flex-start;border:0;background:transparent;color:inherit;font:inherit;font-size:15px;line-height:1;padding:2px 4px;cursor:pointer;border-radius:var(--dsw-radius-xs)}.wsh-ssh-link:hover{background:var(--ssh-hover)}',
     '.wsh-ssh-build-approval{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}',
     '.wsh-ssh-connections,.wsh-ssh-hosts,.wsh-ssh-ports,.wsh-ssh-picker{list-style:none;margin:0;padding:0;display:grid;gap:4px}',
@@ -180,7 +183,6 @@ export function buildCss() {
     '.wsh-ssh-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}',
     '@container(max-width:640px){.wsh-ssh-layout{grid-template-columns:minmax(0,1fr)}.wsh-ssh-sidebar{border-right:0;border-bottom:1px solid var(--ssh-border)}.wsh-ssh-detail{padding:12px}.wsh-ssh-port-form{grid-template-columns:minmax(0,1fr)}.wsh-ssh-facts{grid-template-columns:minmax(80px,120px) minmax(0,1fr)}.wsh-ssh-connection{grid-template-columns:minmax(0,1fr);row-gap:6px}.wsh-ssh-connection-actions{justify-self:end}}',
     '@media(max-width:520px){.wsh-ssh-dialog{width:calc(100vw - 16px);max-height:calc(100dvh - 16px)}.wsh-ssh-dialog-header,.wsh-ssh-dialog-body{padding:12px 14px}.wsh-ssh-search{flex-direction:column;align-items:stretch}}',
-    '@media(prefers-reduced-motion:reduce){.wsh-ssh-switch,.wsh-ssh-switch:before{transition:none}}',
+    '@media(prefers-reduced-motion:reduce){.wsh-ssh-switch,.wsh-ssh-switch:before{transition:none}.wsh-ssh-progress:before{animation:none}}',
   ].join('\n');
 }
-

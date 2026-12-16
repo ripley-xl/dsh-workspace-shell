@@ -10,27 +10,6 @@ const PROFILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const VERSION = /^[vV]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/u;
 const NPM_PACKAGE = '@deepseek-ai/dsh';
 const INSTALL_TIMEOUT_MS = 600_000;
-const HOST_STATUS_SCRIPT = [
-  "let raw = '';",
-  "process.stdin.setEncoding('utf8');",
-  "process.stdin.on('data', (chunk) => { raw += chunk; });",
-  "process.stdin.on('end', async () => {",
-  '  try {',
-  '    const { url: target } = JSON.parse(raw);',
-  '    const url = new URL(target);',
-  "    if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) process.exit(1);",
-  "    const landing = await fetch(url, { redirect: 'manual' });",
-  "    const entries = typeof landing.headers.getSetCookie === 'function' ? landing.headers.getSetCookie() : [landing.headers.get('set-cookie')].filter(Boolean);",
-  "    const cookie = entries.map((entry) => String(entry).split(';')[0]).filter(Boolean).join('; ');",
-  "    const response = await fetch(url.origin + '/api/workspace-host/status', {",
-  "      headers: { accept: 'application/json', origin: url.origin, ...(cookie ? { cookie } : {}) },",
-  '    });',
-  '    if (!response.ok) process.exit(1);',
-  '    const status = await response.json();',
-  '    process.stdout.write(JSON.stringify(status));',
-  '  } catch { process.exit(1); }',
-  '});',
-].join('\n');
 
 function checkProfile(profileId) {
   if (typeof profileId !== 'string' || !PROFILE.test(profileId)) {
@@ -145,54 +124,20 @@ export async function installGuestDsh(channel, { interpreter, version }, { signa
  * the exact local version, like a remote client installing its matching
  * server. Returns the original interpreter when no reliable target exists.
  */
-export async function ensureGuestDshVersion(channel, { interpreter, localVersion }, { signal, timeoutMs } = {}) {
+export async function ensureGuestDshVersion(channel, { interpreter, localVersion }, { signal, timeoutMs, onProgress } = {}) {
   const target = normalizeDshVersion(localVersion);
   if (!target || !interpreter?.node || !interpreter?.dsh) {
     return { interpreter, version: interpreter?.version ?? null, target, aligned: false };
   }
   const current = interpreter.version ?? await probeGuestDshVersion(channel, interpreter, { signal });
   if (current === target) return { interpreter: { ...interpreter, version: target }, version: target, target, aligned: false };
+  if (typeof onProgress === 'function') onProgress({ phase: 'installing', fromVersion: current, toVersion: target });
   await installGuestDsh(channel, { interpreter, version: target }, { signal, timeoutMs });
   const verified = await probeGuestDshVersion(channel, interpreter, { signal });
   if (verified !== target) {
     throw new SshRemoteError('REMOTE_DSH_ALIGN_FAILED', 'The remote DSH version did not match after installation.');
   }
   return { interpreter: { ...interpreter, version: target }, version: target, target, aligned: true, previousVersion: current };
-}
-
-/**
- * Reads the running Host's own restart status through its authenticated
- * loopback URL. Returns null when the Host cannot be asked; callers only block
- * on a status that positively reports active work.
- */
-export async function readGuestHostStatus(channel, { interpreter, card }, { signal, timeoutMs = 20_000 } = {}) {
-  if (!interpreter?.node || typeof card?.url !== 'string') return null;
-  let result;
-  try {
-    result = await channel.exec({
-      command: interpreter.node,
-      args: ['-e', HOST_STATUS_SCRIPT],
-      input: JSON.stringify({ url: card.url }),
-      signal,
-      timeoutMs,
-      maxStdoutBytes: 64 * 1024,
-      maxStderrBytes: 16 * 1024,
-    });
-  } catch {
-    return null;
-  }
-  if (result?.code !== 0) return null;
-  try {
-    const value = JSON.parse(String(result.stdout ?? ''));
-    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-/** A Host may be restarted for alignment only when it reports no active work. */
-export function guestHostBusy(status) {
-  return Boolean(status) && ((Number(status?.busy?.tasks) || 0) > 0 || (Number(status?.busy?.jobs) || 0) > 0);
 }
 
 /** Starts a Host detached; it publishes its card when the Web server is up. */

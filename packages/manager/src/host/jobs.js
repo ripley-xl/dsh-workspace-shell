@@ -61,9 +61,13 @@ export function createJobStore({ codeOf, maxJobs = DEFAULT_MAX_JOBS, retentionMs
       }
       const id = randomUUID().replaceAll('-', '');
       const controller = new AbortController();
-      const job = { id, kind, phase: 'running', result: null, error: null, settledAt: 0, controller };
+      const job = { id, kind, phase: 'running', result: null, error: null, progress: null, settledAt: 0, controller };
       jobs.set(id, job);
-      Promise.resolve().then(() => run(controller.signal)).then(
+      const report = (progress) => {
+        if (job.phase !== 'running' || !progress || typeof progress !== 'object' || Array.isArray(progress)) return;
+        job.progress = { ...progress };
+      };
+      Promise.resolve().then(() => run(controller.signal, report)).then(
         (result) => settle(job, { phase: 'done', result: result ?? null }),
         (cause) => settle(job, { phase: 'failed', error: { code: codeOf(cause) } }),
       );
@@ -74,7 +78,12 @@ export function createJobStore({ codeOf, maxJobs = DEFAULT_MAX_JOBS, retentionMs
     get(id) {
       const job = typeof id === 'string' && jobs.get(id);
       if (!job) return null;
-      return { id: job.id, kind: job.kind, phase: job.phase, ...(job.phase === 'done' ? { result: job.result } : {}), ...(job.phase === 'failed' ? { error: job.error } : {}) };
+      return {
+        id: job.id, kind: job.kind, phase: job.phase,
+        ...(job.phase === 'running' && job.progress ? { progress: job.progress } : {}),
+        ...(job.phase === 'done' ? { result: job.result } : {}),
+        ...(job.phase === 'failed' ? { error: job.error } : {}),
+      };
     },
 
     /** Aborts a running job; returns whether one was still running. */

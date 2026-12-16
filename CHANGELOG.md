@@ -1,12 +1,13 @@
 # Changelog
 
-## dsh-workspace-shell 0.5.84 · dsh-workspace-guest 0.6.5 · @local/dsh-ssh-remote 0.4.32（2026-12-16）
+## dsh-workspace-shell 0.5.84 · dsh-workspace-guest 0.5.84 · @local/dsh-ssh-remote 0.5.84（2026-12-16）
 
+- **Shell、SSH manager 与 Guest 统一版本号。** 三个包的 `package.json` 统一为 `0.5.84`，以后每次发布使用同一个版本号；打包脚本在生成 tarball 前校验三个清单版本一致，另有测试防止再次各自递增。
 - **打开远程页签时自动对齐 DSH 版本。** 本机以 Desktop 的 DSH 版本为目标，远端的 `dsh` 无论是旧版还是新版，都通过远端 npm 全局安装为与本机完全一致的 `@deepseek-ai/dsh@<版本>`，并复验 `--version`。
-- **已在运行的 Host 在版本不一致时自动重启到新版本。** 重启复用卡片里的原始 argv，并把 `--port 0` 钉回当前端口，页签、转发和登录 cookie 保持不变；`dshVersion` 与 CLI 版本不一致时也会触发重启。
-- **安全处理运行中的任务。** 重启前通过 Host 的 `/api/workspace-host/status` 读取任务状态；有活跃 tasks/jobs 时拒绝自动重启并返回 `REMOTE_HOST_RESTART_BUSY`，不安装也不杀进程，等宿主空闲后重试即可。
-- **范围覆盖两种打开方式。** `web/open`（新建页签）与 `web/discovered/attach`（其他 Host）都会在返回 URL 前对齐版本；版本探测失败或无本机版本时保持原有行为。
-- 新增中英文错误提示与测试，覆盖升级、降级、CLI 已是目标版本但运行中 Host 仍旧、忙碌保护、新启动 Host 和 discovered Host 接入。
+- **版本不一致时直接重启已运行的 Host。** 不再检查或等待 Host 空闲；重启复用卡片里的原始 argv，并把 `--port 0` 钉回当前端口，页签、转发和登录 cookie 保持不变。该 Host 上正在运行的 Agent、终端和后台任务会被中断。
+- **打开过程显示当前步骤。** `/web/open` 与 `/web/discovered/attach` 的异步任务通过 `job/get` 上报进度，launcher 在详情区依次显示“正在检查远端 DSH 版本 → 正在对齐远端 DSH 版本：X → Y → 正在重启远端 Host 以加载 DSH Y；该 Host 上正在运行的任务会被中断 → 正在打开远程页签”，对应按钮同步显示当前阶段。
+- **范围覆盖两种打开方式。** `web/open`（新建页签）与 `web/discovered/attach`（其他 Host）都会在返回 URL 前对齐版本并显示进度；版本探测失败或无本机版本时保持原有行为。
+- 新增中英文文案与测试，覆盖升级、降级、直接重启、`dshVersion` 与 CLI 版本不一致时重启、服务端进度、客户端轮询进度与统一版本校验。
 
 ### 升级方式
 

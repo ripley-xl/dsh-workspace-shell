@@ -19,7 +19,7 @@
 
 import { messages } from './launcher/messages.js';
 import { createComponents, buildCss } from './launcher/components.js';
-import { CONNECTED_PHASES, object, firstString, token, safeError, payload, normalizePorts, normalizeConnection, isNewerVersion, normalizeStatus, normalizeWebList, normalizeSshHosts, filterSshHosts, loopbackUrl, validatePortDraft, statusTextFor, phaseText, hostStateText, portStateText, emptyDetail, normalizeDiscovered, profileRows, publicHost } from './launcher/normalize.js';
+import { CONNECTED_PHASES, object, firstString, token, safeError, payload, normalizePorts, normalizeConnection, isNewerVersion, normalizeStatus, normalizeWebList, normalizeSshHosts, filterSshHosts, loopbackUrl, validatePortDraft, statusTextFor, phaseText, hostStateText, portStateText, emptyDetail, normalizeDiscovered, normalizeOpenProgress, profileRows, publicHost } from './launcher/normalize.js';
 export function createSshLauncher(React, deps = {}) {
   if (!React || typeof React.createElement !== 'function') throw new TypeError('createSshLauncher requires React.');
   const apiRaw = deps.api;
@@ -27,6 +27,15 @@ export function createSshLauncher(React, deps = {}) {
   const { createElement: h, useEffect, useId, useMemo, useRef, useState } = React;
   const injectedDocument = deps.document ?? globalThis.document ?? null;
   const { Button, Field, Notice, MoreMenu, Dialog, ConfirmPanel } = createComponents(React, injectedDocument);
+  const openingButtonKey = (progress, active) => active && progress?.phase ? `openingButton_${progress.phase}` : active ? 'opening' : 'newTab';
+  const openingProgressText = (progress, t) => {
+    if (!progress) return '';
+    if (progress.phase === 'checking') return t('openingProgress_checking', progress.toVersion || '');
+    if (progress.phase === 'installing') return t('openingProgress_installing', progress.fromVersion || '', progress.toVersion || '—');
+    if (progress.phase === 'restarting') return t('openingProgress_restarting', progress.toVersion || progress.version || '—');
+    if (progress.phase === 'starting') return t('openingProgress_starting', progress.version || progress.toVersion || '—');
+    return t('openingProgress_opening');
+  };
   // Optional integration callbacks may be supplied on the factory deps or per mount.
   const depsCallbacks = {
     onOpenWeb: typeof deps.onOpenWeb === 'function' ? deps.onOpenWeb : null,
@@ -163,7 +172,7 @@ export function createSshLauncher(React, deps = {}) {
     };
   }
 
-  function ProfileRow({ profile, host, detail, views, busy, syncing, restarting, operation, onOpen, onStop, onUpgrade, onApprove, onRestartDiscovered, onSyncDiscovered, t }) {
+  function ProfileRow({ profile, host, detail, views, busy, syncing, restarting, operation, openProgress, onOpen, onStop, onUpgrade, onApprove, onRestartDiscovered, onSyncDiscovered, t }) {
     const actions = hostActions(profile, host, detail, Boolean(busy), t);
     const opening = operation === `open:${profile.id}`;
     const stopping = operation === `stop:${profile.id}`;
@@ -216,11 +225,11 @@ export function createSshLauncher(React, deps = {}) {
           title: upgrading ? stepText : t('upgradeHint'),
           'aria-busy': upgrading || undefined,
         }, stepText) : null,
-        h(Button, { onClick: () => onOpen(profile), disabled: actions.newDisabled, title: actions.newHint }, t(opening ? 'opening' : 'newTab')),
+        h(Button, { onClick: () => onOpen(profile), disabled: actions.newDisabled, title: actions.newHint }, t(openingButtonKey(openProgress, opening))),
         h(Button, { kind: 'danger', onClick: () => onStop(host), disabled: actions.stopDisabled, title: actions.stopHint }, t(stopping ? 'operation_stop' : 'stop'))));
   }
 
-  function DetailPane({ connection, detail, loading, busy, operation, viewMap, notice, onDismissNotice, onCancel, onOpen, onStop, onUpgrade, onApprove, onOpenDiscovered, onRestartDiscovered, onSyncDiscovered, onStopDiscovered, onDismiss, t }) {
+  function DetailPane({ connection, detail, loading, busy, operation, openProgress, viewMap, notice, onDismissNotice, onCancel, onOpen, onStop, onUpgrade, onApprove, onOpenDiscovered, onRestartDiscovered, onSyncDiscovered, onStopDiscovered, onDismiss, t }) {
     if (!connection) {
       return h('section', { className: 'wsh-ssh-detail wsh-ssh-empty', role: 'status' },
         h('strong', null, t('noConnections')), h('p', { className: 'wsh-ssh-muted' }, t('noConnectionsHint')));
@@ -238,24 +247,29 @@ export function createSshLauncher(React, deps = {}) {
     // Every Host on this machine is card-reported now, so one list is enough:
     // declared profiles first, then running Hosts that have no profile row.
     const profileNodes = rows.map(({ profile, host }) => h(ProfileRow, {
-      key: profile.id, profile, host, detail, views: viewsFor(profile.id, host), busy, syncing, restarting, operation,
+      key: profile.id, profile, host, detail, views: viewsFor(profile.id, host), busy, syncing, restarting, operation, openProgress,
       onOpen, onStop, onUpgrade, onApprove, onRestartDiscovered, onSyncDiscovered, t,
     }));
-    const cardNodes = cards.map((card) => h('li', {
-      key: card.instanceId, className: 'wsh-ssh-host wsh-ssh-discovered-row', 'data-discovered-instance': card.instanceId,
-    },
-      h('div', { className: 'wsh-ssh-host-main' },
-        h('strong', { className: 'wsh-ssh-host-title' }, card.profileId || card.instanceId.slice(0, 8)),
-        h('span', { className: 'wsh-ssh-muted' }, ` · ${t('discoveredMeta', card.pid ?? '—', card.port ?? '—')}`)),
-      h('div', { className: 'wsh-ssh-host-actions' },
-        h(Button, { onClick: () => onOpenDiscovered?.(card), disabled: Boolean(busy), 'data-launcher-action': 'open-discovered' }, t('discoveredOpen')),
-        h(Button, { onClick: () => onRestartDiscovered?.(card), disabled: Boolean(busy), 'data-launcher-action': 'restart-discovered', 'aria-busy': restarting || undefined }, t(restarting ? 'operation_restart' : 'discoveredRestart')),
-        h(Button, { onClick: () => onSyncDiscovered?.(card), disabled: Boolean(busy), 'data-launcher-action': 'sync-discovered', 'aria-busy': syncing || undefined }, t(syncing ? 'operation_sync' : 'discoveredSync')),
-        h(Button, { kind: 'danger', onClick: () => onStopDiscovered?.(card), disabled: Boolean(busy), 'data-launcher-action': 'stop-discovered' }, t('discoveredStop')))));
+    const cardNodes = cards.map((card) => {
+      const opening = operation === `open-card:${card.instanceId}`;
+      const openLabel = t(opening ? openingButtonKey(openProgress, true) : 'discoveredOpen');
+      return h('li', {
+        key: card.instanceId, className: 'wsh-ssh-host wsh-ssh-discovered-row', 'data-discovered-instance': card.instanceId,
+      },
+        h('div', { className: 'wsh-ssh-host-main' },
+          h('strong', { className: 'wsh-ssh-host-title' }, card.profileId || card.instanceId.slice(0, 8)),
+          h('span', { className: 'wsh-ssh-muted' }, ` · ${t('discoveredMeta', card.pid ?? '—', card.port ?? '—')}`)),
+        h('div', { className: 'wsh-ssh-host-actions' },
+          h(Button, { onClick: () => onOpenDiscovered?.(card), disabled: Boolean(busy), 'data-launcher-action': 'open-discovered', 'aria-busy': opening || undefined }, openLabel),
+          h(Button, { onClick: () => onRestartDiscovered?.(card), disabled: Boolean(busy), 'data-launcher-action': 'restart-discovered', 'aria-busy': restarting || undefined }, t(restarting ? 'operation_restart' : 'discoveredRestart')),
+          h(Button, { onClick: () => onSyncDiscovered?.(card), disabled: Boolean(busy), 'data-launcher-action': 'sync-discovered', 'aria-busy': syncing || undefined }, t(syncing ? 'operation_sync' : 'discoveredSync')),
+          h(Button, { kind: 'danger', onClick: () => onStopDiscovered?.(card), disabled: Boolean(busy), 'data-launcher-action': 'stop-discovered' }, t('discoveredStop'))));
+    });
     const anyRow = profileNodes.length + cardNodes.length > 0;
     return h('section', { className: 'wsh-ssh-detail', 'aria-label': `${t('hostsTitle')}: ${connection.name}` },
       h(DetailHeader, { connection, detail, operation, onCancel, onDismiss, t }),
       h(Notice, { notice, onDismiss: onDismissNotice, t }),
+      openProgress ? h('p', { className: 'wsh-ssh-progress', role: 'status', 'aria-live': 'polite', 'data-progress-phase': openProgress.phase }, openingProgressText(openProgress, t)) : null,
       loading && !anyRow ? h('p', { className: 'wsh-ssh-status', role: 'status' }, t('loadingHosts')) : null,
       anyRow
         ? h('ul', { className: 'wsh-ssh-hosts', 'aria-label': t('hostsTitle') }, profileNodes, cardNodes)
@@ -411,6 +425,7 @@ export function createSshLauncher(React, deps = {}) {
     // sync on one connection must not freeze the rows of every other one.
     const [busy, setBusy] = useState(() => new Set());
     const [operation, setOperation] = useState('');
+    const [openProgress, setOpenProgress] = useState({});
     const [notices, setNotices] = useState({});
     const [portNotice, setPortNotice] = useState(null);
 
@@ -423,8 +438,8 @@ export function createSshLauncher(React, deps = {}) {
     const saveToken = useRef({ generation: 0, abort: null });
     const initialApplied = useRef(false);
 
-    const api = async (path, input, signal) => {
-      const value = await apiRaw(path, input, signal);
+    const api = async (path, input, signal, options) => {
+      const value = await apiRaw(path, input, signal, options);
       if (value && typeof value === 'object' && value.ok === false) {
         const reason = typeof value.error?.message === 'string' && value.error.message.trim()
           ? value.error.message.trim().slice(0, 200) : 'The request failed.';
@@ -477,9 +492,20 @@ export function createSshLauncher(React, deps = {}) {
         next.delete(scope);
         return next;
       });
-      setOperation((current) => (current.startsWith('open:') || current.startsWith('stop:')
+      setOperation((current) => (current.startsWith('open:') || current.startsWith('open-card:') || current.startsWith('stop:')
         || current === scope || current === 'connect' || current === 'restart' ? '' : current));
     };
+    const putOpenProgress = (hostId, value) => {
+      const progress = normalizeOpenProgress(value);
+      if (!progress) return;
+      setOpenProgress((current) => ({ ...current, [hostId]: progress }));
+    };
+    const clearOpenProgress = (hostId) => setOpenProgress((current) => {
+      if (!Object.hasOwn(current, hostId)) return current;
+      const next = { ...current };
+      delete next[hostId];
+      return next;
+    });
     const track = (label, event, hostId = '') => {
       if (Array.isArray(tracks)) tracks.push({ label, event, hostId });
     };
@@ -946,12 +972,17 @@ export function createSshLauncher(React, deps = {}) {
       beginBusy(`open:${connection.id}`);
       setOperation(`open:${profile.id}`);
       dropNotice(`host:${connection.id}`);
-      api('/web/open', { hostId: connection.id, profileId: profile.id }).then((value) => {
+      putOpenProgress(connection.id, { phase: 'checking' });
+      const report = (value) => { if (alive.current) putOpenProgress(connection.id, value); };
+      api('/web/open', { hostId: connection.id, profileId: profile.id }, undefined, { onProgress: report }).then((value) => {
         if (alive.current) handoffWeb(connection, profile, value, 'open');
       }, (cause) => {
         if (alive.current) putNotice(`host:${connection.id}`, failure(cause));
       }).finally(() => {
-        if (alive.current) clearBusy(`open:${connection.id}`);
+        if (alive.current) {
+          clearOpenProgress(connection.id);
+          clearBusy(`open:${connection.id}`);
+        }
       });
     }
 
@@ -1039,14 +1070,20 @@ export function createSshLauncher(React, deps = {}) {
     function openDiscovered(connection, card) {
       if (!alive.current || rowBusy(connection.id) || !connection || !card?.instanceId) return;
       beginBusy(`open:${connection.id}`);
+      setOperation(`open-card:${card.instanceId}`);
       dropNotice(`host:${connection.id}`);
-      api('/web/discovered/attach', { hostId: connection.id, instanceId: card.instanceId }).then((value) => {
+      putOpenProgress(connection.id, { phase: 'checking' });
+      const report = (value) => { if (alive.current) putOpenProgress(connection.id, value); };
+      api('/web/discovered/attach', { hostId: connection.id, instanceId: card.instanceId }, undefined, { onProgress: report }).then((value) => {
         if (!alive.current) return;
         handoffWeb(connection, { id: firstString(value?.profileId, card.profileId) }, value, 'open');
       }, (cause) => {
         if (alive.current) putNotice(`host:${connection.id}`, failure(cause));
       }).finally(() => {
-        if (alive.current) clearBusy(`open:${connection.id}`);
+        if (alive.current) {
+          clearOpenProgress(connection.id);
+          clearBusy(`open:${connection.id}`);
+        }
       });
     }
 
@@ -1263,7 +1300,7 @@ export function createSshLauncher(React, deps = {}) {
           onDismiss: () => setStatus((current) => ({ ...current, error: null })), t,
         }),
         h(DetailPane, {
-          connection: selected, detail, loading: detail.refreshing || !detailLoaded, busy: selectedBusy, operation, viewMap,
+          connection: selected, detail, loading: detail.refreshing || !detailLoaded, busy: selectedBusy, operation, openProgress: openProgress[selectedId] ?? null, viewMap,
           notice: notices[`host:${selectedId}`] ?? null,
           onDismissNotice: () => dropNotice(`host:${selectedId}`),
           onCancel: () => cancelConnect(selected),
@@ -1282,6 +1319,3 @@ export function createSshLauncher(React, deps = {}) {
 }
 
 const css = buildCss();
-
-
-

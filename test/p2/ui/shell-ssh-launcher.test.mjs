@@ -52,12 +52,12 @@ function harness(options = {}) {
     '/ports': () => ({ ok: true, forwards: [{ id: 'p1', remoteHost: '127.0.0.1', remotePort: 3000, localHost: '127.0.0.1', localPort: 54321, state: 'active' }] }),
     ...options.handlers,
   };
-  const api = (path, input, signal) => {
+  const api = (path, input, signal, options) => {
     calls.push({ path, input: plain(input ?? {}), signal });
     const handler = handlers[path];
     if (!handler) return Promise.reject(Object.assign(new Error(`unexpected path ${path}`), { code: 'INVALID_RESPONSE' }));
     try {
-      return Promise.resolve(handler(input, calls.length));
+      return Promise.resolve(handler(input, calls.length, options));
     } catch (cause) {
       return Promise.reject(cause);
     }
@@ -600,6 +600,44 @@ test('new tab opens a Web Host and hands the URL only to onOpenWeb', async (t) =
   assert.ok(opened[0][2].instanceId);
   // The URL never reaches rendered text or plain state.
   assert.doesNotMatch(text(h.view.toJSON()), /SECRET-TOKEN/);
+});
+
+test('opening a remote tab announces DSH version alignment and Host restart before handing off', async (t) => {
+  const gate = deferred();
+  const opened = [];
+  let report = null;
+  const h = await mountLauncher(t, {
+    props: { onOpenWeb: (...args) => { opened.push(args); } },
+    handlers: {
+      '/web/open': (input, count, options) => {
+        report = options.onProgress;
+        return gate.promise;
+      },
+    },
+  });
+  const row = h.view.root.findAll((node) => node.type === 'li' && node.props['data-state'] !== undefined).find((node) => text(node).includes('work'));
+  const newTab = row.findAll((node) => node.type === 'button' && text(node) === 'New tab')[0];
+  await flushEffects(() => newTab.props.onClick());
+  assert.match(text(h.view.root), /Checking the remote DSH version…/);
+  assert.match(text(h.view.root), /Checking DSH…/);
+  assert.equal(typeof report, 'function');
+
+  await act(async () => { report({ phase: 'installing', fromVersion: '0.3.0-rc.1', toVersion: '0.3.0-rc.2' }); });
+  assert.match(text(h.view.root), /Aligning remote DSH version: 0\.3\.0-rc\.1 → 0\.3\.0-rc\.2…/);
+  assert.match(text(h.view.root), /Aligning DSH…/);
+
+  await act(async () => { report({ phase: 'restarting', fromVersion: '0.3.0-rc.1', toVersion: '0.3.0-rc.2' }); });
+  assert.match(text(h.view.root), /Restarting the remote Host to load DSH 0\.3\.0-rc\.2… Active tasks on that Host will be interrupted\./);
+  assert.match(text(h.view.root), /Restarting Host…/);
+  assert.equal(opened.length, 0);
+
+  await act(async () => {
+    gate.resolve({ ok: true, instanceId: 'inst-work', profileId: 'work', url: SECRET_URL });
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0][1], SECRET_URL);
+  assert.doesNotMatch(text(h.view.root), /Checking the remote DSH version|Aligning remote DSH version|Restarting the remote Host/);
 });
 
 test('a non-loopback URL is refused and never handed to onOpenWeb', async (t) => {

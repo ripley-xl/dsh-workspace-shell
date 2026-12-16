@@ -10,6 +10,7 @@ export const PHASES = new Set(['idle', 'connecting', 'resolving', 'verifying_hos
   'reconnecting', 'syncing', 'cancelling', 'failed', 'offline', 'unknown']);
 export const HOST_STATES = new Set(['idle', 'starting', 'running', 'stopping', 'offline', 'failed', 'unknown']);
 export const PORT_STATES = new Set(['opening', 'active', 'closing', 'closed', 'failed', 'unknown']);
+export const OPEN_PROGRESS_PHASES = new Set(['checking', 'installing', 'restarting', 'starting', 'opening']);
 
 export function object(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
@@ -318,6 +319,27 @@ export function normalizeDiscovered(raw) {
       startedAt: firstString(item?.startedAt),
     };
   }).filter(Boolean);
+}
+
+/** Sanitizes the progress a long `/web/open` job reports while it runs. */
+export function normalizeOpenProgress(value) {
+  const raw = object(value);
+  const phase = token(raw.phase, OPEN_PROGRESS_PHASES, null);
+  if (!phase) return null;
+  const version = (...values) => {
+    for (const item of values) {
+      if (typeof item !== 'string') continue;
+      const text = item.trim();
+      if (/^[0-9A-Za-z.+-]{1,64}$/u.test(text)) return text;
+    }
+    return '';
+  };
+  return {
+    phase,
+    fromVersion: version(raw.fromVersion, raw.previousVersion),
+    toVersion: version(raw.toVersion, raw.targetVersion, raw.version),
+    version: version(raw.version, raw.toVersion, raw.targetVersion),
+  };
 }
 
 export function profileRows(detail) {

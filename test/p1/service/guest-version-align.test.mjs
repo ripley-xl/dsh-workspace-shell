@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  ensureGuestDshVersion, guestHostBusy, interpreterFromCard, normalizeDshVersion, probeGuestDshVersion, readGuestHostStatus,
+  ensureGuestDshVersion, interpreterFromCard, normalizeDshVersion, probeGuestDshVersion,
 } from '../../../packages/manager/src/host/guest-hosts.js';
 import { serviceFixture } from './helpers.mjs';
 
@@ -20,11 +20,11 @@ function card(overrides = {}) {
     version: 1, instanceId: OLD_INSTANCE, hostKey: 'profile:web', profile: 'web', pid: 5555, port: 3090,
     url: 'http://127.0.0.1:3090/?token=old-token', startedAt: now, heartbeatAt: now, supervised: false,
     cwd: '/home/u', argv: [NODE, DSH, '--profile', 'web', '--host', '127.0.0.1', '--port', '0', '--no-open'],
-    guestVersion: '0.6.5', dshVersion: null, ...overrides,
+    guestVersion: '0.5.84', dshVersion: null, ...overrides,
   };
 }
 
-function fakeGuestEnvironment({ initialCards = [], installedVersion = OLD, oldDshVersion = null, status = { ok: true, busy: { tasks: 0, jobs: 0 } } } = {}) {
+function fakeGuestEnvironment({ initialCards = [], installedVersion = OLD } = {}) {
   const env = {
     cards: initialCards.map((item) => ({ ...item })),
     installedVersion,
@@ -32,7 +32,7 @@ function fakeGuestEnvironment({ initialCards = [], installedVersion = OLD, oldDs
     installs: [],
     kills: [],
     spawns: [],
-    statuses: 0,
+    statusProbes: 0,
     alive: new Set(initialCards.map((item) => item.pid)),
     nextPid: 6666,
     nextInstance: NEW_INSTANCE,
@@ -47,8 +47,8 @@ function fakeGuestEnvironment({ initialCards = [], installedVersion = OLD, oldDs
       return { code: 0, stdout: `${env.installedVersion}\n`, stderr: '' };
     }
     if (request.command === NODE && request.args?.[0] === '-e') {
-      env.statuses += 1;
-      return status === null ? { code: 1, stdout: '', stderr: '' } : { code: 0, stdout: JSON.stringify(status), stderr: '' };
+      env.statusProbes += 1;
+      return { code: 1, stdout: '', stderr: '' };
     }
     if (request.command === 'sh' && script.includes('@deepseek-ai/dsh@')) {
       env.installs.push(script);
@@ -113,16 +113,13 @@ test('DSH version helpers normalize exact versions and inspect card interpreters
   assert.equal(normalizeDshVersion(null), null);
   assert.deepEqual(interpreterFromCard(card()), { node: NODE, dsh: DSH, version: null, argv: [NODE, DSH] });
   assert.equal(interpreterFromCard(card({ argv: ['node', 'dsh'] })), null);
-  assert.equal(guestHostBusy({ busy: { tasks: 1, jobs: 0 } }), true);
-  assert.equal(guestHostBusy({ busy: { tasks: 0, jobs: 1 } }), true);
-  assert.equal(guestHostBusy({ busy: { tasks: 0, jobs: 0 } }), false);
-  assert.equal(guestHostBusy(null), false);
 });
 
-test('ensureGuestDshVersion installs the exact local version into the CLI prefix and verifies it', async () => {
+test('ensureGuestDshVersion installs the exact local version into the CLI prefix, reports progress, and verifies it', async () => {
   const env = fakeGuestEnvironment({ installedVersion: OLD });
   const interpreter = { node: NODE, dsh: DSH, version: OLD, argv: [NODE, DSH] };
-  const result = await ensureGuestDshVersion({ exec: env.exec }, { interpreter, localVersion: `v${LOCAL}` });
+  const progress = [];
+  const result = await ensureGuestDshVersion({ exec: env.exec }, { interpreter, localVersion: `v${LOCAL}` }, { onProgress: (value) => progress.push(value) });
   assert.equal(result.aligned, true);
   assert.equal(result.previousVersion, OLD);
   assert.equal(result.version, LOCAL);
@@ -130,6 +127,7 @@ test('ensureGuestDshVersion installs the exact local version into the CLI prefix
   assert.equal(env.installs.length, 1);
   assert.match(env.installs[0], new RegExp(`PATH='${PREFIX}/bin':"\\$PATH"; export PATH; exec npm 'install' '--global' '--prefix' '${PREFIX}' '--no-audit' '--no-fund' '@deepseek-ai/dsh@${LOCAL}'`, 'u'));
   assert.deepEqual(env.probes, [LOCAL]);
+  assert.deepEqual(progress, [{ phase: 'installing', fromVersion: OLD, toVersion: LOCAL }]);
 });
 
 test('ensureGuestDshVersion removes a newer remote version when the local version differs', async () => {
@@ -149,7 +147,6 @@ test('ensureGuestDshVersion is a no-op when the remote version already matches',
   assert.equal(result.aligned, false);
   assert.equal(result.version, LOCAL);
   assert.equal(env.installs.length, 0);
-  assert.equal(env.statuses, 0);
 });
 
 test('ensureGuestDshVersion reports a failed npm install and a version that did not stick', async () => {
@@ -166,98 +163,112 @@ test('ensureGuestDshVersion reports a failed npm install and a version that did 
   await assert.rejects(ensureGuestDshVersion(stuck, { interpreter, localVersion: LOCAL }), (error) => error.code === 'REMOTE_DSH_ALIGN_FAILED');
 });
 
-test('probeGuestDshVersion and readGuestHostStatus are defensive about remote replies', async () => {
+test('probeGuestDshVersion is defensive about remote replies', async () => {
   assert.equal(await probeGuestDshVersion({ async exec() { return { code: 1, stdout: '' }; } }, { node: NODE, dsh: DSH }), null);
   assert.equal(await probeGuestDshVersion({ async exec() { return { code: 0, stdout: 'garbage\n' }; } }, { node: NODE, dsh: DSH }), null);
-  const missing = { async exec() { return { code: 1, stdout: '', stderr: '' }; } };
-  assert.equal(await readGuestHostStatus(missing, { interpreter: { node: NODE, dsh: DSH }, card: card() }), null);
-  const env = fakeGuestEnvironment({ status: { ok: true, busy: { tasks: 2, jobs: 0 } } });
-  assert.deepEqual(await readGuestHostStatus({ exec: env.exec }, { interpreter: { node: NODE, dsh: DSH }, card: card() }), { ok: true, busy: { tasks: 2, jobs: 0 } });
-  assert.equal(env.statuses, 1);
 });
 
-test('opening a profile starts a new Host with the local DSH version after aligning a mismatched CLI', async (t) => {
+test('opening a profile starts a new Host with the local DSH version and reports each step', async (t) => {
   const env = fakeGuestEnvironment({ installedVersion: OLD });
   const { fixture, record, runtime } = await connectedFixture(t, env);
   installForward(runtime);
-  const opened = await fixture.service.webOpen(record.id, { profileId: 'web' });
+  const progress = [];
+  const opened = await fixture.service.webOpen(record.id, { profileId: 'web', onProgress: (value) => progress.push(value) });
   assert.equal(opened.guest, true);
   assert.equal(opened.url, 'http://127.0.0.1:40020/?token=token-b');
   assert.equal(env.installs.length, 1);
   assert.equal(env.spawns.length, 1);
   assert.match(env.spawns[0], new RegExp(`'${NODE}' '${DSH}' '--profile' 'web'`, 'u'));
   assert.equal(env.cards[0].dshVersion, LOCAL);
+  assert.deepEqual(progress, [
+    { phase: 'checking', targetVersion: LOCAL },
+    { phase: 'installing', fromVersion: OLD, toVersion: LOCAL },
+    { phase: 'starting', version: LOCAL },
+    { phase: 'opening', version: LOCAL },
+  ]);
 });
 
-test('opening a profile leaves an already aligned new Host untouched', async (t) => {
+test('opening a profile leaves an already aligned new Host untouched and reports progress', async (t) => {
   const env = fakeGuestEnvironment({ installedVersion: LOCAL });
   const { fixture, record, runtime } = await connectedFixture(t, env);
   installForward(runtime);
-  const opened = await fixture.service.webOpen(record.id, { profileId: 'web' });
+  const progress = [];
+  const opened = await fixture.service.webOpen(record.id, { profileId: 'web', onProgress: (value) => progress.push(value) });
   assert.equal(opened.url, 'http://127.0.0.1:40020/?token=token-b');
   assert.equal(env.installs.length, 0);
   assert.equal(env.spawns.length, 1);
+  assert.deepEqual(progress.map((item) => item.phase), ['checking', 'starting', 'opening']);
 });
 
-test('opening an existing Host aligns its CLI and replays it only when the Host is idle', async (t) => {
-  const env = fakeGuestEnvironment({ initialCards: [card()], installedVersion: OLD, status: { ok: true, busy: { tasks: 0, jobs: 0 } } });
+test('opening an existing Host aligns its CLI and restarts it directly with progress', async (t) => {
+  const env = fakeGuestEnvironment({ initialCards: [card()], installedVersion: OLD });
   const { fixture, record, runtime } = await connectedFixture(t, env);
   installForward(runtime);
-  const opened = await fixture.service.webOpen(record.id, { profileId: 'web' });
+  const progress = [];
+  const opened = await fixture.service.webOpen(record.id, { profileId: 'web', onProgress: (value) => progress.push(value) });
   assert.equal(opened.instanceId, NEW_INSTANCE);
   assert.equal(opened.url, 'http://127.0.0.1:40020/?token=token-b');
   assert.equal(env.installs.length, 1);
-  assert.equal(env.statuses, 1);
   assert.deepEqual(env.kills, ['5555']);
   assert.equal(env.spawns.length, 1);
   assert.equal(env.cards[0].dshVersion, LOCAL);
+  assert.deepEqual(progress, [
+    { phase: 'checking', targetVersion: LOCAL },
+    { phase: 'installing', fromVersion: OLD, toVersion: LOCAL },
+    { phase: 'restarting', fromVersion: OLD, toVersion: LOCAL },
+    { phase: 'opening', version: LOCAL },
+  ]);
 });
 
-test('opening a busy mismatched Host refuses before installing or killing anything', async (t) => {
-  const env = fakeGuestEnvironment({ initialCards: [card()], installedVersion: OLD, status: { ok: true, busy: { tasks: 2, jobs: 0 } } });
+test('opening a mismatched Host restarts it directly without checking active tasks', async (t) => {
+  const env = fakeGuestEnvironment({ initialCards: [card()], installedVersion: OLD });
   const { fixture, record, runtime } = await connectedFixture(t, env);
   installForward(runtime);
-  await assert.rejects(
-    fixture.service.webOpen(record.id, { profileId: 'web' }),
-    (error) => error.code === 'REMOTE_HOST_RESTART_BUSY',
-  );
-  assert.equal(env.installs.length, 0);
-  assert.equal(env.kills.length, 0);
-  assert.equal(env.spawns.length, 0);
-  assert.equal(env.cards[0].instanceId, OLD_INSTANCE);
+  const progress = [];
+  const opened = await fixture.service.webOpen(record.id, { profileId: 'web', onProgress: (value) => progress.push(value) });
+  assert.equal(opened.instanceId, NEW_INSTANCE);
+  assert.deepEqual(env.kills, ['5555']);
+  assert.equal(env.installs.length, 1);
+  assert.equal(env.spawns.length, 1);
+  assert.equal(env.statusProbes, 0);
+  assert.equal(progress.some((item) => item.phase === 'restarting'), true);
 });
 
 test('a Host that reports its old version restarts even when the CLI was already upgraded', async (t) => {
-  const env = fakeGuestEnvironment({ initialCards: [card({ dshVersion: OLD })], installedVersion: LOCAL, status: { ok: true, busy: { tasks: 0, jobs: 0 } } });
+  const env = fakeGuestEnvironment({ initialCards: [card({ dshVersion: OLD })], installedVersion: LOCAL });
   const { fixture, record, runtime } = await connectedFixture(t, env);
   installForward(runtime);
-  const opened = await fixture.service.webOpen(record.id, { profileId: 'web' });
+  const progress = [];
+  const opened = await fixture.service.webOpen(record.id, { profileId: 'web', onProgress: (value) => progress.push(value) });
   assert.equal(opened.instanceId, NEW_INSTANCE);
   assert.equal(env.installs.length, 0);
-  assert.equal(env.statuses, 1);
   assert.equal(env.kills.length, 1);
   assert.equal(env.spawns.length, 1);
+  assert.deepEqual(progress.map((item) => item.phase), ['checking', 'restarting', 'opening']);
 });
 
-test('attaching a discovered Host aligns its DSH version before exposing a forwarded URL', async (t) => {
-  const env = fakeGuestEnvironment({ initialCards: [card()], installedVersion: OLD, status: { ok: true, busy: { tasks: 0, jobs: 0 } } });
+test('attaching a discovered Host aligns its DSH version and reports progress before exposing a URL', async (t) => {
+  const env = fakeGuestEnvironment({ initialCards: [card()], installedVersion: OLD });
   const { fixture, record, runtime } = await connectedFixture(t, env);
   installForward(runtime);
-  const attached = await fixture.service.attachDiscovered(record.id, { instanceId: OLD_INSTANCE });
+  const progress = [];
+  const attached = await fixture.service.attachDiscovered(record.id, { instanceId: OLD_INSTANCE, onProgress: (value) => progress.push(value) });
   assert.equal(attached.instanceId, NEW_INSTANCE);
   assert.equal(attached.url, 'http://127.0.0.1:40020/?token=token-b');
   assert.equal(env.installs.length, 1);
   assert.equal(env.spawns.length, 1);
+  assert.deepEqual(progress.map((item) => item.phase), ['checking', 'installing', 'restarting', 'opening']);
 });
 
-test('a running Host with a matching version is adopted without a status probe or restart', async (t) => {
+test('a running Host with a matching version is adopted without a restart and reports progress', async (t) => {
   const env = fakeGuestEnvironment({ initialCards: [card()], installedVersion: LOCAL });
   const { fixture, record, runtime } = await connectedFixture(t, env);
   installForward(runtime);
-  const opened = await fixture.service.webOpen(record.id, { profileId: 'web' });
+  const progress = [];
+  const opened = await fixture.service.webOpen(record.id, { profileId: 'web', onProgress: (value) => progress.push(value) });
   assert.equal(opened.instanceId, OLD_INSTANCE);
   assert.equal(opened.url, 'http://127.0.0.1:40020/?token=old-token');
-  assert.equal(env.statuses, 0);
   assert.equal(env.installs.length, 0);
   assert.equal(env.kills.length, 0);
+  assert.deepEqual(progress, [{ phase: 'checking', targetVersion: LOCAL }, { phase: 'opening', version: LOCAL }]);
 });

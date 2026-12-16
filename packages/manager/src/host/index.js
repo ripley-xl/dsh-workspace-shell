@@ -20,7 +20,6 @@ function httpStatus(code) {
   if (code === 'HOST_NOT_FOUND' || code === 'REMOTE_JOB_NOT_FOUND') return 404;
   if (code === 'SERVICE_DISPOSED') return 503;
   if (code === 'SYNC_CONFIRMATION_REQUIRED' || code === 'HOST_BUSY'
-    || code === 'REMOTE_HOST_RESTART_BUSY'
     || code === 'HOST_NOT_CONNECTED' || code === 'PROFILE_NOT_WEB' || code === 'REMOTE_INSTANCE_UNAVAILABLE'
     || code === 'UPGRADE_BUSY' || code === 'UPGRADE_RUNTIME_UNAVAILABLE'
     || code === 'UPGRADE_UNSUPPORTED_PROFILE' || code === 'UPGRADE_PROFILE_UNAVAILABLE') return 409;
@@ -233,7 +232,7 @@ export async function apply(ctx, config = {}) {
         try {
           const input = await body(request);
           if (job) {
-            const id = jobs.start('ssh-remote: ' + path, (signal) => handler(input, signal, request));
+            const id = jobs.start('ssh-remote: ' + path, (signal, progress) => handler(input, signal, request, progress));
             return Response.json({ ok: true, job: { id } }, { status: 202, headers: JSON_HEADERS });
           }
           return json(await handler(input, request.signal, request));
@@ -280,11 +279,12 @@ export async function apply(ctx, config = {}) {
       connected: listed.connected,
     };
   }, { job: true });
-  route('/api/ssh-remote/web/open', ['POST'], async (input, signal) => {
+  route('/api/ssh-remote/web/open', ['POST'], async (input, signal, request, progress) => {
     const host = await service.webOpen(hostId(input), {
       profileId: profileId(input),
       profileName: typeof input.profileName === 'string' ? input.profileName.slice(0, 256) : undefined,
       signal,
+      onProgress: progress,
     });
     return { ok: true, instanceId: host.instanceId, url: host.url, profileId: host.profileId };
   }, { job: true });
@@ -304,9 +304,10 @@ export async function apply(ctx, config = {}) {
   route('/api/ssh-remote/web/discovered/restart', ['POST'], (input) => service.restartDiscovered(hostId(input), {
     instanceId: typeof input.instanceId === 'string' ? input.instanceId : '',
   }), { job: true });
-  route('/api/ssh-remote/web/discovered/attach', ['POST'], (input, signal) => service.attachDiscovered(hostId(input), {
+  route('/api/ssh-remote/web/discovered/attach', ['POST'], (input, signal, request, progress) => service.attachDiscovered(hostId(input), {
     instanceId: typeof input.instanceId === 'string' ? input.instanceId : '',
     signal,
+    onProgress: progress,
   }), { job: true });
   route('/api/ssh-remote/web/attach', ['POST'], async (input) => {
     const host = await service.webAttach(hostId(input), { instanceId: instanceId(input) });

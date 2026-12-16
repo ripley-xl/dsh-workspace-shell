@@ -6,6 +6,14 @@ import { execFileSync } from 'node:child_process';
 const root = fileURLToPath(new URL('..', import.meta.url));
 if (!process.argv[2]) throw new Error('Usage: node scripts/package-workspace-bundle.mjs NEW_RELEASE_DIRECTORY');
 const output = resolve(process.argv[2]);
+const packageNames = ['shell', 'manager', 'guest'];
+const versions = await Promise.all(packageNames.map(async (name) => {
+  const manifest = JSON.parse(await readFile(resolve(root, 'packages', name, 'package.json'), 'utf8'));
+  return { name, version: manifest.version };
+}));
+if (new Set(versions.map((item) => item.version)).size !== 1) {
+  throw new Error(`Shell, manager and guest must share one version: ${versions.map((item) => `${item.name}=${item.version}`).join(', ')}`);
+}
 await mkdir(output);
 const pack = async (name) => {
   const staging = resolve(output, name);

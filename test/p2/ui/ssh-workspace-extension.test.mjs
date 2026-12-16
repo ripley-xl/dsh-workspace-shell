@@ -121,6 +121,28 @@ test('request surface rejects arbitrary paths, sanitizes errors and propagates c
   await assert.rejects(request('/status'), { code: 'OPERATION_CANCELLED' });
   assert.equal(calls, 1);
 });
+test('job-backed requests forward running progress to the caller callback', async () => {
+  const progress = [];
+  let polls = 0;
+  const fetcher = async (url) => {
+    if (url.endsWith('/web/open')) return Response.json({ ok: true, job: { id: 'job-open' } }, { status: 202 });
+    if (url.endsWith('/job/get')) {
+      polls += 1;
+      if (polls === 1) return Response.json({ ok: true, job: { id: 'job-open', phase: 'running', progress: { phase: 'installing', fromVersion: '0.3.0-rc.1', toVersion: '0.3.0-rc.2' } } });
+      if (polls === 2) return Response.json({ ok: true, job: { id: 'job-open', phase: 'running', progress: { phase: 'restarting', toVersion: '0.3.0-rc.2' } } });
+      return Response.json({ ok: true, job: { id: 'job-open', phase: 'done', result: { ok: true, url: 'http://127.0.0.1:4567/?token=secret' } } });
+    }
+    throw new Error('unexpected ' + url);
+  };
+  const request = createSshRequest(fetcher);
+  const result = await request('/web/open', { body: { hostId: 'c1', profileId: 'web' }, onProgress: (value) => progress.push(value) });
+  assert.equal(result.ok, true);
+  assert.equal(polls, 3);
+  assert.deepEqual(progress, [
+    { phase: 'installing', fromVersion: '0.3.0-rc.1', toVersion: '0.3.0-rc.2' },
+    { phase: 'restarting', toVersion: '0.3.0-rc.2' },
+  ]);
+});
 test('a remote Host upgrade connects without an upgrade prompt', async (t) => {
   const f = fixture(t, () => ({ ok: true, connections: [] }));
   const modal = [];

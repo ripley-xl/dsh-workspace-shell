@@ -1,7 +1,7 @@
 # Desktop → 远端 Web 自动同步设计
 
 日期：2026-12-16  
-状态：设计已确认；核心投影、协调器、执行器和设置页已实现，自动化测试通过。真实 anydev 验收、远端凭据接口写入与登录入口按钮尚未收尾。
+状态：设计已确认；核心投影、协调器、执行器和设置页已实现，自动化测试与真实 anydev 验收通过。远端凭据接口写入与登录入口按钮尚未收尾。
 
 ## 1. 目标
 
@@ -330,3 +330,11 @@ Desktop Host 的持久化状态只保存：
 3. 第三方插件自动适配与配置拒绝处理，凭据接口与托管所有权。
 4. DSH 设置页“Desktop 同步”、anydev 快捷入口、锁定/预置/自动排除折叠展示；移除旧的重复同步入口。
 5. 全量测试、Client 构建和真实 anydev 验收。
+
+## 12. 真实 anydev 验收记录（2026-12-16）
+
+- 验收前备份：`~/.dsh/backups/desktop-auto-sync-20261216T115610Z`（anydev 上，包含 `profiles/web`、`storages`、`.credentials.yaml`、host cards 与校验和）。
+- 验收方式：在临时 `DSH_HOME` 构造受控 Desktop profile，通过项目实际 `SshRemoteService`、`createServiceTargets`、`createAutoSyncCoordinator`、`remote-ops` 直连真实 anydev `web`，不修改本机正在运行的 Desktop profile。
+- 通过场景：初始无差异不写入不重启；第三方插件卸载、安装 `0.2.2`、升级 `0.2.3`，Host 每次立即重启且保持端口 `32893`；白名单插件包、bundle、patch 与偏好修改完全不影响远端，取消勾选后恢复严格镜像；机器专属 `pnpmCommand`、本机绝对路径与凭据字段被跳过，远端原值保留且状态只记录安全字段；API Key 新增、更新、删除、全部删除与远端独有 key 保留，凭据-only 变更不重启 Host，状态和日志不含秘密；离线标记待同步、重连后补齐；无效 YAML 补丁整体回滚并恢复可用 Host。
+- 实测修复：过滤远端大体积运行态偏好文件，避免超出 SSH 输出上限；保留远端已有的凭据/机器专属 patch 条目，条目等价时沿用远端原字节避免无意义重写和重启。
+- 验收后已从备份恢复 anydev 的 `profiles/web`、`storages` 与 `.credentials.yaml`，清理全部测试文件与测试凭据，并重新启动原 `web` Host（端口 `32893` 正常提供认证入口）。

@@ -237,9 +237,12 @@ export function planPatchMirror({ desktopText = '', targetText = '', whitelist =
     if (white.has(owner) || group === 'locked-target' || incompatible.has(owner) || rejectedSet.has(entry.id)) {
       keepTarget(entry); continue;
     }
-    if (patchExclusion(entry.block)?.reason === 'machine-specific') {
+    const excluded = patchExclusion(entry.block);
+    if (excluded) {
       keepTarget(entry);
-      exclusions.push({ scope: 'config', target: owner, field: entry.id, reason: 'machine-specific', detail: 'preserved-remote' });
+      if (!desktopEntries.some((row) => row.id === entry.id)) {
+        exclusions.push({ scope: 'config', target: owner, field: entry.id, reason: excluded.reason, detail: 'preserved-remote' });
+      }
       continue;
     }
     // No Desktop source for this entry: remove it (strict mirror).
@@ -259,6 +262,18 @@ export function planPatchMirror({ desktopText = '', targetText = '', whitelist =
   }
   const header = targetText ? patchHeader(targetText) : patchHeader(desktopText);
   const text = blocks.length === 0 ? (header || '') : `${header || ''}${blocks.join('\n')}`;
+  // The parser normalizes block boundaries (notably blank lines between
+  // entries). If the resulting entries are identical to the remote file, keep
+  // the remote bytes so an otherwise unchanged Desktop never triggers a
+  // rewrite or Host restart just because formatting differed.
+  const sameEntries = blocks.length === targetEntries.length
+    && targetEntries.every((entry, index) => entry.block.replace(/\s+$/u, '') === blocks[index].replace(/\s+$/u, ''));
+  if (sameEntries && targetText) {
+    return {
+      text: targetText, changed: false, ids: [...seen], exclusions,
+      removed: [],
+    };
+  }
   const normalized = text.replace(/\s+$/u, '');
   const current = String(targetText ?? '').replace(/\s+$/u, '');
   return {
@@ -402,6 +417,10 @@ export function planPreferenceMirror({ local = {}, remote = {}, whitelist = [], 
     const owner = preferenceOwner(target, knownPlugins);
     if (owner && white.has(owner)) continue;
     if (protectedPrefixes.some((prefix) => target.startsWith(prefix))) continue;
+    let candidate;
+    try { candidate = JSON.parse(remote[target]); } catch { continue; }
+    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)
+      && ('sessionId' in candidate || 'pid' in candidate || 'host' in candidate)) continue;
     deletes.push(target);
   }
   return { writes, unchanged, deletes, exclusions };

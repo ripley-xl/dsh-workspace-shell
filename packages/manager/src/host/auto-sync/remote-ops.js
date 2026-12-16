@@ -19,27 +19,48 @@ const dsh = path.join(home, '.dsh');
 const profileId = process.argv[1];
 const dir = path.join(dsh, 'profiles', profileId);
 const out = { manifest: null, patchText: '', preferences: {}, credentials: {}, credentialRefs: [] };
+const excluded = /(?:secret|token|grant|credential|password|running|history|cache|discovery|session|ledger)/i;
+const stateful = /(?:^|[.-])(?:active|resume|branch|tree|worktree|worktrees|complete|predict|later|installed|board|turkish|untangle|auto-backup|goal|memory|secrets|state)(?:[.-]|$)/i;
+const MAX_PREFERENCE_BYTES = 256 * 1024;
 try { out.manifest = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); } catch {}
 try { out.patchText = fs.readFileSync(path.join(dir, 'cordis.patch.yml'), 'utf8'); } catch {}
 const collect = (base, targetPrefix) => {
   let names = [];
   try { names = fs.readdirSync(base, { withFileTypes: true }); } catch { return; }
   for (const ent of names) {
-    if (!ent.isDirectory()) continue;
+    if (!ent.isDirectory() || excluded.test(ent.name)) continue;
     let files = [];
     try { files = fs.readdirSync(path.join(base, ent.name), { withFileTypes: true }); } catch { continue; }
     for (const file of files) {
-      if (!file.isFile() || !file.name.endsWith('.json')) continue;
+      if (!file.isFile() || !file.name.endsWith('.json') || excluded.test(file.name) || stateful.test(file.name)) continue;
       const target = targetPrefix + '/' + ent.name + '/' + file.name;
-      try { out.preferences[target] = fs.readFileSync(path.join(base, ent.name, file.name), 'utf8'); } catch {}
+      const filePath = path.join(base, ent.name, file.name);
+      try {
+        const stat = fs.statSync(filePath);
+        if (!stat.isFile() || stat.size > MAX_PREFERENCE_BYTES) continue;
+        const text = fs.readFileSync(filePath, 'utf8');
+        const value = JSON.parse(text);
+        if (value && typeof value === 'object' && !Array.isArray(value)
+          && ('sessionId' in value || 'pid' in value || 'host' in value)) continue;
+        out.preferences[target] = text;
+      } catch {}
     }
   }
 };
 try {
   const files = fs.readdirSync(dir, { withFileTypes: true });
   for (const file of files) {
-    if (!file.isFile() || !file.name.startsWith('.dsh-') || !file.name.endsWith('.json')) continue;
-    try { out.preferences['profiles/' + profileId + '/' + file.name] = fs.readFileSync(path.join(dir, file.name), 'utf8'); } catch {}
+    if (!file.isFile() || !file.name.startsWith('.dsh-') || !file.name.endsWith('.json') || excluded.test(file.name)) continue;
+    try {
+      const filePath = path.join(dir, file.name);
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile() || stat.size > MAX_PREFERENCE_BYTES) continue;
+      const text = fs.readFileSync(filePath, 'utf8');
+      const value = JSON.parse(text);
+      if (value && typeof value === 'object' && !Array.isArray(value)
+        && ('sessionId' in value || 'pid' in value || 'host' in value)) continue;
+      out.preferences['profiles/' + profileId + '/' + file.name] = text;
+    } catch {}
   }
 } catch {}
 collect(path.join(dsh, 'storages'), 'storages');
@@ -117,7 +138,13 @@ export async function readRemoteTargetState(channel, { profileId = 'web', interp
   const bundles = Array.isArray(manifest?.dsh?.profile?.bundles) ? manifest.dsh.profile.bundles : [];
   const preferences = {};
   for (const [key, value] of Object.entries(parsed.preferences && typeof parsed.preferences === 'object' ? parsed.preferences : {})) {
-    if (isPreferenceCandidatePath(key) && typeof value === 'string') preferences[key] = value;
+    if (!isPreferenceCandidatePath(key) || typeof value !== 'string') continue;
+    try {
+      const candidate = JSON.parse(value);
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)
+        && ('sessionId' in candidate || 'pid' in candidate || 'host' in candidate)) continue;
+      preferences[key] = value;
+    } catch { /* invalid JSON is not a safe preference to mirror or delete */ }
   }
   const credentialRefs = Array.isArray(parsed.credentialRefs) ? parsed.credentialRefs.filter((ref) => typeof ref === 'string') : [];
   return {

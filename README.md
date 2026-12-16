@@ -72,7 +72,7 @@ DSH_SSH_REMOTE_P2_VM=1 node --test test/p2/transport/*.test.mjs
 
 - 远端需要可用的 `node`、`npm` 与 `dsh`；打开远程页签会自动把 `@deepseek-ai/dsh` 安装为本机精确版本，安装需要远端能访问 npm registry。版本不一致的 Host 会直接重启，运行中的任务会中断；launcher 会提前显示正在重启及影响范围。
 - Desktop 自动同步当前只覆盖 Desktop → 远端 Web Host：不做远端 → Desktop 反向同步，不复制 OAuth、订阅登录、Cookie 或浏览器登录态，也不复制会话、运行状态和缓存。OAuth 与订阅账号目前只在同步页提示需在远端单独登录，尚无逐目标打开登录页的按钮。
-- 自动排除项的展示使用归属推断和字段规则；凭据由远端 Node 辅助程序原子更新远端凭据文件的 `refs`，尚未改走远端 credentials 服务接口。真实 anydev 的完整验收（含安装/回滚/凭据）待单独执行。
+- 自动排除项的展示使用归属推断和字段规则；凭据由远端 Node 辅助程序原子更新远端凭据文件的 `refs`，尚未改走远端 credentials 服务接口。真实 anydev 已用受控 Desktop profile 完成安装、升级、卸载、重启、白名单、机器专属值保留、凭据新增/更新/删除、离线补齐与失败回滚验收，验收后已恢复原配置。
 - 旧 controller 实例不会自动停止：手动结束远端 `dsh-ssh-remote-controller` 进程后，再用清理动作删除 `~/.dsh/ssh-remote/` 下的运行包、实例和日志。
 - 单个 ProxyJump 字段只接受单跳；嵌套别名链最多 8 跳。
 - 真实 Agent、Terminal 和后台任务活动查询未接入。

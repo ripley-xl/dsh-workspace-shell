@@ -18,6 +18,8 @@ function targetStateText(overrides = {}) {
     preferences: {
       'profiles/web/.dsh-open-market-user.json': '{"theme":"light"}',
       'profiles/web/.dsh-secret.json': '{"token":"do-not-read"}',
+      'profiles/web/.dsh-root-state.json': '{"pid":123,"theme":"runtime-state"}',
+      'profiles/web/.dsh-invalid.json': 'not-json',
       'storages/dsh-ok/settings.json': '{"enabled":false}',
       'storages/dsh-ok/state.json': '{"pid":1}',
     },

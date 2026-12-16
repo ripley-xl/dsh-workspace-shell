@@ -247,3 +247,35 @@ test('whitelisted plugin credentials referenced from its own config or preferenc
   assert.deepEqual(plan.skipped.map((item) => item.ref).sort(), ['PET_OWN_API_KEY', 'PRIVATE_PLUGIN_KEY']);
   assert.deepEqual(plan.nextManaged, ['DEEPSEEK_API_KEY']);
 });
+
+test('patch mirror keeps remote-only secret or machine entries and never rewrites equivalent formatted remote files', () => {
+  const remoteText = `# Remote header with blank-line spacing
+
+- id: ui-theme
+  name: dsh-theme
+  config:
+    mode: light
+
+- id: remote-secret-entry
+  name: dsh-other
+  config:
+    token: keep-remote-secret
+
+- id: remote-machine-entry
+  name: dsh-local
+  config:
+    cwd: /home/anydev/work
+`;
+  const unchanged = planPatchMirror({ desktopText: remoteText, targetText: remoteText, whitelist: [] });
+  assert.equal(unchanged.changed, false);
+  assert.equal(unchanged.text, remoteText, 'equivalent entries keep remote bytes and blank lines');
+
+  const desktopChanged = '- id: ui-theme\n  name: dsh-theme\n  config:\n    mode: dark\n';
+  const changed = planPatchMirror({ desktopText: desktopChanged, targetText: remoteText, whitelist: [] });
+  assert.equal(changed.changed, true);
+  assert.match(changed.text, /mode: dark/u);
+  assert.match(changed.text, /id: remote-secret-entry[\s\S]*token: keep-remote-secret/u);
+  assert.match(changed.text, /id: remote-machine-entry[\s\S]*cwd: \/home\/anydev\/work/u);
+  assert.ok(changed.exclusions.some((item) => item.field === 'remote-secret-entry' && item.reason === 'secret-or-credential'));
+  assert.ok(changed.exclusions.some((item) => item.field === 'remote-machine-entry' && item.reason === 'machine-specific'));
+});

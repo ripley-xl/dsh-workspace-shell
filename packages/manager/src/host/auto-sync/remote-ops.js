@@ -11,7 +11,7 @@ import { SshRemoteError } from '../ssh/errors.js';
 import { parsePatchEntries } from '../remote-config.js';
 import { isPreferenceCandidatePath } from './policy.js';
 
-const TARGET_STATE_SCRIPT = String.raw`
+export const TARGET_STATE_SCRIPT = String.raw`
 const fs = require('node:fs');
 const path = require('node:path');
 const home = process.env.HOME;

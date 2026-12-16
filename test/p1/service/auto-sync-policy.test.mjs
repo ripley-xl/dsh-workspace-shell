@@ -265,17 +265,44 @@ test('patch mirror keeps remote-only secret or machine entries and never rewrite
   name: dsh-local
   config:
     cwd: /home/anydev/work
+
+- id: shared-secret-entry
+  name: dsh-shared
+  config:
+    token: keep-remote-sharing-secret
+
+- id: shared-machine-entry
+  name: dsh-shared-local
+  config:
+    cwd: /home/anydev/shared
 `;
   const unchanged = planPatchMirror({ desktopText: remoteText, targetText: remoteText, whitelist: [] });
   assert.equal(unchanged.changed, false);
   assert.equal(unchanged.text, remoteText, 'equivalent entries keep remote bytes and blank lines');
 
-  const desktopChanged = '- id: ui-theme\n  name: dsh-theme\n  config:\n    mode: dark\n';
+  const desktopChanged = `- id: ui-theme
+  name: dsh-theme
+  config:
+    mode: dark
+- id: shared-secret-entry
+  name: dsh-shared
+  config:
+    token: desktop-sharing-secret
+- id: shared-machine-entry
+  name: dsh-shared-local
+  config:
+    cwd: /Users/me/shared
+`;
   const changed = planPatchMirror({ desktopText: desktopChanged, targetText: remoteText, whitelist: [] });
   assert.equal(changed.changed, true);
   assert.match(changed.text, /mode: dark/u);
   assert.match(changed.text, /id: remote-secret-entry[\s\S]*token: keep-remote-secret/u);
   assert.match(changed.text, /id: remote-machine-entry[\s\S]*cwd: \/home\/anydev\/work/u);
+  assert.match(changed.text, /id: shared-secret-entry[\s\S]*token: keep-remote-sharing-secret/u, 'same-id remote secret value is preserved');
+  assert.match(changed.text, /id: shared-machine-entry[\s\S]*cwd: \/home\/anydev\/shared/u, 'same-id remote machine value is preserved');
+  assert.doesNotMatch(changed.text, /desktop-sharing-secret|\/Users\/me\/shared/u);
   assert.ok(changed.exclusions.some((item) => item.field === 'remote-secret-entry' && item.reason === 'secret-or-credential'));
   assert.ok(changed.exclusions.some((item) => item.field === 'remote-machine-entry' && item.reason === 'machine-specific'));
+  assert.ok(changed.exclusions.some((item) => item.field === 'shared-secret-entry' && item.reason === 'secret-or-credential'));
+  assert.ok(changed.exclusions.some((item) => item.field === 'shared-machine-entry' && item.reason === 'machine-specific'));
 });

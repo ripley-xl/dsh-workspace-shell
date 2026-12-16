@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFile } from 'node:fs/promises';
+import { readFile, mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
 
-import { readRemoteTargetState, applyRemoteProjection } from '../../../packages/manager/src/host/auto-sync/remote-ops.js';
+import { TARGET_STATE_SCRIPT, readRemoteTargetState, applyRemoteProjection } from '../../../packages/manager/src/host/auto-sync/remote-ops.js';
 import { buildTargetProjection } from '../../../packages/manager/src/host/auto-sync/policy.js';
 
 const HOME = '/home/remote';
@@ -107,7 +110,23 @@ test('remote apply writes manifest, validates patch, preferences, restarts and s
   const target = {
     dependencies: { 'dsh-restart-now': '1.5.0', 'dsh-stale': '1.0.0', 'dsh-workspace-guest': 'file:/tmp/g.tgz' },
     bundles: ['@deepseek-ai/dsh-web-app', 'dsh-stale', 'dsh-workspace-guest'],
-    patchText: '- id: theme\n  name: dsh-theme\n  config:\n    mode: light\n- id: remote-extra\n  name: dsh-extra\n  config:\n    stale: true\n',
+    patchText: `- id: theme
+  name: dsh-theme
+  config:
+    mode: light
+- id: remote-extra
+  name: dsh-extra
+  config:
+    stale: true
+- id: remote-only-secret
+  name: dsh-other
+  config:
+    token: keep-remote-only-secret
+- id: remote-only-machine
+  name: dsh-other-local
+  config:
+    cwd: /home/anydev/only
+`,
     preferences: {
       'profiles/web/.dsh-open-market-user.json': '{"theme":"light","cwd":"/home/remote/x"}',
       'storages/dsh-ok/settings.json': '{"enabled":false,"secret":"remote-secret"}',
@@ -141,6 +160,8 @@ test('remote apply writes manifest, validates patch, preferences, restarts and s
   const patch = fake.files.get(`${HOME}/.dsh/profiles/web/cordis.patch.yml`);
   assert.match(patch, /mode: dark/u);
   assert.doesNotMatch(patch, /remote-extra/u);
+  assert.match(patch, /id: remote-only-secret[\s\S]*token: keep-remote-only-secret/u, 'remote-only credential patch entry survives an unrelated rewrite');
+  assert.match(patch, /id: remote-only-machine[\s\S]*cwd: \/home\/anydev\/only/u, 'remote-only machine patch entry survives an unrelated rewrite');
   const pref = JSON.parse(fake.files.get(`${HOME}/.dsh/profiles/web/.dsh-open-market-user.json`));
   assert.equal(pref.theme, 'dark');
   assert.equal(pref.cwd, '/home/remote/x', 'machine-specific value preserves remote');
@@ -224,4 +245,83 @@ test('credential helper failure is isolated from a successful profile restart', 
   assert.equal(result.credentialError, 'REMOTE_SYNC_CREDENTIAL_FAILED');
   assert.equal(restarts, 1);
   assert.match(fake.files.get(`${HOME}/.dsh/profiles/web/cordis.patch.yml`), /mode: dark/u);
+});
+
+test('remote state reader filters oversized, excluded, stateful, root-state and invalid preference files before printing', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-auto-sync-target-state-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dshHome = path.join(root, '.dsh');
+  const profile = path.join(dshHome, 'profiles', 'web');
+  const writable = path.join(dshHome, 'storages', 'dsh-ok');
+  const excludedDir = path.join(dshHome, 'storages', 'dsh-secrets');
+  const ledgerDir = path.join(dshHome, 'storages', 'cost-meter');
+  await mkdir(profile, { recursive: true });
+  await mkdir(writable, { recursive: true });
+  await mkdir(excludedDir, { recursive: true });
+  await mkdir(ledgerDir, { recursive: true });
+  const tooBig = JSON.stringify({ blob: 'x'.repeat(300 * 1024) });
+  const hugeLedger = JSON.stringify({ blob: 'x'.repeat(9 * 1024 * 1024) });
+  await writeFile(path.join(dshHome, '.credentials.yaml'), 'version: 1\nrefs:\n  DEEPSEEK_API_KEY: dummy\nrecords: {}\n');
+  await writeFile(path.join(profile, 'package.json'), JSON.stringify({
+    name: 'dsh-profile-web', dependencies: { 'dsh-ok': '1.0.0' },
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-web-app', 'dsh-ok'] } },
+  }));
+  await writeFile(path.join(profile, 'cordis.patch.yml'), '- id: kept\n  name: dsh-ok\n  config:\n    enabled: true\n');
+  await writeFile(path.join(profile, '.dsh-open-market-user.json'), JSON.stringify({ theme: 'dark' }));
+  await writeFile(path.join(profile, '.dsh-root-state.json'), JSON.stringify({ pid: 42, theme: 'runtime' }));
+  await writeFile(path.join(profile, '.dsh-invalid.json'), 'not-json');
+  await writeFile(path.join(profile, '.dsh-secret.json'), JSON.stringify({ token: 'hidden' }));
+  await writeFile(path.join(profile, '.dsh-too-big.json'), tooBig);
+  await writeFile(path.join(writable, 'settings.json'), JSON.stringify({ enabled: true }));
+  await writeFile(path.join(writable, 'state.json'), JSON.stringify({ mode: 'stateful' }));
+  await writeFile(path.join(writable, 'active.json'), JSON.stringify({ mode: 'active' }));
+  await writeFile(path.join(writable, 'cache.json'), JSON.stringify({ mode: 'cache' }));
+  await writeFile(path.join(writable, 'bad.json'), 'not-json');
+  await writeFile(path.join(writable, 'host-state.json'), JSON.stringify({ host: 'runtime', mode: 'host' }));
+  await writeFile(path.join(writable, 'too-big.json'), tooBig);
+  await writeFile(path.join(writable, 'notes.txt'), 'ignored');
+  await writeFile(path.join(excludedDir, 'private.json'), JSON.stringify({ theme: 'private-dir' }));
+  await writeFile(path.join(ledgerDir, 'ledger.json'), hugeLedger);
+
+  const run = spawnSync(process.execPath, ['-e', TARGET_STATE_SCRIPT, 'web'], {
+    env: { ...process.env, HOME: root }, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.ok(run.stdout.length < 100_000, `only candidate preferences cross SSH, got ${run.stdout.length} bytes`);
+  const parsed = JSON.parse(run.stdout);
+  assert.deepEqual(Object.keys(parsed.preferences).sort(), [
+    'profiles/web/.dsh-open-market-user.json',
+    'storages/dsh-ok/settings.json',
+  ]);
+  assert.deepEqual(parsed.credentialRefs, ['DEEPSEEK_API_KEY']);
+  assert.equal(parsed.manifest.name, 'dsh-profile-web');
+  assert.match(parsed.patchText, /id: kept/u);
+});
+
+test('whitespace-only or formatting-only patch differences do not upload, install or restart', async () => {
+  const remoteText = '# Remote header\n\n- id: theme\n  name: dsh-theme\n  config:\n    mode: light\n\n';
+  const desktopText = '- id: theme\n  name: dsh-theme\n  config:\n    mode: light\n';
+  const target = {
+    dependencies: {}, bundles: [], patchText: remoteText, preferences: {}, credentials: {}, manifest: { name: 'profile' },
+  };
+  const projection = buildTargetProjection({
+    desktop: { dependencies: {}, bundles: [], patchText: desktopText, preferences: [], credentials: {}, knownPlugins: [] },
+    target, whitelist: [],
+  });
+  assert.equal(projection.changed, false);
+  assert.equal(projection.patch.changed, false);
+  assert.equal(projection.patch.text, remoteText);
+  const fake = fakeChannel();
+  let restarts = 0;
+  const result = await applyRemoteProjection(fake.channel, {
+    profileId: 'web', interpreter, targetState: target, plan: projection, stamp,
+    restartHost: async () => { restarts += 1; },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.profileChanged, false);
+  assert.equal(result.restarted, false);
+  assert.equal(restarts, 0);
+  assert.equal(fake.uploads.length, 0);
+  assert.equal(fake.commands.filter((command) => command.args?.[0] === '-lc').length, 0, 'no remote profile install command');
+  assert.equal(fake.files.size, 0);
 });

@@ -105,6 +105,7 @@ test('Desktop sync settings is a click-only global whitelist with locked infrast
   const posted = h.calls.find((call) => call.url === '/api/ssh-remote/sync/whitelist');
   assert.deepEqual(posted, { url: '/api/ssh-remote/sync/whitelist', method: 'POST', body: { name: 'dsh-pet', checked: false } });
   assert.equal(byName('dsh-pet').props.checked, false);
+  assert.match(text(app.toJSON()), /已恢复自动同步：「桌面宠物」/u, 'saving success shows a lightweight toast');
   const retry = app.root.find((node) => node.type === 'button' && text(node) === '重试同步');
   await act(async () => { retry.props.onClick(); });
   assert.ok(h.calls.some((call) => call.url === '/api/ssh-remote/sync/retry' && call.body.hostId === 'host-1'));
@@ -135,7 +136,7 @@ test('the whitelist shows localized names with package names and searches both l
     assert.ok(rendered.includes(title), `missing localized title ${title}`);
     assert.ok(rendered.includes(packageName), `missing package name ${packageName}`);
   }
-  const rows = () => app.root.findAll((node) => node.props?.['data-sync-plugin'] && !String(node.props.className).includes('locked'));
+  const rows = () => app.root.findAll((node) => node.props?.['data-sync-plugin'] && !String(node.props.className).includes('locked') && node.props['data-sync-filtered'] === 'false');
   assert.deepEqual(rows().map((node) => node.props['data-sync-plugin']).sort(), ['dsh-broken', 'dsh-codex-cua', 'dsh-ok', 'dsh-pet']);
   const search = app.root.find((node) => node.type === 'input' && node.props.type === 'search');
   await act(async () => { search.props.onChange({ target: { value: '宠物' } }); });
@@ -144,6 +145,10 @@ test('the whitelist shows localized names with package names and searches both l
   assert.deepEqual(rows().map((node) => node.props['data-sync-plugin']), ['dsh-ok']);
   await act(async () => { search.props.onChange({ target: { value: 'nice plugin' } }); });
   assert.deepEqual(rows().map((node) => node.props['data-sync-plugin']), ['dsh-ok']);
+  await act(async () => { search.props.onChange({ target: { value: 'no-such-plugin' } }); });
+  assert.deepEqual(rows(), []);
+  const emptyState = app.root.find((node) => String(node.props?.className ?? '').includes('empty-state'));
+  assert.match(emptyState.props.className, /show/u);
 
   const english = harness();
   english.document.documentElement.lang = 'en-US';

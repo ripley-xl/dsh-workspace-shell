@@ -101,7 +101,9 @@ const DESKTOP_SYNC_CSS = `
 .desktop-sync-page .ds-row:first-of-type { border-top: 0; }
 .desktop-sync-page .ds-row label { display: flex; align-items: center; gap: 9px; flex: 1; min-width: 0; cursor: pointer; }
 .desktop-sync-page .ds-row.locked { opacity: .72; }
-.desktop-sync-page .ds-name { font-weight: 550; overflow-wrap: anywhere; }
+.desktop-sync-page .ds-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.desktop-sync-page .ds-title { font-weight: 550; }
+.desktop-sync-page .ds-package { font-size: 11px; font-weight: 400; line-height: 1.35; opacity: .58; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .desktop-sync-page .ds-badge { font-size: 11px; padding: 2px 7px; border-radius: 99px; background: rgba(127,127,127,.16); white-space: nowrap; opacity: .82; }
 .desktop-sync-page .ds-badge.warn { background: rgba(210,150,50,.16); }
 .desktop-sync-page .ds-search { box-sizing: border-box; width: 100%; margin: 8px 0 6px; padding: 8px 10px; border-radius: 8px; border: 1px solid rgba(127,127,127,.28); background: transparent; color: inherit; font: inherit; }
@@ -143,6 +145,7 @@ export function createDesktopSyncSettings(React, { window, document }) {
   };
   function DesktopSyncPage() {
     const copy = desktopSyncText(document);
+    const isZh = copy === DESKTOP_SYNC_TEXT.zh;
     const [state, setState] = React.useState(null);
     const [error, setError] = React.useState(null);
     const [notice, setNotice] = React.useState(null);
@@ -183,10 +186,19 @@ export function createDesktopSyncSettings(React, { window, document }) {
     if (!state) return h('div', { className: 'desktop-sync-page', ref: rootRef }, h('h2', null, copy.title), h('p', null, copy.loading));
     const plugins = Array.isArray(state.plugins) ? state.plugins : [];
     const locked = plugins.filter((plugin) => plugin.locked);
-    const normal = plugins.filter((plugin) => !plugin.locked && plugin.name.toLowerCase().includes(query.trim().toLowerCase()));
+    const needle = query.trim().toLowerCase();
+    const normal = plugins.filter((plugin) => !plugin.locked && (!needle
+      || [plugin.name, plugin.title, plugin.titleEn].some((value) => typeof value === 'string' && value.toLowerCase().includes(needle))));
     const targets = Array.isArray(state.targets) ? state.targets : [];
     const statusLabel = (status) => copy[status] ?? status;
     const reasonText = (reason) => copy.reasons[reason] ?? reason;
+    const localizedTitle = (plugin) => (isZh ? plugin.title ?? plugin.titleEn : plugin.titleEn ?? plugin.title) || plugin.name;
+    const renderName = (plugin) => {
+      const title = localizedTitle(plugin);
+      return h('span', { className: 'ds-name' },
+        h('span', { className: 'ds-title' }, title),
+        title !== plugin.name ? h('span', { className: 'ds-package' }, plugin.name) : null);
+    };
     return h('div', { className: 'desktop-sync-page', 'data-desktop-sync-page': '', ref: rootRef },
       h('style', null, DESKTOP_SYNC_CSS),
       h('h2', null, copy.title),
@@ -198,7 +210,7 @@ export function createDesktopSyncSettings(React, { window, document }) {
         h('div', { className: 'ds-list', 'data-sync-locked': '' }, locked.map((plugin) => h('div', { className: 'ds-row locked', key: plugin.name, 'data-sync-plugin': plugin.name },
           h('label', null,
             h('input', { type: 'checkbox', checked: true, disabled: true, readOnly: true, 'aria-label': `${plugin.name} ${plugin.platformOnly === 'desktop' ? copy.desktopOnly : copy.webOnly}` }),
-            h('span', { className: 'ds-name' }, plugin.name)),
+            renderName(plugin)),
           h('span', { className: 'ds-badge' }, copy.locked),
           h('span', { className: 'ds-badge' }, plugin.platformOnly === 'web' ? copy.webOnly : copy.desktopOnly)))),
         h('input', { className: 'ds-search', type: 'search', placeholder: copy.search, 'aria-label': copy.search, value: query, onChange: (event) => setQuery(event.target.value) }),
@@ -209,7 +221,7 @@ export function createDesktopSyncSettings(React, { window, document }) {
               'aria-label': `${copy.whitelist}: ${plugin.name}`,
               onChange: (event) => void act(async () => { const { checked } = event.target; const next = await request('whitelist', { name: plugin.name, checked }); if (checked !== next.whitelist.includes(plugin.name)) throw new Error('whitelist'); return next; }),
             }),
-            h('span', { className: 'ds-name' }, plugin.name)),
+            renderName(plugin)),
           plugin.preset ? h('span', { className: 'ds-badge' }, copy.presetTag) : null,
           plugin.autoIncompatible ? h('span', { className: 'ds-badge warn' }, copy.incompatibleTag) : null,
           !plugin.checked ? h('span', { className: 'ds-badge' }, copy.autoTag) : null))),

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { AutoSyncStore } from './store.js';
-import { readDesktopState, digest } from './desktop-state.js';
+import { readDesktopState, readPluginTitles, digest } from './desktop-state.js';
 import {
   LOCKED_DESKTOP, LOCKED_TARGET, LEGACY_SSH_MANAGER, PRESET_DESKTOP_ONLY, normalizeWhitelist, pluginGroup,
   buildTargetProjection, defaultWhitelist, collectCredentialOwners,
@@ -308,11 +308,14 @@ export function createAutoSyncCoordinator(options = {}) {
     const names = new Set([...Object.keys(state.dependencies ?? {}), ...snapshot.whitelist]);
     for (const target of Object.values(snapshot.targets)) for (const name of target.knownPlugins ?? []) if (name !== LEGACY_SSH_MANAGER) names.add(name);
     for (const name of [...LOCKED_DESKTOP, ...LOCKED_TARGET]) names.add(name);
+    const titles = await readPluginTitles({ home, names: [...names], fsImpl });
     const plugins = [...names].sort().map((name) => {
       const group = pluginGroup(name);
       const locked = group === 'locked-desktop' || group === 'locked-target';
       return {
         name, group, locked,
+        title: titles[name]?.zh ?? name,
+        titleEn: titles[name]?.en ?? titles[name]?.zh ?? name,
         checked: locked ? true : snapshot.whitelist.includes(name),
         preset: PRESET_DESKTOP_ONLY.includes(name),
         platformOnly: group === 'locked-desktop' ? 'desktop' : group === 'locked-target' ? 'web' : null,

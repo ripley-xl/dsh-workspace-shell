@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "工作区框架与 SSH Remote",
-    "description": "重绘页面框架，保留现有 DSH Slot、会话和插件服务；内置 SSH 连接、远端页签、端口转发与 Desktop 同步。"
+    "title": "工作区与 SSH 远程",
+    "description": "在同一个窗口里管理本地与远端工作区：SSH 连接、远端页签与端口转发，并把 Desktop 的插件、设置和 API Key 自动同步到远端 Web Host。"
   }
 }

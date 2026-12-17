@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
 import { AutoSyncStore } from '../../../packages/shell/src/host/ssh-remote/auto-sync/store.js';
 import { createAutoSyncCoordinator } from '../../../packages/shell/src/host/ssh-remote/auto-sync/coordinator.js';
-import { digest } from '../../../packages/shell/src/host/ssh-remote/auto-sync/desktop-state.js';
+import { digest, readPluginTitles } from '../../../packages/shell/src/host/ssh-remote/auto-sync/desktop-state.js';
 import { defaultWhitelist } from '../../../packages/shell/src/host/ssh-remote/auto-sync/policy.js';
 
 function desktop(overrides = {}) {
@@ -277,4 +277,28 @@ test('legacy standalone SSH manager name from old sync state is hidden and not c
   assert.equal(ui.plugins.some((plugin) => plugin.name === '@local/dsh-ssh-remote'), false);
   assert.equal(ui.locked.includes('@local/dsh-ssh-remote'), false);
   assert.deepEqual(ui.plugins.find((plugin) => plugin.name === 'dsh-workspace-shell')?.platformOnly, 'desktop');
+});
+
+test('UI plugin catalog exposes localized titles from installed locales with internal fallbacks', async (t) => {
+  const f = await fixture(t, { desk: desktop({ dependencies: { 'dsh-ok': '1.0.0' } }) });
+  const writeLocale = async (plugin, locale, title) => {
+    const dir = path.join(f.home, 'profiles', 'desktop', 'node_modules', ...plugin.split('/'), 'locale');
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, `${locale}.json`), JSON.stringify({ meta: { title } }));
+  };
+  await writeLocale('dsh-ok', 'zh', '好用插件');
+  await writeLocale('dsh-ok', 'en', 'Nice Plugin');
+  await writeLocale('dsh-workspace-shell', 'zh', '工作区与 SSH 远程');
+  await writeLocale('dsh-workspace-shell', 'en', 'Workspace & SSH Remote');
+  await f.coordinator.tick();
+  const ui = await f.coordinator.stateForUi();
+  const find = (name) => ui.plugins.find((plugin) => plugin.name === name);
+  assert.deepEqual({ title: find('dsh-ok').title, titleEn: find('dsh-ok').titleEn }, { title: '好用插件', titleEn: 'Nice Plugin' });
+  assert.deepEqual({ title: find('dsh-workspace-shell').title, titleEn: find('dsh-workspace-shell').titleEn }, { title: '工作区与 SSH 远程', titleEn: 'Workspace & SSH Remote' });
+  assert.equal(find('dsh-workspace-guest').title, '远端工作区 Guest');
+  assert.equal(find('dsh-pet').title, '桌面宠物');
+  const fallbackTitles = await readPluginTitles({ home: f.home, names: ['dsh-kimi-subscription', '@local/dsh-preset-whale-maid', 'unknown-plugin'] });
+  assert.equal(fallbackTitles['dsh-kimi-subscription'].zh, 'Kimi 订阅');
+  assert.equal(fallbackTitles['@local/dsh-preset-whale-maid'].zh, '鲸鱼女仆预设');
+  assert.deepEqual(fallbackTitles['unknown-plugin'], { zh: 'unknown-plugin', en: 'unknown-plugin' });
 });

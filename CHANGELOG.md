@@ -1,5 +1,17 @@
 # Changelog
 
+## dsh-workspace-shell 0.5.92 · dsh-workspace-guest 0.5.92（2026-12-17）
+
+- **更新插件中文名称与描述。** 中文名称改为「工作区与 SSH 远程」，描述改为面向使用场景的说明：在同一窗口管理本地与远端工作区，支持 SSH 连接、远端页签、端口转发，并把 Desktop 的插件、设置和 API Key 自动同步到远端 Web Host。英文名称与描述同步更新为 “Workspace & SSH Remote”。
+- **「Desktop 同步」列表同时显示中文名称与英文包名。** 后端从 Desktop 已安装插件的 `locale/zh.json`、`locale/en.json` 读取 `meta.title` 并随同步状态返回；缺少本地化元数据的内部或常见插件使用内置中文名称回退。界面主行显示本地化名称，次行以等宽小字显示原始 npm 包名；搜索同时匹配中文名、英文名和包名。锁定项保持只读，白名单勾选与同步状态数据格式不变。
+- **补充显示名称与列表渲染测试。** 覆盖插件本地化标题读取、缺省回退、中文/英文/包名搜索以及中英文两种列表渲染。全量 1,197 项（1,194 通过、3 跳过、0 失败），Shell 与 Guest Client 构建校验通过。
+
+### 升级方式
+
+```sh
+~/.dsh/bin/pnpm11 add file:/path/to/dsh-workspace-shell-0.5.92.tgz
+```
+
 ## dsh-workspace-shell 0.5.91 · dsh-workspace-guest 0.5.91（2026-12-17）
 
 - **修复重启后右上角 `WORKSPACE_UNREACHABLE`。** Shell 合并 SSH 管理器后直接读取了父上下文未声明的 `storageDomain` 等属性，Cordis 抛出 `cannot get property "storageDomain" without inject`，导致整个 Shell Host 插件激活失败，`/api/workspace-shell/catalog` 返回 404。是否触发取决于启动时依赖服务的就绪顺序，因此首次启动可能正常、再次启动才报错。

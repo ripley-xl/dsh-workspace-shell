@@ -16,12 +16,12 @@ function state() {
     locked: ['dsh-workspace-shell', 'dsh-workspace-guest'],
     presets: ['dsh-codex-cua', 'dsh-pet', '@xmanrui/dsh-im'],
     plugins: [
-      { name: 'dsh-workspace-shell', group: 'locked-desktop', locked: true, checked: true, preset: false, platformOnly: 'desktop', autoIncompatible: false },
-      { name: 'dsh-workspace-guest', group: 'locked-target', locked: true, checked: true, preset: false, platformOnly: 'web', autoIncompatible: false },
-      { name: 'dsh-codex-cua', group: 'third-party', locked: false, checked: true, preset: true, platformOnly: null, autoIncompatible: false },
-      { name: 'dsh-pet', group: 'third-party', locked: false, checked: true, preset: true, platformOnly: null, autoIncompatible: false },
-      { name: 'dsh-ok', group: 'third-party', locked: false, checked: false, preset: false, platformOnly: null, autoIncompatible: false },
-      { name: 'dsh-broken', group: 'third-party', locked: false, checked: false, preset: false, platformOnly: null, autoIncompatible: true },
+      { name: 'dsh-workspace-shell', title: '工作区与 SSH 远程', titleEn: 'Workspace & SSH Remote', group: 'locked-desktop', locked: true, checked: true, preset: false, platformOnly: 'desktop', autoIncompatible: false },
+      { name: 'dsh-workspace-guest', title: '远端工作区 Guest', titleEn: 'Remote Workspace Guest', group: 'locked-target', locked: true, checked: true, preset: false, platformOnly: 'web', autoIncompatible: false },
+      { name: 'dsh-codex-cua', title: 'Computer Use 桌面操作', titleEn: 'Computer Use', group: 'third-party', locked: false, checked: true, preset: true, platformOnly: null, autoIncompatible: false },
+      { name: 'dsh-pet', title: '桌面宠物', titleEn: 'Desktop Pet', group: 'third-party', locked: false, checked: true, preset: true, platformOnly: null, autoIncompatible: false },
+      { name: 'dsh-ok', title: '好用插件', titleEn: 'Nice Plugin', group: 'third-party', locked: false, checked: false, preset: false, platformOnly: null, autoIncompatible: false },
+      { name: 'dsh-broken', title: '损坏插件', titleEn: 'Broken Plugin', group: 'third-party', locked: false, checked: false, preset: false, platformOnly: null, autoIncompatible: true },
     ],
     targets: [{
       key: 'host-1:web', hostId: 'host-1', hostName: 'anydev', profileId: 'web', status: 'synced',
@@ -120,4 +120,39 @@ test('the launcher shortcut remembers its host so the Desktop sync page focuses 
   const card = app.root.findAll((node) => node.props?.['data-sync-target'] === 'host-1:web')[0];
   assert.ok(card);
   assert.equal(card.props['data-sync-focused'], 'true');
+});
+
+test('the whitelist shows localized names with package names and searches both languages', async (t) => {
+  const h = harness();
+  const { DesktopSyncPage } = createDesktopSyncSettings(React, { window: h.win, document: h.document });
+  const app = await mount(t, DesktopSyncPage, {});
+  await flushEffects(() => {});
+  const rendered = text(app.toJSON());
+  for (const [title, packageName] of [
+    ['工作区与 SSH 远程', 'dsh-workspace-shell'], ['远端工作区 Guest', 'dsh-workspace-guest'],
+    ['Computer Use 桌面操作', 'dsh-codex-cua'], ['桌面宠物', 'dsh-pet'], ['好用插件', 'dsh-ok'], ['损坏插件', 'dsh-broken'],
+  ]) {
+    assert.ok(rendered.includes(title), `missing localized title ${title}`);
+    assert.ok(rendered.includes(packageName), `missing package name ${packageName}`);
+  }
+  const rows = () => app.root.findAll((node) => node.props?.['data-sync-plugin'] && !String(node.props.className).includes('locked'));
+  assert.deepEqual(rows().map((node) => node.props['data-sync-plugin']).sort(), ['dsh-broken', 'dsh-codex-cua', 'dsh-ok', 'dsh-pet']);
+  const search = app.root.find((node) => node.type === 'input' && node.props.type === 'search');
+  await act(async () => { search.props.onChange({ target: { value: '宠物' } }); });
+  assert.deepEqual(rows().map((node) => node.props['data-sync-plugin']), ['dsh-pet']);
+  await act(async () => { search.props.onChange({ target: { value: 'dsh-ok' } }); });
+  assert.deepEqual(rows().map((node) => node.props['data-sync-plugin']), ['dsh-ok']);
+  await act(async () => { search.props.onChange({ target: { value: 'nice plugin' } }); });
+  assert.deepEqual(rows().map((node) => node.props['data-sync-plugin']), ['dsh-ok']);
+
+  const english = harness();
+  english.document.documentElement.lang = 'en-US';
+  const englishPage = createDesktopSyncSettings(React, { window: english.win, document: english.document });
+  const enApp = await mount(t, englishPage.DesktopSyncPage, {});
+  await flushEffects(() => {});
+  const enRendered = text(enApp.toJSON());
+  assert.match(enRendered, /Desktop Pet/u);
+  assert.match(enRendered, /dsh-pet/u);
+  assert.match(enRendered, /Remote Workspace Guest/u);
+  assert.match(enRendered, /dsh-workspace-guest/u);
 });

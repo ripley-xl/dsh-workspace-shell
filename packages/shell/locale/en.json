@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Workspace Shell & SSH Remote",
-    "description": "Redraws the application frame while preserving existing DSH Slots and services. Includes SSH connections, remote tabs, port forwards and Desktop sync."
+    "title": "Workspace & SSH Remote",
+    "description": "Manage local and remote workspaces in one window with SSH connections, remote tabs and port forwarding. Automatically syncs Desktop plugins, settings and API keys to remote Web Hosts."
   }
 }

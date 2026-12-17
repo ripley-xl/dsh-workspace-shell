@@ -9,6 +9,55 @@ import { planPreferenceSync } from '../remote-state.js';
 
 const PROFILE = 'desktop';
 const TARGET_PROFILE = 'web';
+// Plugins without locale metadata (or with English-only metadata) still get a
+// readable Chinese title in the Desktop sync list. Brand names stay recognizable.
+const PLUGIN_TITLE_OVERRIDES = Object.freeze({
+  'dsh-workspace-guest': { zh: '远端工作区 Guest', en: 'Remote Workspace Guest' },
+  'dsh-codex-cua': { zh: 'Computer Use 桌面操作', en: 'Computer Use' },
+  'dsh-pet': { zh: '桌面宠物', en: 'Desktop Pet' },
+  '@local/dsh-preset-whale-maid': { zh: '鲸鱼女仆预设', en: 'Whale Maid Preset' },
+  '@nonamelego/dsh-catppuccin': { zh: 'Catppuccin 主题', en: 'Catppuccin Theme' },
+  'dsh-kimi-subscription': { zh: 'Kimi 订阅', en: 'Kimi Subscription' },
+  'ds-harness-remote': { zh: 'DS Harness 远程', en: 'DS Harness Remote' },
+  'dsh-opencode-go': { zh: 'OpenCode Go', en: 'OpenCode Go' },
+});
+
+function cleanTitle(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.replace(/\s+/gu, ' ').trim();
+  return text && text.length <= 160 ? text : null;
+}
+
+/**
+ * Reads display titles from each installed Desktop package's locale metadata.
+ * Missing or malformed files fall back to curated known names or the package
+ * name, so the sync list never depends on a single plugin's locale layout.
+ */
+export async function readPluginTitles({ home, names = [], fsImpl = fs } = {}) {
+  const modules = typeof home === 'string' && path.isAbsolute(home)
+    ? path.join(home, 'profiles', PROFILE, 'node_modules') : null;
+  const result = {};
+  await Promise.all([...new Set(names)].map(async (name) => {
+    if (typeof name !== 'string' || !name || name.includes('\0')) return;
+    const override = PLUGIN_TITLE_OVERRIDES[name];
+    let zh = null, en = null;
+    if (modules) {
+      for (const [locale, assign] of [['zh', (value) => { zh = value; }], ['en', (value) => { en = value; }]]) {
+        try {
+          const file = path.join(modules, ...name.split('/'), 'locale', `${locale}.json`);
+          const parsed = JSON.parse(await fsImpl.readFile(file, 'utf8'));
+          const title = cleanTitle(parsed?.meta?.title);
+          if (title) assign(title);
+        } catch { /* plugin without locale metadata */ }
+      }
+    }
+    result[name] = Object.freeze({
+      zh: override?.zh ?? zh ?? en ?? name,
+      en: override?.en ?? en ?? zh ?? name,
+    });
+  }));
+  return result;
+}
 
 function digest(value) {
   return createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');

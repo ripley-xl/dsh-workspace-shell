@@ -110,11 +110,14 @@ test('Desktop sync settings is a click-only global whitelist with locked infrast
   assert.ok(h.calls.some((call) => call.url === '/api/ssh-remote/sync/retry' && call.body.hostId === 'host-1'));
 });
 
-test('the settings launcher bridge opens the desktop-sync section on the launcher shortcut event', async (t) => {
+test('the launcher shortcut remembers its host so the Desktop sync page focuses the matching target', async (t) => {
   const h = harness();
-  const { DesktopSyncOpenBridge } = createDesktopSyncSettings(React, { window: h.win, document: h.document });
-  const opened = [];
-  await mount(t, DesktopSyncOpenBridge, { openSettings: (id) => opened.push(id) });
-  await act(async () => { h.win.dispatchEvent(new Event('dsh-desktop-sync-open')); });
-  assert.deepEqual(opened, ['desktop-sync']);
+  const settings = createDesktopSyncSettings(React, { window: h.win, document: h.document });
+  settings.rememberHost('host-1');
+  const app = await mount(t, settings.DesktopSyncPage, {});
+  await flushEffects(() => {});
+  await flushEffects(() => {});
+  const card = app.root.findAll((node) => node.props?.['data-sync-target'] === 'host-1:web')[0];
+  assert.ok(card);
+  assert.equal(card.props['data-sync-focused'], 'true');
 });

@@ -1,6 +1,6 @@
 // The event channel is polled, never held open: DSH Desktop drains every
 // in-flight /api request before an update, and an open stream never drains.
-import { createDesktopSyncSettings } from './settings-page.js';
+import { createDesktopSyncSettings, openSettingsSection } from './settings-page.js';
 
 const EVENT_POLL_MS = 500;
 
@@ -270,10 +270,20 @@ export function createSshComponentPlugin(React, deps) {
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section', id: 'desktop-sync', order: 20, label: settings.label, inject: () => ({}),
         }, settings.DesktopSyncPage));
-        ctx.slots.inject('settings.launcher', () => ctx.slots.register({
-          name: 'settings.launcher', id: 'desktop-sync-open-bridge', inject: () => ({}),
-        }, settings.DesktopSyncOpenBridge));
       }
+      // Keep the single-occupant settings.launcher slot owned by DSH account
+      // menu. The launcher shortcut asks the mounted settings store to open the
+      // Desktop sync section directly instead of shadowing that slot.
+      ctx.effect(() => {
+        const target = deps.window;
+        if (typeof target?.addEventListener !== 'function') return undefined;
+        const listener = (event) => {
+          settings.rememberHost(event?.detail?.hostId);
+          openSettingsSection(ctx.slots, 'desktop-sync');
+        };
+        target.addEventListener('dsh-desktop-sync-open', listener);
+        return () => target.removeEventListener('dsh-desktop-sync-open', listener);
+      }, 'Desktop sync launcher shortcut');
     },
   };
 }

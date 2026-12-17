@@ -5744,21 +5744,34 @@ function createDesktopSyncSettings(React, { window, document }) {
                   `${copy.scopes[item.scope] ?? item.scope} · ${item.target ?? ''}${item.field ? ` · ${item.field}` : ''} · ${reasonText(item.reason)}`)))));
         })));
   }
-  // Invisible bridge in settings.launcher makes launcher shortcuts use the
-  // public slot props to open this section.
-  function DesktopSyncOpenBridge({ openSettings }) {
-    React.useEffect(() => {
-      const listener = (event) => {
-        const hostId = event?.detail?.hostId;
-        pendingFocusHostId = typeof hostId === 'string' && /^[A-Za-z0-9._:-]{1,128}$/u.test(hostId) ? hostId : null;
-        if (typeof openSettings === 'function') openSettings('desktop-sync');
-      };
-      window.addEventListener('dsh-desktop-sync-open', listener);
-      return () => window.removeEventListener('dsh-desktop-sync-open', listener);
-    }, [openSettings]);
-    return null;
-  }
-  return { DesktopSyncPage, DesktopSyncOpenBridge, label: () => desktopSyncText(document).nav };
+  const rememberHost = (hostId) => {
+    pendingFocusHostId = typeof hostId === 'string' && /^[A-Za-z0-9._:-]{1,128}$/u.test(hostId) ? hostId : null;
+  };
+  return { DesktopSyncPage, rememberHost, label: () => desktopSyncText(document).nav };
+}
+
+/**
+ * Opens the settings shell at one section without registering in the
+ * single-occupant `settings.launcher` slot. DSH keeps the live settings store
+ * on its `sidebar.settings` slot entry; its `create()` returns the mounted
+ * instance whose actions are the same ones the Settings UI uses.
+ */
+function openSettingsSection(slots, id = 'desktop-sync') {
+  try {
+    const entries = typeof slots?.entries === 'function' ? slots.entries('sidebar.settings') : null;
+    const store = entries?.[0]?.options?.store;
+    const instance = typeof store?.create === 'function' ? store.create() : store;
+    const actions = instance?.actions ?? store?.actions;
+    if (typeof actions?.openSection === 'function') {
+      actions.openSection(id);
+      return true;
+    }
+    if (typeof actions?.open === 'function') {
+      actions.open(id);
+      return true;
+    }
+  } catch { /* settings store unavailable: the launcher shortcut is best effort */ }
+  return false;
 }
 
 // The event channel is polled, never held open: DSH Desktop drains every
@@ -6032,16 +6045,26 @@ function createSshComponentPlugin(React, deps) {
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section', id: 'desktop-sync', order: 20, label: settings.label, inject: () => ({}),
         }, settings.DesktopSyncPage));
-        ctx.slots.inject('settings.launcher', () => ctx.slots.register({
-          name: 'settings.launcher', id: 'desktop-sync-open-bridge', inject: () => ({}),
-        }, settings.DesktopSyncOpenBridge));
       }
+      // Keep the single-occupant settings.launcher slot owned by DSH account
+      // menu. The launcher shortcut asks the mounted settings store to open the
+      // Desktop sync section directly instead of shadowing that slot.
+      ctx.effect(() => {
+        const target = deps.window;
+        if (typeof target?.addEventListener !== 'function') return undefined;
+        const listener = (event) => {
+          settings.rememberHost(event?.detail?.hostId);
+          openSettingsSection(ctx.slots, 'desktop-sync');
+        };
+        target.addEventListener('dsh-desktop-sync-open', listener);
+        return () => target.removeEventListener('dsh-desktop-sync-open', listener);
+      }, 'Desktop sync launcher shortcut');
     },
   };
 }
-return { createDesktopSyncSettings, createSshRequest, createSshWorkspaceExtension, createSshComponentPlugin };
+return { createDesktopSyncSettings, openSettingsSection, createSshRequest, createSshWorkspaceExtension, createSshComponentPlugin };
 })();
-const { createDesktopSyncSettings, createSshRequest, createSshWorkspaceExtension, createSshComponentPlugin } = m18;
+const { createDesktopSyncSettings, openSettingsSection, createSshRequest, createSshWorkspaceExtension, createSshComponentPlugin } = m18;
 // ---- module: entry ----
 const m19 = (() => {
 function createWorkspaceSelection(React, slots) {

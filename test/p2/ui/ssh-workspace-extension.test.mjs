@@ -29,7 +29,12 @@ function fixture(t, handler = () => ({ ok: true, connections: [] })) {
   const log = [];
   let seq = 0, polls = 0;
   const document = { documentElement: { lang: 'en' } };
-  const window = { location: { search: '' }, fetch: async (url, options) => {
+  const events = new EventTarget();
+  const window = { location: { search: '' },
+    addEventListener: events.addEventListener.bind(events),
+    removeEventListener: events.removeEventListener.bind(events),
+    dispatchEvent: events.dispatchEvent.bind(events),
+    fetch: async (url, options) => {
     const body = options.body ? JSON.parse(options.body) : {};
     calls.push({ url, options, body });
     const path = url.replace('/api/ssh-remote', '');
@@ -51,7 +56,7 @@ function fixture(t, handler = () => ({ ok: true, connections: [] })) {
     await new Promise((resolve) => setTimeout(resolve, 40));
   };
   return {
-    extension, deps, calls, inputs, emit,
+    extension, deps, calls, inputs, emit, window,
     polls: () => polls,
     desktop: { createNodeMock: (node) => node.type === 'form' ? { querySelectorAll: () => inputs } : {} },
   };
@@ -59,14 +64,15 @@ function fixture(t, handler = () => ({ ok: true, connections: [] })) {
 
 test('component registers with the workspace shell and contributes a settings slot instead of old navigation panels', async (t) => {
   const f = fixture(t);
-  let extension, cleanup, removed = 0;
+  let extension, removed = 0;
+  const cleanups = [];
   const plugin = createSshComponentPlugin(React, f.deps);
   assert.deepEqual(plugin.inject, ['workspaceShell', 'slots']);
-  plugin.apply({ workspaceShell: { registerSshExtension(value) { extension = value; return () => { removed++; }; } }, effect(fn) { cleanup = fn(); } });
+  plugin.apply({ workspaceShell: { registerSshExtension(value) { extension = value; return () => { removed++; }; } }, effect(fn) { const release = fn(); if (typeof release === 'function') cleanups.push(release); } });
   await flush();
   assert.equal(typeof extension.SshLauncher, 'function');
   assert.ok(f.polls() >= 1, 'the extension polls the event channel');
-  await cleanup();
+  for (const release of cleanups.reverse()) await release();
   assert.equal(removed, 1);
   const settled = f.polls();
   await new Promise((resolve) => setTimeout(resolve, 60));
@@ -77,27 +83,38 @@ test('component registers with the workspace shell and contributes a settings sl
   assert.doesNotMatch(source, /id:'@local\/dsh-ssh-remote'/u);
   assert.match(source, /desktop-sync/u, 'generated Shell bundle carries the Desktop sync settings section');
   assert.match(source, /createSshComponentPlugin/u, 'generated Shell bundle carries the SSH launcher registration');
+  assert.doesNotMatch(source, /name:\s*['"]settings\.launcher['"]/u, 'generated Shell bundle never competes for the single settings.launcher slot');
 });
-test('component registers the global Desktop sync settings section and launcher open bridge', async (t) => {
+test('component registers only the Desktop sync section and opens it through the mounted settings store', async (t) => {
   const f = fixture(t);
-  let cleanup;
+  const cleanups = [];
   const registered = [];
+  const opened = [];
   const slots = {
     inject(name, callback) { return callback(); },
     register(options, component) { registered.push({ name: options.name, id: options.id, order: options.order, label: options.label, component }); return () => {}; },
+    entries(name) {
+      if (name !== 'sidebar.settings') return [];
+      return [{ options: { store: { create() { return { actions: { openSection(id) { opened.push(id); } } }; } } } }];
+    },
   };
   const plugin = createSshComponentPlugin(React, f.deps);
   plugin.apply({
     workspaceShell: { registerSshExtension() { return () => {}; } },
     slots,
-    effect(fn) { cleanup = fn(); },
+    effect(fn) { const release = fn(); if (typeof release === 'function') cleanups.push(release); },
   });
-  await cleanup();
-  assert.deepEqual(registered.map((entry) => entry.name), ['settings.section', 'settings.launcher']);
+  assert.deepEqual(registered.map((entry) => entry.name), ['settings.section']);
   assert.equal(registered[0].id, 'desktop-sync');
   assert.equal(typeof registered[0].label(), 'string');
   assert.equal(registered[0].component.name, 'DesktopSyncPage');
-  assert.equal(registered[1].component.name, 'DesktopSyncOpenBridge');
+  const shortcut = new Event('dsh-desktop-sync-open');
+  Object.defineProperty(shortcut, 'detail', { value: { hostId: 'host-1' } });
+  f.window.dispatchEvent(shortcut);
+  assert.deepEqual(opened, ['desktop-sync']);
+  for (const release of cleanups.reverse()) await release();
+  f.window.dispatchEvent(new Event('dsh-desktop-sync-open'));
+  assert.deepEqual(opened, ['desktop-sync'], 'disposed Shell stops listening for launcher shortcuts');
 });
 for (const location of [{ search: '?workspaceShellEmbedded=1' }, { search: '', hash: '#workspaceShellEmbedded=1' }]) {
   test('embedded Guests activate without waiting for a missing shell: ' + JSON.stringify(location), async (t) => {

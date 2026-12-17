@@ -1,5 +1,17 @@
 # Changelog
 
+## dsh-workspace-shell 0.5.90 · dsh-workspace-guest 0.5.90（2026-12-17）
+
+- **修复合并后「插件」页面报 `single slot "settings.launcher" already has a registration at priority 0`。** `settings.launcher` 是 DSH 账号菜单占用的单值 Slot；0.5.89 的隐藏桥接组件也注册了这个 Slot，导致插件页同步报错。现在完全移除该注册，账号菜单继续由 DSH 自己渲染。
+- **远端同步快捷入口改走现有设置页 Store。** anydev 连接菜单的「同步设置」仍触发 `dsh-desktop-sync-open`；Shell 监听事件后从 `sidebar.settings` 已挂载的 Store 调用 `actions.openSection('desktop-sync')`，同时记住连接行 `hostId` 让「Desktop 同步」页定位对应目标，不再占用单值 Slot。
+- **补齐防回归测试。** 生成后的 Shell Client 断言不存在 `settings.launcher` 注册；UI 测试验证快捷键通过设置 Store 打开 `desktop-sync`、销毁后移除监听，以及页面聚焦上次连接对应的远端卡片。
+
+### 升级方式
+
+```sh
+~/.dsh/bin/pnpm11 add file:/path/to/dsh-workspace-shell-0.5.90.tgz
+```
+
 ## dsh-workspace-shell 0.5.89 · dsh-workspace-guest 0.5.89（2026-12-16）
 
 - **SSH Remote 并入 `dsh-workspace-shell`，不再有独立的 `@local/dsh-ssh-remote` 包。** Host 侧的 SSH 连接、端口转发、远端 Host 控制、Guest 对齐和 Desktop 自动同步协调器迁入 `packages/shell/src/host/ssh-remote/`；launcher、`Desktop 同步` 设置页与启动器快捷入口迁入 `packages/shell/src/ssh-client/`，由同一个 Shell Client bundle 加载。DSH 插件列表只显示 `dsh-workspace-shell`。

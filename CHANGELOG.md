@@ -1,5 +1,18 @@
 # Changelog
 
+## dsh-workspace-shell 0.5.95 · dsh-workspace-guest 0.5.95（2026-12-17）
+
+- **修复「自动排除项」点击后只有箭头旋转、内容不展开。** 补上折叠面板的展开规则（`.details.open .details-panel { grid-template-rows: 1fr }`），并加回归测试同时验证 `aria-expanded`、展开类名和样式规则。
+- **修复旧告警在重启后仍残留「需要处理」。** 协调器在状态指纹一致、无需重新应用时会清理持久化的 `apply` 作用域陈旧告警与 `lastError`，保留需要用户处理的凭据告警；因此旧版本写下的 `SSH_CONNECTION_FAILED` 会在加载新版后的首次轮询自动恢复为「已同步」。新增免重复应用的回归测试。
+- **改进同步中与错误展示。** 后端仍在 `syncing` 时也禁用重试按钮并显示「同步中…」，同时隐藏旧的临时应用告警；SSH 连接、通道、执行、上传等原始错误码显示为可读的中文说明。
+- **设置页跟随当前 DSH 皮肤。** 去掉 `card-fluid` 自带的纯黑底、固定冷色渐变与装饰纹理，改为透明背景、继承宿主文字颜色、使用 `color-mix` 的半透明表面/描边与 Catppuccin 风格柔和状态色（蓝紫强调、薄荷绿已同步、暖黄待同步、蜜桃/玫瑰告警）。面板、搜索框、列表、远端状态卡、标签、复选框与 toast 均改为皮肤自适应的视觉；列表底部改为透明渐隐遮罩，不再出现生硬的半截行。
+
+### 升级方式
+
+```sh
+~/.dsh/bin/pnpm11 add file:/path/to/dsh-workspace-shell-0.5.95.tgz
+```
+
 ## dsh-workspace-shell 0.5.94 · dsh-workspace-guest 0.5.94（2026-12-17）
 
 - **「Desktop 同步」设置页按抽卡胜出的 `card-fluid` 重做。** 深色原生流体视觉，全部样式作用域限定在 `.desktop-sync-page` 内，不污染 DSH 设置外壳；标题、本机到 Web Host 流程提示、基础设施锁定区、白名单可滚动列表与双列远端状态卡重新排版。

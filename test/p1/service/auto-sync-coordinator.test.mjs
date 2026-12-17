@@ -360,3 +360,20 @@ test('an SSH transport failure during apply stays pending without attention and 
   assert.equal(stored.lastError, null);
   assert.deepEqual(stored.attention, []);
 });
+
+test('a no-op poll clears a persisted stale apply attention after restart without reapplying', async (t) => {
+  const f = await fixture(t);
+  await f.coordinator.tick();
+  const applyCalls = f.calls.length;
+  await f.store.setTarget('host-1:web', {
+    status: 'attention', lastError: 'SSH_CONNECTION_FAILED', fingerprint: f.store.snapshot().targets['host-1:web'].fingerprint,
+    attention: [{ scope: 'apply', field: 'host-1:web', reason: 'SSH_CONNECTION_FAILED' }],
+  });
+  f.coordinator.markDirty();
+  await f.coordinator.tick();
+  assert.equal(f.calls.length, applyCalls, 'already-applied Desktop state must not be applied again');
+  const stored = f.store.snapshot().targets['host-1:web'];
+  assert.equal(stored.status, 'synced');
+  assert.equal(stored.lastError, null);
+  assert.deepEqual(stored.attention, []);
+});

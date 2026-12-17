@@ -100,6 +100,14 @@ test('Desktop sync settings is a click-only global whitelist with locked infrast
   assert.equal(rendered.includes('API_KEY_VALUE'), false);
   assert.match(rendered, /已同步/u);
   assert.equal(app.root.findAll((node) => node.props?.['data-sync-status'] === 'synced').length, 1);
+  const detailsButton = app.root.find((node) => node.type === 'button' && text(node).startsWith('自动排除项（2）'));
+  assert.equal(detailsButton.props['aria-expanded'], 'false');
+  await act(async () => { detailsButton.props.onClick(); });
+  assert.equal(detailsButton.props['aria-expanded'], 'true');
+  const details = app.root.find((node) => String(node.props?.className ?? '').includes('exclusions details'));
+  assert.match(details.props.className, / open/u);
+  const style = app.root.find((node) => node.type === 'style');
+  assert.match(text(style), /\.details\.open \.details-panel\s*\{[^}]*grid-template-rows:\s*1fr/u, 'the expanded panel must actually open');
   // Toggle dsh-pet off: unchecked means it returns to the synced set.
   await act(async () => { byName('dsh-pet').props.onChange({ target: { checked: false } }); });
   const posted = h.calls.find((call) => call.url === '/api/ssh-remote/sync/whitelist');

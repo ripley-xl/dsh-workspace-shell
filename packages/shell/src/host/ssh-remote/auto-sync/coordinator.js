@@ -145,9 +145,15 @@ export function createAutoSyncCoordinator(options = {}) {
       needsLogin: Object.keys(state.credentials ?? {}).length ? [] : [],
     };
     if (!needsApply) {
-      const attention = existing.attention ?? [];
+      // Matching fingerprints mean the current Desktop state is already
+      // applied. An old apply-scope error is therefore stale state left by an
+      // earlier transient failure; clear it on the next poll after restart
+      // instead of keeping the card on "需要处理" forever. Credential errors
+      // still need an explicit retry/change and stay visible.
+      const attention = (existing.attention ?? []).filter((item) => item.scope !== 'apply');
       await storeInstance.setTarget(key, {
         ...baseTarget, fingerprint: state.publicFingerprint, status: attention.length ? 'attention' : 'synced',
+        lastError: attention[0]?.reason ?? null, attention,
         counts: projectionCounts(projection), autoExcluded: projection.exclusions.slice(0, 512),
       });
       return { key, changed: false, status: attention.length ? 'attention' : 'synced' };

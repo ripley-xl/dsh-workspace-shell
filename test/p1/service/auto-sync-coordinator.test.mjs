@@ -221,6 +221,7 @@ test('credential failure is recorded separately without aborting a successful pr
   assert.equal(JSON.stringify(stored).includes('secret'), false);
   await f.coordinator.retry('host-1');
   assert.equal(f.store.snapshot().targets['host-1:web'].status, 'pending');
+  assert.deepEqual(f.store.snapshot().targets['host-1:web'].attention, []);
 });
 
 test('disconnected targets remain pending and sync once the connection returns', async (t) => {
@@ -301,4 +302,61 @@ test('UI plugin catalog exposes localized titles from installed locales with int
   assert.equal(fallbackTitles['dsh-kimi-subscription'].zh, 'Kimi 订阅');
   assert.equal(fallbackTitles['@local/dsh-preset-whale-maid'].zh, '鲸鱼女仆预设');
   assert.deepEqual(fallbackTitles['unknown-plugin'], { zh: 'unknown-plugin', en: 'unknown-plugin' });
+});
+
+test('a successful retry clears stale apply attention so the card no longer stays on 需要处理', async (t) => {
+  let attempt = 0;
+  const f = await fixture(t, {
+    desk: desktop({ dependencies: {}, bundles: [] }),
+    applyTarget: async (_target, options) => {
+      f.calls.push({ plan: options.plan });
+      attempt += 1;
+      if (attempt === 1) return { ok: false, error: Object.assign(new Error('invalid config'), { code: 'REMOTE_SYNC_CONFIG_INVALID' }) };
+      return { ok: true, profileChanged: false, rejectedConfig: [] };
+    },
+  });
+  await f.coordinator.tick();
+  let stored = f.store.snapshot().targets['host-1:web'];
+  assert.equal(stored.status, 'error');
+  assert.equal(stored.lastError, 'REMOTE_SYNC_CONFIG_INVALID');
+  assert.deepEqual(stored.attention, [{ scope: 'apply', field: 'host-1:web', reason: 'REMOTE_SYNC_CONFIG_INVALID' }]);
+  await f.coordinator.retry('host-1');
+  stored = f.store.snapshot().targets['host-1:web'];
+  assert.equal(stored.status, 'pending');
+  assert.deepEqual(stored.attention, [], 'retry clears the previous failure badge while waiting');
+  await f.coordinator.tick();
+  assert.equal(f.calls.length, 2);
+  stored = f.store.snapshot().targets['host-1:web'];
+  assert.equal(stored.status, 'synced');
+  assert.equal(stored.lastError, null);
+  assert.deepEqual(stored.attention, []);
+});
+
+test('an SSH transport failure during apply stays pending without attention and succeeds after reconnect', async (t) => {
+  let attempt = 0;
+  const f = await fixture(t, {
+    desk: desktop({ dependencies: {}, bundles: [] }),
+    applyTarget: async (_target, options) => {
+      f.calls.push({ plan: options.plan });
+      attempt += 1;
+      if (attempt === 1) return { ok: false, error: Object.assign(new Error('channel closed'), { code: 'SSH_CONNECTION_FAILED' }) };
+      return { ok: true, profileChanged: false, rejectedConfig: [] };
+    },
+  });
+  await f.coordinator.tick();
+  let stored = f.store.snapshot().targets['host-1:web'];
+  assert.equal(stored.status, 'pending');
+  assert.equal(stored.lastError, 'SSH_CONNECTION_FAILED');
+  assert.deepEqual(stored.attention, []);
+  assert.deepEqual(stored.autoIncompatible, {});
+  assert.equal(stored.fingerprint, null);
+  const ui = await f.coordinator.stateForUi();
+  assert.equal(ui.targets[0].status, 'pending');
+  assert.equal(ui.targets[0].attention.length, 0);
+  await f.coordinator.tick();
+  assert.equal(f.calls.length, 2);
+  stored = f.store.snapshot().targets['host-1:web'];
+  assert.equal(stored.status, 'synced');
+  assert.equal(stored.lastError, null);
+  assert.deepEqual(stored.attention, []);
 });

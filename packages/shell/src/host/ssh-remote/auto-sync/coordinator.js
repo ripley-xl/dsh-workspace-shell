@@ -167,6 +167,17 @@ export function createAutoSyncCoordinator(options = {}) {
     if (!applied.ok) {
       const code = safeError(applied.error);
       const nowIso = now();
+      // Losing the SSH channel during an apply is an offline condition, not a
+      // permanent configuration problem. Keep the target pending and retry from
+      // the latest Desktop state after reconnect instead of raising attention.
+      const transportFailure = /^(?:SSH_(?:CONNECTION|CHANNEL|EXEC|SFTP|UPLOAD|PROTOCOL)_FAILED|REMOTE_SYNC_EXEC_FAILED)$/u.test(code);
+      if (transportFailure) {
+        await storeInstance.setTarget(key, {
+          ...baseTarget, status: 'pending', lastError: code, fingerprint: null,
+          autoIncompatible: existing.autoIncompatible ?? {}, attention: [],
+        });
+        return { key, changed: false, status: 'pending', error: code };
+      }
       const nextIncompatible = { ...(existing.autoIncompatible ?? {}) };
       // An install or post-apply restart failure is attributed to the newly
       // changed plugin versions; next pass retries without them.
@@ -211,9 +222,12 @@ export function createAutoSyncCoordinator(options = {}) {
     }
     const credentialOwners = {};
     for (const ref of nextManaged) if (typeof desktopCredentialOwners[ref] === 'string') credentialOwners[ref] = desktopCredentialOwners[ref];
+    // A successful apply replaces the target's failure state: old transient
+    // apply errors must not leave the card stuck on "需要处理" after a retry
+    // already succeeded. Only a credential failure from this run stays open.
     const attention = applied.credentialError
-      ? [{ scope: 'credential', field: 'api-keys', reason: applied.credentialError }, ...(existing.attention ?? []).filter((item) => item.scope !== 'credential')].slice(0, 32)
-      : (existing.attention ?? []).filter((item) => item.scope !== 'credential');
+      ? [{ scope: 'credential', field: 'api-keys', reason: applied.credentialError }]
+      : [];
     const status = attention.length ? 'attention' : 'synced';
     await storeInstance.setTarget(key, {
       ...baseTarget, status, fingerprint: state.publicFingerprint, lastSyncAt: now(), lastError: attention[0]?.reason ?? null,
@@ -352,7 +366,7 @@ export function createAutoSyncCoordinator(options = {}) {
       for (const target of Object.values(draft.targets)) {
         if (hostId && target.hostId !== hostId) continue;
         target.autoIncompatible = {};
-        target.attention = target.attention?.filter((item) => item.scope !== 'credential') ?? [];
+        target.attention = [];
         target.rejectedConfig = [];
         target.status = 'pending';
         target.fingerprint = null;

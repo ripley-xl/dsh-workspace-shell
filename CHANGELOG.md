@@ -1,5 +1,16 @@
 # Changelog
 
+## dsh-workspace-shell 0.5.93 · dsh-workspace-guest 0.5.93（2026-12-17）
+
+- **修复 Desktop 同步重试成功后仍停在「需要处理」。** 成功应用分支原先保留了旧的 `apply` 告警，因此一次 SSH 连接中断即使后续已成功同步并写入偏好，卡片仍显示 `需要处理` 与旧的 `SSH_CONNECTION_FAILED`。现在成功应用会清除旧的临时告警与 `lastError`，只保留本次凭据写入失败的告警；点击重试会先清空旧告警并进入「待同步」。
+- **SSH 传输中断不再被当作永久配置问题。** 应用过程中遇到 SSH 连接/通道/上传等传输失败时，目标保持「待同步」且不产生「需要处理」计数；重连后从最新 Desktop 状态重新计算并补齐。新增成功重试清理旧告警、传输失败保持待同步的协调器测试。
+
+### 升级方式
+
+```sh
+~/.dsh/bin/pnpm11 add file:/path/to/dsh-workspace-shell-0.5.93.tgz
+```
+
 ## dsh-workspace-shell 0.5.92 · dsh-workspace-guest 0.5.92（2026-12-17）
 
 - **更新插件中文名称与描述。** 中文名称改为「工作区与 SSH 远程」，描述改为面向使用场景的说明：在同一窗口管理本地与远端工作区，支持 SSH 连接、远端页签、端口转发，并把 Desktop 的插件、设置和 API Key 自动同步到远端 Web Host。英文名称与描述同步更新为 “Workspace & SSH Remote”。

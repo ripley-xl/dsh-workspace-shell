@@ -1,5 +1,16 @@
 # Changelog
 
+## dsh-workspace-shell 0.5.91 · dsh-workspace-guest 0.5.91（2026-12-17）
+
+- **修复重启后右上角 `WORKSPACE_UNREACHABLE`。** Shell 合并 SSH 管理器后直接读取了父上下文未声明的 `storageDomain` 等属性，Cordis 抛出 `cannot get property "storageDomain" without inject`，导致整个 Shell Host 插件激活失败，`/api/workspace-shell/catalog` 返回 404。是否触发取决于启动时依赖服务的就绪顺序，因此首次启动可能正常、再次启动才报错。
+- **现在统一通过 `ctx.inject([...])` 的已注入子作用域挂载 SSH 管理器。** 依赖都已就绪时等待子作用域挂载完成，确保 Host 初始启动就注册 SSH 与管理路由；依赖稍后才出现时仍保留 Shell 核心启动，并在服务到达后自动挂载。真实 Cordis 启动测试继续覆盖服务就绪时的 SSH 路由注册。
+
+### 升级方式
+
+```sh
+~/.dsh/bin/pnpm11 add file:/path/to/dsh-workspace-shell-0.5.91.tgz
+```
+
 ## dsh-workspace-shell 0.5.90 · dsh-workspace-guest 0.5.90（2026-12-17）
 
 - **修复合并后「插件」页面报 `single slot "settings.launcher" already has a registration at priority 0`。** `settings.launcher` 是 DSH 账号菜单占用的单值 Slot；0.5.89 的隐藏桥接组件也注册了这个 Slot，导致插件页同步报错。现在完全移除该注册，账号菜单继续由 DSH 自己渲染。

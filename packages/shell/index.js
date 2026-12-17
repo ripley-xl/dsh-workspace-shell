@@ -52,16 +52,18 @@ export async function apply(ctx, config = {}) {
     if (scope.storageDomain && scope.connection && scope.profileContext) await applySshRemote(scope, sshConfig);
   };
   const serviceOf = (name) => (typeof ctx.get === 'function' ? ctx.get(name) : ctx[name]);
-  if (sshServices.every((name) => serviceOf(name) !== undefined)) {
-    await mountSshRemote(ctx);
-  } else {
-    // The Shell core stays usable in profiles without a storage/credential
-    // backend; the internal SSH manager starts as soon as its services arrive.
-    ctx.effect(() => {
-      const fiber = ctx.inject(sshServices, (scope) => mountSshRemote(scope));
-      return () => { fiber?.dispose?.(); };
-    }, 'ssh remote manager');
-  }
+  // Always mount through an injected child scope: Cordis throws when reading a
+  // service property such as storageDomain from the parent before declaring it
+  // in inject, even if ctx.get(name) can see that the service exists. Await the
+  // child when every dependency is already available so the initial Host boot
+  // exposes the SSH routes; otherwise the Shell core still starts and the
+  // manager activates as soon as the remaining services arrive.
+  let sshFiber;
+  ctx.effect(() => {
+    sshFiber = ctx.inject(sshServices, (scope) => mountSshRemote(scope));
+    return () => { sshFiber?.dispose?.(); };
+  }, 'ssh remote manager');
+  if (sshServices.every((name) => serviceOf(name) !== undefined)) await sshFiber;
 }
 export default class WorkspaceShell extends Group {
   static inject = inject;

@@ -8,6 +8,8 @@ import { createHash } from 'node:crypto';
 
 import { AutoSyncStore } from './store.js';
 import { readDesktopState, readPluginTitles, digest } from './desktop-state.js';
+import { collectConfigSchemas } from './config-schema.js';
+import { getLogger } from '../../logging.js';
 import {
   LOCKED_DESKTOP, LOCKED_TARGET, LEGACY_SSH_MANAGER, PRESET_DESKTOP_ONLY, normalizeWhitelist, pluginGroup,
   buildTargetProjection, defaultWhitelist, collectCredentialOwners,
@@ -19,6 +21,7 @@ import { readRemoteHostCards } from '../cards.js';
 import { filterLivePids } from '../process.js';
 
 const now = () => new Date().toISOString();
+const log = getLogger('ssh-remote.auto-sync');
 const safeError = (cause) => {
   const code = typeof cause?.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/u.test(cause.code) ? cause.code : 'DESKTOP_SYNC_FAILED';
   return code;
@@ -33,15 +36,36 @@ export function createServiceTargets(service) {
       if (!channel || channel.closed) continue;
       const session = service.session(record.id);
       if (!session.connected) continue;
-      await service.refreshGuestProfiles(session).catch(() => {});
+      await service.refreshGuestProfiles(session).catch((cause) => {
+        log.warn('auto-sync failed to refresh remote profiles', {
+          event: 'auto-sync.targets.profiles.failed', hostId: record.id, error: cause,
+        });
+      });
       const profiles = (Array.isArray(session.profiles) ? session.profiles : []).filter((profile) => profile?.web !== false && typeof profile?.id === 'string');
       for (const profile of profiles) {
-        const rawCards = await readRemoteHostCards(channel, { signal: undefined }).then(({ hosts }) => hosts).catch(() => []);
-        const alive = await filterLivePids(channel, rawCards.map((card) => card.pid)).catch(() => new Set());
+        const rawCards = await readRemoteHostCards(channel, { signal: undefined }).then(({ hosts }) => hosts).catch((cause) => {
+          log.warn('auto-sync failed to read remote Host cards', {
+            event: 'auto-sync.targets.cards.failed', hostId: record.id, profileId: profile.id, error: cause,
+          });
+          return [];
+        });
+        const alive = await filterLivePids(channel, rawCards.map((card) => card.pid)).catch((cause) => {
+          log.warn('auto-sync failed to verify remote Host processes', {
+            event: 'auto-sync.targets.pids.failed', hostId: record.id, profileId: profile.id, error: cause,
+          });
+          return new Set();
+        });
         const card = rawCards.filter((item) => item.profileId === profile.id && alive.has(item.pid))
           .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt))[0];
         let interpreter = card ? restartArgvFromCard(card) : null;
-        if (!interpreter?.node || !interpreter?.dsh) interpreter = await resolveGuestInterpreter(channel, { profileId: profile.id }).catch(() => null);
+        if (!interpreter?.node || !interpreter?.dsh) {
+          interpreter = await resolveGuestInterpreter(channel, { profileId: profile.id }).catch((cause) => {
+            log.warn('auto-sync failed to resolve remote interpreter', {
+              event: 'auto-sync.targets.interpreter.failed', hostId: record.id, profileId: profile.id, error: cause,
+            });
+            return null;
+          });
+        }
         if (!interpreter?.node || !interpreter?.dsh) continue;
         targets.push({
           key: `${record.id}:${profile.id}`,
@@ -51,8 +75,18 @@ export function createServiceTargets(service) {
           channel,
           interpreter: { node: interpreter.node, dsh: interpreter.dsh },
           async restartHost(signal) {
-            const fresh = await readRemoteHostCards(channel, { signal }).then(({ hosts }) => hosts).catch(() => []);
-            const active = await filterLivePids(channel, fresh.map((item) => item.pid), { signal }).catch(() => new Set());
+            const fresh = await readRemoteHostCards(channel, { signal }).then(({ hosts }) => hosts).catch((cause) => {
+              log.warn('auto-sync failed to read fresh Host cards before restart', {
+                event: 'auto-sync.targets.restart-cards.failed', hostId: record.id, profileId: profile.id, error: cause,
+              });
+              return [];
+            });
+            const active = await filterLivePids(channel, fresh.map((item) => item.pid), { signal }).catch((cause) => {
+              log.warn('auto-sync failed to verify remote processes before restart', {
+                event: 'auto-sync.targets.restart-pids.failed', hostId: record.id, profileId: profile.id, error: cause,
+              });
+              return new Set();
+            });
             const latest = fresh.filter((item) => item.profileId === profile.id && active.has(item.pid))
               .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt))[0];
             if (!latest?.instanceId) return;
@@ -67,7 +101,7 @@ export function createServiceTargets(service) {
 
 export function createAutoSyncCoordinator(options = {}) {
   const {
-    service = null, home, store = null, fsImpl = fs, credentials = null, configEditor = null,
+    service = null, home, store = null, fsImpl = fs, credentials = null, configEditor = null, settings = null, configSchemas = null,
     intervalMs = 750, debounceMs = 120, timers = { setTimeout, clearTimeout, setInterval, clearInterval },
     listTargets = service ? createServiceTargets(service) : async () => [],
     readDesktop = null, readTarget = readRemoteTargetState,
@@ -80,6 +114,14 @@ export function createAutoSyncCoordinator(options = {}) {
   let pollTimer = null, debounceTimer = null;
   let forceKeys = new Set();
   const credentialHashCache = { value: null, restored: false };
+  const readConfigSchemas = async () => {
+    if (typeof configSchemas === 'function') return await configSchemas();
+    if (configSchemas && typeof configSchemas === 'object') return configSchemas;
+    return collectConfigSchemas({
+      configEditor: typeof configEditor === 'function' ? configEditor() : configEditor,
+      settings: typeof settings === 'function' ? settings() : settings,
+    });
+  };
 
   const readDesktopStateNow = async () => {
     if (typeof readDesktop === 'function') return readDesktop();
@@ -89,7 +131,11 @@ export function createAutoSyncCoordinator(options = {}) {
       if (typeof editor?.entries === 'function') for (const entry of editor.entries()) {
         if (typeof entry?.options?.id === 'string' && typeof entry?.options?.name === 'string') owners[entry.options.id] = entry.options.name;
       }
-    } catch { /* owner names fall back to patch entry names */ }
+    } catch (cause) {
+      log.debug('auto-sync could not read plugin owner names from config editor', {
+        event: 'auto-sync.owners.failed', error: cause,
+      });
+    }
     return readDesktopState({ home, credentials, fsImpl, extraOwners: owners });
   };
   const credentialFingerprints = (state) => Object.fromEntries(Object.entries(state.credentials ?? {}).sort(([a], [b]) => a.localeCompare(b)).map(([ref, value]) => [ref, digest(`${ref}\u0000${value}`)]));
@@ -99,11 +145,16 @@ export function createAutoSyncCoordinator(options = {}) {
     const existing = snapshot.targets[key] ?? { hostId: target.hostId, profileId: target.profileId };
     const desktopFingerprints = credentialFingerprints(state);
     const targetState = await readTarget(target.channel, { profileId: target.profileId, interpreter: target.interpreter });
+    const schemas = await readConfigSchemas();
     // Desktop plugin/version fingerprint: compatibility memory is cleared when
     // the distribution or target environment changes.
     const autoIncompatible = {};
     for (const [name, info] of Object.entries(existing.autoIncompatible ?? {})) {
-      if (state.dependencies[name] === info.version) autoIncompatible[name] = info;
+      // A matching target dependency proves the version installed, so an old
+      // failure record is stale and must not keep hiding the plugin.
+      if (state.dependencies[name] === info.version && targetState.dependencies?.[name] !== info.version) {
+        autoIncompatible[name] = info;
+      }
     }
     const desktopCredentialOwners = collectCredentialOwners({
       whitelist: snapshot.whitelist, owners: state.owners, knownPlugins: state.knownPlugins,
@@ -136,11 +187,13 @@ export function createAutoSyncCoordinator(options = {}) {
       protectedPrefixes: [],
       credentialFingerprints: existing.credentialFingerprints ?? {},
       desktopCredentialFingerprints: desktopFingerprints,
+      configSchemas: schemas,
     });
       const needsApply = projection.changed || force || forceKeys.has(key) || existing.fingerprint !== state.publicFingerprint || existing.status === 'syncing';
     const baseTarget = {
       ...existing, hostId: target.hostId, hostName: target.hostName ?? existing.hostName ?? target.hostId,
       profileId: target.profileId, lastSeenAt: now(), knownPlugins: known,
+      autoIncompatible,
       autoExcluded: projection.exclusions.slice(0, 512),
       needsLogin: Object.keys(state.credentials ?? {}).length ? [] : [],
     };
@@ -156,8 +209,16 @@ export function createAutoSyncCoordinator(options = {}) {
         lastError: attention[0]?.reason ?? null, attention,
         counts: projectionCounts(projection), autoExcluded: projection.exclusions.slice(0, 512),
       });
+      log.debug('auto-sync target already aligned', {
+        event: 'auto-sync.target.aligned', key, hostId: target.hostId, profileId: target.profileId,
+        status: attention.length ? 'attention' : 'synced',
+      });
       return { key, changed: false, status: attention.length ? 'attention' : 'synced' };
     }
+    log.info('auto-sync applying target', {
+      event: 'auto-sync.target.applying', key, hostId: target.hostId, profileId: target.profileId,
+      force, changedDesktop: projection.changed,
+    });
     await storeInstance.setTarget(key, { ...baseTarget, status: 'syncing', lastError: null });
     let applied;
     try {
@@ -166,6 +227,9 @@ export function createAutoSyncCoordinator(options = {}) {
         restartHost: (signal) => target.restartHost(signal),
       });
     } catch (cause) {
+      log.error('auto-sync target apply failed', {
+        event: 'auto-sync.target.apply.failed', key, hostId: target.hostId, profileId: target.profileId, error: cause,
+      });
       await storeInstance.setTarget(key, { ...baseTarget, status: 'error', lastError: safeError(cause), fingerprint: null });
       return { key, changed: false, status: 'error', error: safeError(cause) };
     }
@@ -178,6 +242,9 @@ export function createAutoSyncCoordinator(options = {}) {
       // the latest Desktop state after reconnect instead of raising attention.
       const transportFailure = /^(?:SSH_(?:CONNECTION|CHANNEL|EXEC|SFTP|UPLOAD|PROTOCOL)_FAILED|REMOTE_SYNC_EXEC_FAILED)$/u.test(code);
       if (transportFailure) {
+        log.warn('auto-sync target apply lost its SSH transport', {
+          event: 'auto-sync.target.transport-failed', key, hostId: target.hostId, profileId: target.profileId, code,
+        });
         await storeInstance.setTarget(key, {
           ...baseTarget, status: 'pending', lastError: code, fingerprint: null,
           autoIncompatible: existing.autoIncompatible ?? {}, attention: [],
@@ -191,6 +258,10 @@ export function createAutoSyncCoordinator(options = {}) {
         for (const item of projection.plugins.install) nextIncompatible[item.name] = { version: item.spec, reason: code };
       }
       const hasRetry = Object.keys(nextIncompatible).length > Object.keys(existing.autoIncompatible ?? {}).length;
+      log.warn('auto-sync target apply reported an error', {
+        event: 'auto-sync.target.apply.error', key, hostId: target.hostId, profileId: target.profileId,
+        code, transportFailure, willRetry: hasRetry,
+      });
       const attention = [{ scope: 'apply', field: key, reason: code }, ...(existing.attention ?? [])].slice(0, 32);
       await storeInstance.setTarget(key, {
         ...baseTarget, status: hasRetry ? 'pending' : 'error', lastError: code, fingerprint: hasRetry ? existing.fingerprint : null,
@@ -242,6 +313,22 @@ export function createAutoSyncCoordinator(options = {}) {
       managedCredentials: nextManaged, credentialFingerprints: nextFingerprints, credentialOwners,
       attention, autoExcluded: projection.exclusions.slice(0, 512),
     });
+    if (attention.length) {
+      log.warn('auto-sync target finished with attention', {
+        event: 'auto-sync.target.attention', key, hostId: target.hostId, profileId: target.profileId,
+        attention: attention.map((item) => item.reason), credentialError: applied.credentialError ?? null,
+      });
+    } else {
+      log.info('auto-sync target synced', {
+        event: 'auto-sync.target.synced', key, hostId: target.hostId, profileId: target.profileId,
+        profileChanged: applied.profileChanged === true,
+        pluginsInstalled: (projection.plugins.install ?? []).map((item) => item.name),
+        pluginsRemoved: (projection.plugins.remove ?? []).map((item) => item.name),
+        configChanged: projection.patch.changed === true,
+        preferencesChanged: projection.preferences.writes.length + projection.preferences.deletes.length,
+        credentialError: applied.credentialError ?? null,
+      });
+    }
     return { key, changed: applied.profileChanged, status, automatic: projection.plugins.install, removed: projection.plugins.remove };
   }
 
@@ -286,7 +373,11 @@ export function createAutoSyncCoordinator(options = {}) {
           for (const [key, target] of Object.entries(draft.targets)) {
             if (!active.has(key) && (target.status !== 'pending' || target.fingerprint !== null)) { target.status = 'pending'; target.fingerprint = null; }
           }
-        }).catch(() => {});
+        }).catch((cause) => {
+          log.warn('auto-sync failed to mark offline target pending', {
+            event: 'auto-sync.offline-mark.failed', error: cause,
+          });
+        });
       }
       credentialHashCache.value = credFingerprint;
       credentialHashCache.restored = true;
@@ -294,6 +385,7 @@ export function createAutoSyncCoordinator(options = {}) {
       return results;
     } catch (cause) {
       // Keep the last safe state; the next tick retries instead of throwing out of the timer.
+      log.error('auto-sync tick failed', { event: 'auto-sync.tick.failed', force, error: cause });
       return [{ status: 'error', error: safeError(cause) }];
     } finally {
       running = false;
@@ -311,6 +403,7 @@ export function createAutoSyncCoordinator(options = {}) {
   const start = () => {
     if (started || disposed) return;
     started = true;
+    log.info('auto-sync started', { event: 'auto-sync.started', intervalMs, debounceMs, home });
     pollTimer = timers.setInterval(() => void tick(), intervalMs);
     pollTimer?.unref?.();
     void tick();
@@ -321,10 +414,16 @@ export function createAutoSyncCoordinator(options = {}) {
     if (pollTimer !== null) timers.clearInterval(pollTimer);
     if (debounceTimer !== null) timers.clearTimeout(debounceTimer);
     pollTimer = null; debounceTimer = null;
+    log.info('auto-sync stopped', { event: 'auto-sync.stopped' });
   };
   const stateForUi = async () => {
     const snapshot = await storeInstance.load().then(() => storeInstance.snapshot());
-    const state = await readDesktopStateNow().catch(() => ({ dependencies: {}, knownPlugins: [], preferences: [], credentials: {} }));
+    const state = await readDesktopStateNow().catch((cause) => {
+      log.warn('auto-sync failed to read Desktop state for UI', {
+        event: 'auto-sync.ui-state.failed', error: cause,
+      });
+      return { dependencies: {}, knownPlugins: [], preferences: [], credentials: {} };
+    });
     const names = new Set([...Object.keys(state.dependencies ?? {}), ...snapshot.whitelist]);
     for (const target of Object.values(snapshot.targets)) for (const name of target.knownPlugins ?? []) if (name !== LEGACY_SSH_MANAGER) names.add(name);
     for (const name of [...LOCKED_DESKTOP, ...LOCKED_TARGET]) names.add(name);
@@ -384,5 +483,8 @@ export function createAutoSyncCoordinator(options = {}) {
 }
 
 function parseEntriesSafe(text) {
-  try { return parsePatchEntries(text); } catch { return []; }
+  try { return parsePatchEntries(text); } catch (cause) {
+    log.debug('auto-sync patch text could not be parsed', { event: 'auto-sync.patch-parse.failed', error: cause });
+    return [];
+  }
 }

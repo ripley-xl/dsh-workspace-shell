@@ -6,10 +6,13 @@ import {
   abortError,
   operationTimeout,
 } from './errors.js';
+import { getLogger } from '../../logging.js';
 
 const DEFAULT_UPLOAD_TIMEOUT_MS = 60_000;
+const log = getLogger('ssh-remote.sftp');
 
 export async function uploadFile(client, localPath, remotePath, options = {}) {
+  const startedAt = Date.now();
   if (typeof remotePath !== 'string' || remotePath.length === 0 || remotePath.includes('\0')) {
     throw new TypeError('The SFTP destination must be a non-empty path without NUL bytes.');
   }
@@ -40,8 +43,17 @@ export async function uploadFile(client, localPath, remotePath, options = {}) {
         destination?.destroy();
       }
       if (sftp) sftp.end();
-      if (error) reject(error);
-      else resolve({ bytes, remotePath });
+      if (error) {
+        log.error('SFTP upload failed', {
+          event: 'sftp.upload.failed', remotePath, bytes, timeoutMs, durationMs: Date.now() - startedAt, error,
+        });
+        reject(error);
+      } else {
+        log.debug('SFTP upload completed', {
+          event: 'sftp.upload.completed', remotePath, bytes, durationMs: Date.now() - startedAt,
+        });
+        resolve({ bytes, remotePath });
+      }
     };
     const fail = (error) => {
       if (error instanceof SshRemoteError) finish(error);

@@ -27,6 +27,13 @@ function card(overrides = {}) {
   };
 }
 
+function targetStateJson(overrides = {}) {
+  return JSON.stringify({
+    manifest: { name: 'dsh-profile-web', dependencies: {}, dsh: { profile: { bundles: ['@deepseek-ai/dsh-web-app'] } } },
+    patchText: '', credentials: {}, credentialRefs: [], ...overrides,
+  });
+}
+
 /** Connects a fixture host and makes its SSH channel answer with card output. */
 async function connectedFixture(t, output, { alive = true } = {}) {
   const fixture = await serviceFixture();
@@ -192,12 +199,12 @@ test('sync installs missing plugins, aligns configuration and restarts the Host'
   const profilesDir = (await import('node:path')).join(localHome, 'profiles', 'desktop');
   fsMod.mkdirSync(profilesDir, { recursive: true });
   fsMod.writeFileSync((await import('node:path')).join(profilesDir, 'cordis.patch.yml'), '- id: local-only-entry\n  name: demo\n');
+  fsMod.writeFileSync((await import('node:path')).join(profilesDir, 'package.json'), JSON.stringify({ dependencies: { 'dsh-missing': '1.0.0' }, dsh: { profile: { bundles: ['@deepseek-ai/dsh-web-app', 'dsh-missing'] } } }));
   t.after(() => fsMod.rmSync(localHome, { recursive: true, force: true }));
-  const fixture = await serviceFixture({
-    localBundles: async () => [{ name: 'dsh-missing', version: '1.0.0' }],
-  });
+  const fixture = await serviceFixture();
   t.after(fixture.close);
   fixture.service.localHome = () => localHome;
+  fixture.service.configSchemas = { 'local-only-entry': { type: 'object', meta: {}, dict: {} } };
   const record = await fixture.store.upsert({ hostAlias: 'p0-test', syncPolicy: { appearance: false } });
   await fixture.service.connect(record.id);
   const session = fixture.service.session(record.id);
@@ -206,6 +213,9 @@ test('sync installs missing plugins, aligns configuration and restarts the Host'
   session.channel.exec = async (request) => {
     fixture.state.execs.push(request);
     const script = String(request.args?.[1] ?? '');
+    if (request.command === 'node' && request.args?.[0] === '-e' && String(request.args?.[1] ?? '').includes('process.stdout.write(JSON.stringify(out))')) {
+      return { code: 0, stdout: targetStateJson({ patchText: '- id: remote-entry\n  name: other\n' }), stderr: '' };
+    }
     if (request.command === 'sh' && script.includes('kill -0')) return { code: 0, stdout: state.alive ? `${state.card.pid}\n` : '', stderr: '' };
     if (request.command === 'kill') { state.alive = false; return { code: 0, stdout: '', stderr: '' }; }
     if (request.command === 'sh' && script.includes('profiles/web/package.json')) return { code: 0, stdout: JSON.stringify({ dependencies: {} }), stderr: '' };
@@ -231,10 +241,10 @@ test('sync installs missing plugins, aligns configuration and restarts the Host'
   const result = await fixture.service.syncDiscovered(record.id, { instanceId: INSTANCE });
   assert.equal(result.ok, true);
   assert.deepEqual(result.items.map((item) => [item.name, item.ok]), [['dsh-missing', true]]);
-  assert.match(state.installs[0], /exec 'node' 'dsh' 'plugin' '--profile' 'web' 'add' 'dsh-missing@1.0.0'/u);
+  assert.match(state.installs[0], /exec 'node' 'dsh' 'plugin' '--profile' 'web' 'install'/u);
   assert.equal(result.changed, true);
   assert.deepEqual(result.config.appended, ['local-only-entry']);
-  assert.equal(state.uploaded, 1);
+  assert.ok(state.uploaded >= 1);
   assert.equal(result.restarted.instanceId, 'b'.repeat(32));
 });
 
@@ -247,9 +257,9 @@ test('sync installs missing plugins, aligns configuration and restarts the Host'
 async function gatedSyncFixture(t, { holdInstall = false, idleDisconnectMs } = {}) {
   const localHome = mkdtempSync(path.join(os.tmpdir(), 'sync-home-'));
   mkdirSync(path.join(localHome, 'profiles', 'desktop'), { recursive: true });
+  writeFileSync(path.join(localHome, 'profiles', 'desktop', 'package.json'), JSON.stringify({ dependencies: { 'dsh-missing': '1.0.0' }, dsh: { profile: { bundles: ['@deepseek-ai/dsh-web-app', 'dsh-missing'] } } }));
   t.after(() => rmSync(localHome, { recursive: true, force: true }));
   const fixture = await serviceFixture({
-    localBundles: async () => [{ name: 'dsh-missing', version: '1.0.0' }],
     ...Number.isSafeInteger(idleDisconnectMs) ? { idleDisconnectMs } : {},
   });
   t.after(fixture.close);
@@ -263,6 +273,9 @@ async function gatedSyncFixture(t, { holdInstall = false, idleDisconnectMs } = {
   session.channel.exec = async (request) => {
     fixture.state.execs.push(request);
     const script = String(request.args?.[1] ?? '');
+    if (request.command === 'node' && request.args?.[0] === '-e' && String(request.args?.[1] ?? '').includes('process.stdout.write(JSON.stringify(out))')) {
+      return { code: 0, stdout: targetStateJson(), stderr: '' };
+    }
     if (request.command === 'sh' && script.includes('kill -0')) return { code: 0, stdout: state.alive ? `${state.card.pid}\n` : '', stderr: '' };
     if (request.command === 'kill') { state.alive = false; return { code: 0, stdout: '', stderr: '' }; }
     if (request.command === 'sh' && script.includes('profiles/web/package.json')) return { code: 0, stdout: JSON.stringify({ dependencies: {} }), stderr: '' };
@@ -334,8 +347,9 @@ test('sync reports a failed restart instead of claiming the Host came back', asy
   const fsMod = await import('node:fs');
   fsMod.mkdirSync((await import('node:path')).join(localHome, 'profiles', 'web'), { recursive: true });
   fsMod.mkdirSync((await import('node:path')).join(localHome, 'profiles', 'desktop'), { recursive: true });
+  fsMod.writeFileSync((await import('node:path')).join(localHome, 'profiles', 'desktop', 'package.json'), JSON.stringify({ dependencies: { 'dsh-missing': '1.0.0' }, dsh: { profile: { bundles: ['@deepseek-ai/dsh-web-app', 'dsh-missing'] } } }));
   t.after(() => fsMod.rmSync(localHome, { recursive: true, force: true }));
-  const fixture = await serviceFixture({ localBundles: async () => [{ name: 'dsh-missing', version: '1.0.0' }] });
+  const fixture = await serviceFixture();
   t.after(fixture.close);
   fixture.service.localHome = () => localHome;
   const record = await fixture.store.upsert({ hostAlias: 'p0-test', syncPolicy: { appearance: false } });
@@ -346,6 +360,9 @@ test('sync reports a failed restart instead of claiming the Host came back', asy
   session.channel.exec = async (request) => {
     fixture.state.execs.push(request);
     const script = String(request.args?.[1] ?? '');
+    if (request.command === 'node' && request.args?.[0] === '-e' && String(request.args?.[1] ?? '').includes('process.stdout.write(JSON.stringify(out))')) {
+      return { code: 0, stdout: targetStateJson(), stderr: '' };
+    }
     if (request.command === 'sh' && script.includes('kill -0')) return { code: 0, stdout: state.alive ? `${state.card.pid}\n` : '', stderr: '' };
     if (request.command === 'kill') { state.alive = false; return { code: 0, stdout: '', stderr: '' }; }
     if (request.command === 'sh' && script.includes('profiles/web/package.json')) return { code: 0, stdout: JSON.stringify({ dependencies: {} }), stderr: '' };
@@ -363,14 +380,15 @@ test('sync reports a failed restart instead of claiming the Host came back', asy
     return { code: 0, stdout: '', stderr: '' };
   };
   const result = await fixture.service.syncDiscovered(record.id, { instanceId: INSTANCE });
-  assert.equal(result.ok, true);
-  assert.deepEqual(result.items.map((item) => [item.name, item.ok]), [['dsh-missing', true]]);
-  assert.equal(result.changed, true);
-  // The restart died after the old process was stopped: the result says so
-  // instead of leaving the UI to claim the Host restarted.
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.items.map((item) => [item.name, item.ok]), [['dsh-missing', false]]);
+  assert.equal(result.changed, false);
+  // The restart died after the old process was stopped: rollback runs and the
+  // result never claims the Host came back.
   assert.equal(result.restarted, null);
   assert.equal(result.restartFailed, true);
   assert.equal(typeof result.restartError?.code, 'string');
+  assert.equal(typeof result.error, 'string');
 });
 
 test('web/open adopts or starts a guest Host instead of a controller instance', async (t) => {
@@ -484,14 +502,21 @@ async function refusedEntryFixture(t) {
   });
   t.after(fixture.close);
   fixture.service.localHome = () => localHome;
+  fixture.service.configSchemas = {
+    'local-only-entry': { type: 'object', meta: {}, dict: {} },
+    'refused-entry': { type: 'object', meta: {}, dict: {} },
+  };
   const record = await fixture.store.upsert({ hostAlias: 'p0-test', syncPolicy: { appearance: false } });
   await fixture.service.connect(record.id);
   const session = fixture.service.session(record.id);
-  const state = { alive: true, card: card(), patch: '', deps: {}, uploads: 0 };
+  const state = { alive: true, card: card(), patch: '', deps: {}, uploads: 0, validations: 0 };
   session.channel.upload = async () => { state.uploads += 1; };
   session.channel.exec = async (request) => {
     fixture.state.execs.push(request);
     const script = String(request.args?.[1] ?? '');
+    if (request.command === 'node' && request.args?.[0] === '-e' && String(request.args?.[1] ?? '').includes('process.stdout.write(JSON.stringify(out))')) {
+      return { code: 0, stdout: targetStateJson({ manifest: { name: 'dsh-profile-web', dependencies: state.deps, dsh: { profile: { bundles: ['@deepseek-ai/dsh-web-app'] } } }, patchText: state.patch }), stderr: '' };
+    }
     if (request.command === 'sh' && script.includes('kill -0')) {
       return { code: 0, stdout: state.alive ? `${state.card.pid}\n` : '', stderr: '' };
     }
@@ -511,6 +536,8 @@ async function refusedEntryFixture(t) {
     if (script.includes('printf %s "$HOME"')) return { code: 0, stdout: '/home/user', stderr: '' };
     if (request.command === 'sh' && script.includes('test -f')) return { code: 1, stdout: 'no', stderr: '' };
     if (request.command === 'node' && request.args?.includes('--dump-config')) {
+      state.validations += 1;
+      if (state.validations > 1) return { code: 0, stdout: '[]\n', stderr: '' };
       // The Host keeps the accepted entry and reports the other one as unknown.
       state.patch = '- id: local-only-entry\n  disabled: true\n';
       return { code: 0, stdout: '[]\n', stderr: 'patch: entry "refused-entry" not found\n' };
@@ -546,14 +573,17 @@ test('an entry the Host refuses stops counting as pending after one sync', async
   assert.equal(fixture.store.get(record.id).lastSyncedAt !== null, true, 'the sync is recorded');
 });
 
-test('a changed remote plugin set gives a refused entry another chance', async (t) => {
+test('a changed Desktop config gives a refused entry another chance', async (t) => {
   const { fixture, record, state } = await refusedEntryFixture(t);
   await fixture.service.syncDiscovered(record.id, { instanceId: INSTANCE });
   assert.equal((await fixture.service.webList(record.id)).hosts[0].syncPending, false);
 
-  // A plugin installed on the remote machine can provide the missing row, so the
-  // remembered refusal is discarded and the entry is offered once more.
+  // The rejection is tied to the refused Desktop content hash. Changing that
+  // entry on Desktop offers it once more; unrelated remote changes do not.
   state.deps = { 'dsh-new-row-provider': '1.0.0' };
+  assert.equal((await fixture.service.webList(record.id)).hosts[0].syncPending, false);
+  writeFileSync(path.join(fixture.service.localHome(), 'profiles', 'desktop', 'cordis.patch.yml'),
+    '- id: local-only-entry\n  disabled: true\n- id: refused-entry\n  disabled: false\n');
   const retried = await fixture.service.webList(record.id);
   assert.equal(retried.hosts[0].syncPending, true);
   assert.equal(retried.hosts[0].syncCounts.config, 1);

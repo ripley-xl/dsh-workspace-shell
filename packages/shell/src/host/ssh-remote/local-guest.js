@@ -7,15 +7,26 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+import { getLogger } from '../logging.js';
+
 const require = createRequire(import.meta.url);
 const ARCHIVE = /\.(?:tgz|tar\.gz)$/u;
+const log = getLogger('ssh-remote.local-guest');
 
 /** Returns { version, dir, archive } for the locally installed Guest package. */
 export function readLocalGuestPackage() {
   let manifestPath;
-  try { manifestPath = require.resolve('dsh-workspace-guest/package.json'); } catch { return null; }
+  try { manifestPath = require.resolve('dsh-workspace-guest/package.json'); } catch (cause) {
+    log.debug('local Guest package is not installed', { event: 'local-guest.resolve.failed', error: cause });
+    return null;
+  }
   let manifest;
-  try { manifest = JSON.parse(readFileSync(manifestPath, 'utf8')); } catch { return null; }
+  try { manifest = JSON.parse(readFileSync(manifestPath, 'utf8')); } catch (cause) {
+    log.error('local Guest package manifest is unreadable', {
+      event: 'local-guest.manifest.failed', manifestPath, error: cause,
+    });
+    return null;
+  }
   if (typeof manifest?.version !== 'string' || !manifest.version) return null;
   const dir = path.dirname(manifestPath);
   let archive = null;
@@ -26,7 +37,11 @@ export function readLocalGuestPackage() {
       const candidate = spec.slice(5);
       if (path.isAbsolute(candidate) && ARCHIVE.test(candidate) && existsSync(candidate)) archive = candidate;
     }
-  } catch { /* Fall back to packing the installed directory. */ }
+  } catch (cause) {
+    log.debug('local Shell manifest could not provide the Guest archive path', {
+      event: 'local-guest.archive-lookup.failed', error: cause,
+    });
+  }
   return { version: manifest.version, dir, archive };
 }
 
@@ -47,7 +62,10 @@ export function prepareLocalGuestArchive(source) {
     const packed = readdirSync(staging).find((name) => ARCHIVE.test(name));
     if (!packed) { cleanup(); return null; }
     return { version: source.version, archive: path.join(staging, packed), cleanup };
-  } catch {
+  } catch (cause) {
+    log.warn('failed to pack local Guest package', {
+      event: 'local-guest.pack.failed', version: source.version, dir: source.dir, error: cause,
+    });
     cleanup();
     return null;
   }

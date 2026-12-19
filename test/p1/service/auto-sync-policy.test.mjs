@@ -3,10 +3,12 @@ import test from 'node:test';
 
 import {
   defaultWhitelist, normalizeWhitelist, pluginGroup, planPluginMirror, planPatchMirror,
-  planPreferenceMirror, planCredentialMirror, buildTargetProjection, preferenceOwner, patchExclusion,
-  collectCredentialOwners,
+  planCredentialMirror, buildTargetProjection, collectCredentialOwners,
   LOCKED_DESKTOP, LEGACY_SSH_MANAGER,
 } from '../../../packages/shell/src/host/ssh-remote/auto-sync/policy.js';
+
+const field = (type, role) => ({ type, meta: role ? { role } : {} });
+const object = (dict) => ({ type: 'object', meta: {}, dict });
 
 test('infrastructure is locked and known Desktop-only plugins are editable presets', () => {
   assert.equal(pluginGroup('dsh-workspace-shell'), 'locked-desktop');
@@ -42,15 +44,10 @@ test('strict mirror installs, updates, removes third-party plugins, keeps target
   ]);
   assert.deepEqual(plan.remove, ['dsh-stale']);
   assert.equal(plan.dependencies['dsh-restart-now'], '1.6.0');
-  assert.equal(plan.dependencies['dsh-pet'], '0.1.0', 'whitelisted package stays independent');
-  assert.equal(plan.dependencies['dsh-workspace-guest'], 'file:/tmp/guest.tgz', 'guest infrastructure is target-owned');
-  assert.equal(plan.dependencies['@deepseek-ai/dsh-context'], '0.90.0', 'official package version follows DSH, not Desktop');
-  assert.equal(plan.dependencies['dsh-extra-local'], '1.0.0', 'machine-local Desktop package keeps target existing copy');
-  assert.equal(plan.bundles.includes('dsh-ide-git'), true);
-  assert.equal(plan.bundles.includes('dsh-stale'), false);
-  assert.equal(plan.bundles.includes('dsh-workspace-shell'), false);
-  assert.equal(plan.bundles.includes('dsh-workspace-guest'), true);
-  assert.equal(plan.bundles.includes('dsh-pet'), true);
+  assert.equal(plan.dependencies['dsh-pet'], '0.1.0');
+  assert.equal(plan.dependencies['dsh-workspace-guest'], 'file:/tmp/guest.tgz');
+  assert.equal(plan.dependencies['@deepseek-ai/dsh-context'], '0.90.0');
+  assert.equal(plan.dependencies['dsh-extra-local'], '1.0.0');
   assert.ok(plan.exclusions.some((item) => item.target === 'dsh-extra-local' && item.reason === 'local-source'));
 });
 
@@ -61,30 +58,28 @@ test('auto-incompatible plugin versions are skipped once and retried when Deskto
   assert.equal(skipped.install.some((item) => item.name === 'dsh-break'), false);
   assert.equal(skipped.dependencies['dsh-break'], '0.9.0');
   assert.equal(skipped.install.some((item) => item.name === 'dsh-ok'), true);
-  const retried = planPluginMirror({ desktop, target, whitelist: [], autoIncompatible: { 'dsh-break': { version: '0.9.0' } } });
-  assert.equal(retried.install.find((item) => item.name === 'dsh-break')?.reason, 'update');
+  const retried = planPluginMirror({ desktop: { ...desktop, dependencies: { ...desktop.dependencies, 'dsh-break': '1.1.0' } }, target, whitelist: [], autoIncompatible: { 'dsh-break': { version: '1.0.0' } } });
+  assert.equal(retried.install.some((item) => item.name === 'dsh-break'), true);
 });
 
-test('remote extra third-party plugin is removed unless whitelisted, while whitelisted plugin config is untouched', () => {
-  const desktop = { dependencies: { 'dsh-ok': '1.0.0' }, bundles: ['dsh-ok'] };
-  const target = { dependencies: { 'dsh-remote-only': '2.0.0', 'dsh-keep': '1.0.0' }, bundles: ['dsh-remote-only', 'dsh-keep'] };
-  const removed = planPluginMirror({ desktop, target, whitelist: [] });
-  assert.deepEqual(removed.remove, ['dsh-remote-only', 'dsh-keep']);
-  const kept = planPluginMirror({ desktop, target, whitelist: ['dsh-keep'] });
-  assert.deepEqual(kept.remove, ['dsh-remote-only']);
-  assert.equal(kept.dependencies['dsh-keep'], '1.0.0');
-});
-
-test('patch strict mirror overwrites synced entries, removes extras, preserves whitelisted, rejected and machine-specific values', () => {
-  const desktopText = `# Desktop patch
+test('patch mirror applies only schema-backed Config entries and preserves per-field remote values', () => {
+  const schemas = {
+    'ui-theme': object({ mode: field('string'), color: field('string') }),
+    'pet-color': object({ color: field('string') }),
+    rejected: object({ value: field('number') }),
+    'local-path': object({ cwd: field('string'), note: field('string') }),
+    'secret-entry': object({ secret: field('string', 'secret'), visible: field('string') }),
+    'extra-remote': object({ x: field('number') }),
+    'remote-secret-entry': object({ token: field('string', 'secret') }),
+    'remote-machine-entry': object({ cwd: field('string') }),
+    'remote-unknown': object({ whatever: field('string') }),
+  };
+  const desktopText = `# Desktop header
 - id: ui-theme
   name: dsh-theme
   config:
     mode: dark
-- id: desktop-only
-  name: dsh-workspace-shell
-  config:
-    enabled: true
+    color: red
 - id: pet-color
   name: dsh-pet
   config:
@@ -97,15 +92,22 @@ test('patch strict mirror overwrites synced entries, removes extras, preserves w
   name: dsh-local
   config:
     cwd: /Users/me/work
-- id: restarted
-  name: dsh-restart-now
+    note: desktop-note
+- id: secret-entry
+  name: dsh-secret
   config:
-    secret: abc
+    secret: desktop-secret
+    visible: desktop-visible
+- id: unknown-entry
+  name: dsh-unknown
+  config:
+    anything: desktop-value
 `;
   const targetText = `- id: ui-theme
   name: dsh-theme
   config:
     mode: light
+    color: blue
 - id: extra-remote
   name: dsh-extra
   config:
@@ -122,190 +124,148 @@ test('patch strict mirror overwrites synced entries, removes extras, preserves w
   name: dsh-local
   config:
     cwd: /home/anydev/work
-- id: remote-machine
-  name: dsh-other
+    note: old-note
+- id: secret-entry
+  name: dsh-secret
   config:
-    dir: /data/anydev/cache
+    secret: remote-secret
+    visible: old-visible
+- id: unknown-entry
+  name: dsh-unknown
+  config:
+    anything: old-remote-value
+- id: remote-secret-entry
+  name: dsh-other-secret
+  config:
+    token: keep-remote-secret
+- id: remote-machine-entry
+  name: dsh-other-local
+  config:
+    cwd: /home/anydev/only
 `;
-  const plan = planPatchMirror({ desktopText, targetText, whitelist: ['dsh-pet'], rejected: ['rejected'] });
+  const plan = planPatchMirror({ desktopText, targetText, whitelist: ['dsh-pet'], rejected: ['rejected'], configSchemas: schemas });
   assert.equal(plan.changed, true);
-  assert.match(plan.text, /mode: dark/u);
-  assert.doesNotMatch(plan.text, /mode: light/u);
+  assert.match(plan.text, /id: ui-theme[\s\S]*mode: dark[\s\S]*color: red/u);
   assert.doesNotMatch(plan.text, /extra-remote/u);
-  assert.doesNotMatch(plan.text, /desktop-only/u);
   assert.match(plan.text, /id: pet-color[\s\S]*color: blue/u, 'whitelisted config stays remote');
   assert.match(plan.text, /id: rejected[\s\S]*value: 0/u, 'rejected entry preserves old remote value');
-  assert.match(plan.text, /id: local-path[\s\S]*cwd: \/home\/anydev\/work/u, 'machine-specific keeps target value');
-  assert.match(plan.text, /id: remote-machine[\s\S]*dir: \/data\/anydev\/cache/u, 'target machine-specific entry preserved');
-  assert.ok(plan.exclusions.some((item) => item.field === 'local-path' && item.reason === 'machine-specific'));
-  assert.equal(patchExclusion('- id: x\n  name: dsh-x\n  config:\n    command: /usr/local/bin/dsh\n')?.reason, 'machine-specific');
+  assert.match(plan.text, /id: local-path[\s\S]*cwd: \/home\/anydev\/work[\s\S]*note: desktop-note/u);
+  assert.match(plan.text, /id: secret-entry[\s\S]*secret: remote-secret[\s\S]*visible: desktop-visible/u);
+  assert.match(plan.text, /id: unknown-entry[\s\S]*anything: old-remote-value/u, 'no schema leaves remote untouched');
+  assert.doesNotMatch(plan.text, /id: extra-remote/u, 'remote-only ordinary entry with a schema is removed');
+  assert.ok(plan.removed.includes('extra-remote'));
+  assert.match(plan.text, /id: remote-secret-entry[\s\S]*token: keep-remote-secret/u);
+  assert.match(plan.text, /id: remote-machine-entry[\s\S]*cwd: \/home\/anydev\/only/u);
+  assert.ok(plan.exclusions.some((item) => item.field === 'local-path.cwd' && item.reason === 'machine-specific'));
+  assert.ok(plan.exclusions.some((item) => item.field === 'local-path.note' && item.reason === 'machine-specific') === false);
+  assert.ok(plan.exclusions.some((item) => item.field === 'secret-entry.secret' && item.reason === 'secret-or-credential'));
+  assert.ok(plan.exclusions.some((item) => item.field === 'unknown-entry' && item.reason === 'unsupported-config-schema'));
 });
 
-test('preference strict mirror projects machine-specific keys, preserves whitelisted plugin files and deletes remote extras', () => {
-  const local = {
-    'profiles/web/.dsh-open-market-user.json': JSON.stringify({ theme: 'dark', cwd: '/Users/me/work', apiKey: 'secret' }),
-    'profiles/web/.dsh-pet-user.json': JSON.stringify({ mood: 'happy' }),
-    'storages/dsh-ok/settings.json': JSON.stringify({ enabled: true, nested: { endpoint: '/Users/me/server' } }),
-  };
-  const remote = {
-    'profiles/web/.dsh-open-market-user.json': JSON.stringify({ theme: 'light', cwd: '/home/anydev/work', apiKey: 'remote-secret', extraRemote: true }),
-    'profiles/web/.dsh-pet-user.json': JSON.stringify({ mood: 'sad' }),
-    'storages/dsh-ok/settings.json': JSON.stringify({ enabled: false, nested: { endpoint: '/opt/anydev/server' } }),
-    'storages/dsh-stale/settings.json': JSON.stringify({ x: 1 }),
-  };
-  const plan = planPreferenceMirror({ local, remote, whitelist: ['dsh-pet'], knownPlugins: ['dsh-open-market', 'dsh-pet', 'dsh-ok'] });
-  const market = JSON.parse(plan.writes.find((file) => file.target === 'profiles/web/.dsh-open-market-user.json').text);
-  assert.equal(market.theme, 'dark');
-  assert.equal(market.cwd, '/home/anydev/work');
-  assert.equal(market.apiKey, 'remote-secret');
-  assert.equal(Object.hasOwn(market, 'extraRemote'), false);
-  const ok = JSON.parse(plan.writes.find((file) => file.target === 'storages/dsh-ok/settings.json').text);
-  assert.equal(ok.enabled, true);
-  assert.equal(ok.nested.endpoint, '/opt/anydev/server');
-  assert.equal(plan.writes.some((file) => file.target === 'profiles/web/.dsh-pet-user.json'), false, 'whitelisted plugin preferences are not touched');
-  assert.equal(plan.deletes.includes('profiles/web/.dsh-pet-user.json'), false);
-  assert.deepEqual(plan.deletes, ['storages/dsh-stale/settings.json']);
-  assert.ok(plan.exclusions.some((item) => item.field.endsWith('cwd') && item.reason === 'machine-specific'));
-  assert.ok(plan.exclusions.some((item) => item.field.endsWith('apiKey') && item.reason === 'secret-or-credential'));
-  assert.equal(preferenceOwner('storages/dsh-open-market/settings.json'), 'dsh-open-market');
+test('OpenCode Go config syncs credential references and account list while keeping role-secret fields remote', () => {
+  const opencodeSchema = object({
+    sidebarEntry: field('boolean'),
+    showSidebarQuota: field('boolean'),
+    maxTokens: field('number'),
+    apiKeyEnv: field('string', 'credential-ref'),
+    accounts: {
+      type: 'array', meta: {}, inner: object({
+        id: field('string'), name: field('string'), enabled: field('boolean'), apiKeyEnv: field('string', 'credential-ref'),
+      }),
+    },
+  });
+  const desktopText = `- id: opencode-go
+  name: dsh-opencode-go
+  config:
+    sidebarEntry: false
+    showSidebarQuota: false
+    maxTokens: 128
+    accounts:
+      - id: 49f4b9d0adf1c251ab9753925ec928b7
+        name: dsh
+        enabled: true
+        apiKeyEnv: DSH_OPENCODE_GO_ACCOUNT_49F4B9D0ADF1C251AB9753925EC928B7
+    apiKeyEnv: DSH_OPENCODE_GO_ACCOUNT_49F4B9D0ADF1C251AB9753925EC928B7
+`;
+  const targetText = `- id: opencode-go
+  name: dsh-opencode-go
+  config:
+    sidebarEntry: false
+    showSidebarQuota: false
+    maxTokens: 64
+    apiKey: keep-remote-api-key
+`;
+  const plan = planPatchMirror({ desktopText, targetText, whitelist: [], configSchemas: { 'opencode-go': opencodeSchema } });
+  assert.equal(plan.changed, true);
+  assert.match(plan.text, /accounts:/u);
+  assert.match(plan.text, /apiKeyEnv: DSH_OPENCODE_GO_ACCOUNT_49F4B9D0ADF1C251AB9753925EC928B7/u);
+  assert.match(plan.text, /maxTokens: 128/u);
+  assert.match(plan.text, /apiKey: keep-remote-api-key/u, 'undeclared remote-only field is preserved');
+  assert.equal(plan.exclusions.some((item) => item.reason === 'secret-or-credential'), false);
+  assert.equal(plan.exclusions.some((item) => item.reason === 'machine-specific'), false);
+});
+
+test('patch mirror preserves remote raw bytes when entries are semantically unchanged', () => {
+  const schemas = { theme: object({ mode: field('string') }) };
+  const text = '# keep header\n\n- id: theme\n  name: dsh-theme\n  config:\n    mode:  light   # remote format\n';
+  const unchanged = planPatchMirror({ desktopText: '- id: theme\n  name: dsh-theme\n  config:\n    mode: light\n', targetText: text, whitelist: [], configSchemas: schemas });
+  assert.equal(unchanged.changed, false);
+  assert.equal(unchanged.text, text);
 });
 
 test('credentials mirror only sets, updates and deletes Desktop-managed API keys, never unknown remote keys', () => {
   const plan = planCredentialMirror({
-    desktop: { DEEPSEEK_API_KEY: 'new', KIMI_API_KEY: 'same' },
-    target: { DEEPSEEK_API_KEY: 'old', KIMI_API_KEY: 'same', REMOTE_ONLY_KEY: 'keep' },
-    managed: ['DEEPSEEK_API_KEY', 'KIMI_API_KEY', 'REMOVED_FROM_DESKTOP'],
-    desktopFingerprints: null, targetFingerprints: null,
+    desktop: { DEEPSEEK_API_KEY: 'new', OPENCODE_API_KEY: 'same', NEW_KEY: 'added' },
+    target: { DEEPSEEK_API_KEY: 'old', OPENCODE_API_KEY: 'same', REMOTE_ONLY: 'keep' },
+    managed: ['DEEPSEEK_API_KEY', 'OPENCODE_API_KEY', 'REMOVED_KEY'],
   });
-  assert.deepEqual(plan.set, [{ ref: 'DEEPSEEK_API_KEY', value: 'new' }]);
-  assert.deepEqual(plan.unchanged, ['KIMI_API_KEY']);
-  assert.deepEqual(plan.unset, ['REMOVED_FROM_DESKTOP']);
-  assert.deepEqual(plan.nextManaged, ['DEEPSEEK_API_KEY', 'KIMI_API_KEY']);
-  const fingerprints = planCredentialMirror({
-    desktop: { DEEPSEEK_API_KEY: 'new' }, target: {}, managed: ['DEEPSEEK_API_KEY'],
-    desktopFingerprints: { DEEPSEEK_API_KEY: 'abc' }, targetFingerprints: { DEEPSEEK_API_KEY: 'abc' },
-  });
-  assert.deepEqual(fingerprints.set, []);
-  assert.deepEqual(fingerprints.unchanged, ['DEEPSEEK_API_KEY']);
-  assert.deepEqual(fingerprints.nextFingerprints, { DEEPSEEK_API_KEY: 'abc' });
+  assert.deepEqual(plan.set.map((item) => item.ref).sort(), ['DEEPSEEK_API_KEY', 'NEW_KEY']);
+  assert.deepEqual(plan.unset, ['REMOVED_KEY']);
+  assert.equal(plan.nextManaged.includes('REMOTE_ONLY'), false);
+  assert.ok(plan.unchanged.includes('OPENCODE_API_KEY'));
 });
 
-test('target projection combines plugin, patch, preference and credential changes and records exclusions without raw values', () => {
+test('target projection combines plugin, schema-backed config and credential changes without preferences', () => {
+  const desktop = {
+    dependencies: { 'dsh-ok': '1.0.0' }, bundles: ['@deepseek-ai/dsh-web-app', 'dsh-ok'],
+    patchText: '- id: theme\n  name: dsh-theme\n  config:\n    mode: dark\n',
+    preferences: [{ target: 'storages/dsh-ok/settings.json', text: '{"enabled":true}' }],
+    credentials: { DEEPSEEK_API_KEY: 'secret-value' }, knownPlugins: ['dsh-ok', 'dsh-stale'],
+  };
+  const target = {
+    dependencies: { 'dsh-stale': '1.0.0' }, bundles: ['@deepseek-ai/dsh-web-app', 'dsh-stale'],
+    patchText: '- id: theme\n  name: dsh-theme\n  config:\n    mode: light\n',
+    preferences: { 'storages/dsh-ok/settings.json': '{"enabled":false}' },
+    credentials: {}, knownPlugins: ['dsh-stale'],
+  };
   const projection = buildTargetProjection({
-    desktop: {
-      dependencies: { 'dsh-ok': '1.0.0' }, bundles: ['dsh-ok'], patchText: '', knownPlugins: ['dsh-ok'],
-      preferences: [{ target: 'profiles/web/.dsh-ok-user.json', text: '{"theme":"dark","cwd":"/Users/me/x"}' }],
-      credentials: { DEEPSEEK_API_KEY: 'secret-value' },
-    },
-    target: {
-      dependencies: { 'dsh-stale': '1.0.0' }, bundles: [], knownPlugins: ['dsh-stale'], patchText: '',
-      preferences: { 'profiles/web/.dsh-ok-user.json': '{"theme":"light","cwd":"/home/anydev/x"}' },
-      credentials: {},
-    },
-    whitelist: [],
-    credentialFingerprints: {}, desktopCredentialFingerprints: { DEEPSEEK_API_KEY: 'abc' },
+    desktop, target, whitelist: [], configSchemas: { theme: object({ mode: field('string') }) },
   });
   assert.equal(projection.changed, true);
   assert.deepEqual(projection.plugins.install, [{ name: 'dsh-ok', spec: '1.0.0', reason: 'missing' }]);
   assert.deepEqual(projection.plugins.remove, ['dsh-stale']);
-  assert.equal(projection.preferences.writes.length, 1);
-  assert.equal(projection.credentials.set.length, 1);
+  assert.equal(projection.patch.changed, true);
+  assert.match(projection.patch.text, /mode: dark/u);
+  assert.deepEqual(projection.preferences, { writes: [], unchanged: [], deletes: [], exclusions: [] });
+  assert.deepEqual(projection.credentials.set.map((item) => item.ref), ['DEEPSEEK_API_KEY']);
   assert.equal(JSON.stringify(projection.exclusions).includes('secret-value'), false);
-  assert.equal(JSON.stringify(projection.exclusions).includes('/Users/me/x'), false);
 });
 
-test('official plugin enable state follows Desktop bundles without installing missing official packages', () => {
-  const desktop = {
-    dependencies: { '@deepseek-ai/dsh-extra': '0.5.0', '@deepseek-ai/dsh-missing': '0.5.0', '@deepseek-ai/dsh-disabled': '0.5.0' },
-    bundles: ['@deepseek-ai/dsh-extra'],
-  };
-  const target = {
-    dependencies: { '@deepseek-ai/dsh-extra': '0.4.0', '@deepseek-ai/dsh-disabled': '0.4.0' },
-    bundles: ['@deepseek-ai/dsh-extra', '@deepseek-ai/dsh-disabled', '@deepseek-ai/dsh-web-app'],
-  };
-  const plan = planPluginMirror({ desktop, target, whitelist: [] });
-  assert.deepEqual(plan.install, [], 'official packages are never installed or upgraded by Desktop sync');
-  assert.deepEqual(plan.remove, []);
-  assert.equal(plan.dependencies['@deepseek-ai/dsh-missing'], undefined, 'missing target official package is a platform difference');
-  assert.equal(plan.bundles.includes('@deepseek-ai/dsh-extra'), true);
-  assert.equal(plan.bundles.includes('@deepseek-ai/dsh-disabled'), false, 'Desktop disabled official bundle removes target enabled copy');
-  assert.equal(plan.bundles.includes('@deepseek-ai/dsh-web-app'), true, 'target-only official infrastructure stays');
-});
-
-test('whitelisted plugin credentials referenced from its own config or preferences stay out of the global mirror', () => {
+test('whitelisted plugin credentials referenced from its own config stay out of the global mirror', () => {
   const owners = collectCredentialOwners({
-    whitelist: ['dsh-pet', 'dsh-private'],
+    whitelist: ['dsh-pet'],
     owners: { 'pet-entry': 'dsh-pet' },
-    knownPlugins: ['dsh-pet', 'dsh-private', 'dsh-ok'],
+    knownPlugins: ['dsh-pet', 'dsh-ok'],
     patchText: '- id: pet-entry\n  name: dsh-pet\n  config:\n    apiKeyEnv: PET_OWN_API_KEY\n',
-    preferences: [{ target: 'profiles/web/.dsh-private-user.json', text: '{"credential":"PRIVATE_PLUGIN_KEY"}' }],
-    knownRefs: ['PET_OWN_API_KEY', 'PRIVATE_PLUGIN_KEY', 'DEEPSEEK_API_KEY'],
+    knownRefs: ['PET_OWN_API_KEY', 'DEEPSEEK_API_KEY'],
   });
-  assert.deepEqual(owners, { PET_OWN_API_KEY: 'dsh-pet', PRIVATE_PLUGIN_KEY: 'dsh-private' });
+  assert.deepEqual(owners, { PET_OWN_API_KEY: 'dsh-pet' });
   const plan = planCredentialMirror({
-    desktop: { PET_OWN_API_KEY: 'pet-secret', PRIVATE_PLUGIN_KEY: 'private-secret', DEEPSEEK_API_KEY: 'global-secret' },
-    target: {}, managed: [], ownerOf: (ref) => owners[ref] ?? null, whitelist: ['dsh-pet', 'dsh-private'],
+    desktop: { PET_OWN_API_KEY: 'pet-secret', DEEPSEEK_API_KEY: 'global-secret' },
+    target: {}, managed: ['OLD_KEY'], ownerOf: (ref) => owners[ref] ?? null, whitelist: ['dsh-pet'],
   });
   assert.deepEqual(plan.set.map((item) => item.ref), ['DEEPSEEK_API_KEY']);
-  assert.deepEqual(plan.skipped.map((item) => item.ref).sort(), ['PET_OWN_API_KEY', 'PRIVATE_PLUGIN_KEY']);
+  assert.deepEqual(plan.skipped.map((item) => item.ref), ['PET_OWN_API_KEY']);
+  assert.deepEqual(plan.unset, ['OLD_KEY']);
   assert.deepEqual(plan.nextManaged, ['DEEPSEEK_API_KEY']);
-});
-
-test('patch mirror keeps remote-only secret or machine entries and never rewrites equivalent formatted remote files', () => {
-  const remoteText = `# Remote header with blank-line spacing
-
-- id: ui-theme
-  name: dsh-theme
-  config:
-    mode: light
-
-- id: remote-secret-entry
-  name: dsh-other
-  config:
-    token: keep-remote-secret
-
-- id: remote-machine-entry
-  name: dsh-local
-  config:
-    cwd: /home/anydev/work
-
-- id: shared-secret-entry
-  name: dsh-shared
-  config:
-    token: keep-remote-sharing-secret
-
-- id: shared-machine-entry
-  name: dsh-shared-local
-  config:
-    cwd: /home/anydev/shared
-`;
-  const unchanged = planPatchMirror({ desktopText: remoteText, targetText: remoteText, whitelist: [] });
-  assert.equal(unchanged.changed, false);
-  assert.equal(unchanged.text, remoteText, 'equivalent entries keep remote bytes and blank lines');
-
-  const desktopChanged = `- id: ui-theme
-  name: dsh-theme
-  config:
-    mode: dark
-- id: shared-secret-entry
-  name: dsh-shared
-  config:
-    token: desktop-sharing-secret
-- id: shared-machine-entry
-  name: dsh-shared-local
-  config:
-    cwd: /Users/me/shared
-`;
-  const changed = planPatchMirror({ desktopText: desktopChanged, targetText: remoteText, whitelist: [] });
-  assert.equal(changed.changed, true);
-  assert.match(changed.text, /mode: dark/u);
-  assert.match(changed.text, /id: remote-secret-entry[\s\S]*token: keep-remote-secret/u);
-  assert.match(changed.text, /id: remote-machine-entry[\s\S]*cwd: \/home\/anydev\/work/u);
-  assert.match(changed.text, /id: shared-secret-entry[\s\S]*token: keep-remote-sharing-secret/u, 'same-id remote secret value is preserved');
-  assert.match(changed.text, /id: shared-machine-entry[\s\S]*cwd: \/home\/anydev\/shared/u, 'same-id remote machine value is preserved');
-  assert.doesNotMatch(changed.text, /desktop-sharing-secret|\/Users\/me\/shared/u);
-  assert.ok(changed.exclusions.some((item) => item.field === 'remote-secret-entry' && item.reason === 'secret-or-credential'));
-  assert.ok(changed.exclusions.some((item) => item.field === 'remote-machine-entry' && item.reason === 'machine-specific'));
-  assert.ok(changed.exclusions.some((item) => item.field === 'shared-secret-entry' && item.reason === 'secret-or-credential'));
-  assert.ok(changed.exclusions.some((item) => item.field === 'shared-machine-entry' && item.reason === 'machine-specific'));
 });

@@ -3,8 +3,11 @@
 // replacement survives the SSH session that started it.
 
 import { readRemoteHostCards } from './cards.js';
+import { getLogger } from '../logging.js';
 import { interpreterBinDirectory, searchPathPrefix, shellQuote } from './shell.js';
 import { SshRemoteError } from './ssh/errors.js';
+
+const log = getLogger('ssh-remote.process');
 
 /**
  * Which of these remote pids are still alive. One extra round trip, and the only
@@ -30,7 +33,11 @@ export async function terminateRemoteProcess(channel, pid, { signal, graceMs = 8
     if (!alive.has(pid)) return true;
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
-  await channel.exec({ command: 'kill', args: ['-KILL', String(pid)], signal }).catch(() => {});
+  await channel.exec({ command: 'kill', args: ['-KILL', String(pid)], signal }).catch((cause) => {
+    log.warn('failed to send SIGKILL to remote Host process', {
+      event: 'process.kill.failed', pid, error: cause,
+    });
+  });
   const deadlineForKill = Date.now() + 3_000;
   while (Date.now() < deadlineForKill) {
     const alive = await filterLivePids(channel, [pid], { signal });

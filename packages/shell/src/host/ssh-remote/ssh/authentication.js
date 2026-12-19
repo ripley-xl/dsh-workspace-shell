@@ -1,6 +1,9 @@
 import { promises as fs } from 'node:fs';
 
+import { getLogger } from '../../logging.js';
 import { SshRemoteError } from './errors.js';
+
+const log = getLogger('ssh-remote.ssh.auth');
 
 async function defaultKeyParser() {
   const ssh2 = await import('ssh2');
@@ -34,7 +37,10 @@ export async function authenticationCandidates(config, options) {
     let privateKey;
     try {
       privateKey = await fs.readFile(identityFile);
-    } catch {
+    } catch (cause) {
+      log.warn('SSH identity file could not be read', {
+        event: 'ssh.auth.identity-read.failed', identityFile, error: cause,
+      });
       continue;
     }
     const parseKey = await getKeyParser();

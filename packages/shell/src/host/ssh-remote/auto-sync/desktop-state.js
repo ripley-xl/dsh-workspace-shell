@@ -5,8 +5,9 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 
-import { planPreferenceSync } from '../remote-state.js';
+import { getLogger } from '../../logging.js';
 
+const log = getLogger('ssh-remote.auto-sync.desktop-state');
 const PROFILE = 'desktop';
 const TARGET_PROFILE = 'web';
 // Plugins without locale metadata (or with English-only metadata) still get a
@@ -48,7 +49,11 @@ export async function readPluginTitles({ home, names = [], fsImpl = fs } = {}) {
           const parsed = JSON.parse(await fsImpl.readFile(file, 'utf8'));
           const title = cleanTitle(parsed?.meta?.title);
           if (title) assign(title);
-        } catch { /* plugin without locale metadata */ }
+        } catch (cause) {
+          log.debug('plugin locale metadata is unavailable', {
+            event: 'auto-sync.plugin-title.failed', plugin: name, locale, error: cause,
+          });
+        }
       }
     }
     result[name] = Object.freeze({
@@ -87,25 +92,55 @@ export async function readDesktopState({ home, credentials = null, fsImpl = fs, 
   let manifest = {};
   try {
     manifest = JSON.parse(await fsImpl.readFile(path.join(profileDir, 'package.json'), 'utf8'));
-  } catch { manifest = {}; }
+  } catch (cause) {
+    if (cause?.code !== 'ENOENT') {
+      log.warn('failed to read local Desktop profile manifest', {
+        event: 'auto-sync.desktop-manifest.failed', error: cause,
+      });
+    }
+    manifest = {};
+  }
   const dependencies = manifest?.dependencies && typeof manifest.dependencies === 'object' && !Array.isArray(manifest.dependencies)
     ? { ...manifest.dependencies } : {};
   const bundles = Array.isArray(manifest?.dsh?.profile?.bundles) ? [...manifest.dsh.profile.bundles] : [];
   let patchText = '';
-  try { patchText = await fsImpl.readFile(path.join(profileDir, 'cordis.patch.yml'), 'utf8'); } catch { patchText = ''; }
-  const preferences = (await planPreferenceSync({ home, profileId: PROFILE, targetProfileId: TARGET_PROFILE, fsImpl })).files
-    .map((file) => ({ target: file.target, text: file.text }));
+  try {
+    patchText = await fsImpl.readFile(path.join(profileDir, 'cordis.patch.yml'), 'utf8');
+  } catch (cause) {
+    if (cause?.code !== 'ENOENT') {
+      log.warn('failed to read local Desktop profile patch', {
+        event: 'auto-sync.desktop-patch.failed', error: cause,
+      });
+    }
+    patchText = '';
+  }
+  // Plugin-private preference files are not part of the DSH Config contract
+  // and are intentionally not collected for synchronization.
+  const preferences = [];
   const knownPlugins = Object.keys(dependencies).sort();
 
   let refNames = [];
-  try { refNames = credentialRefNames(await fsImpl.readFile(path.join(home, '.credentials.yaml'), 'utf8')); } catch { refNames = []; }
+  try {
+    refNames = credentialRefNames(await fsImpl.readFile(path.join(home, '.credentials.yaml'), 'utf8'));
+  } catch (cause) {
+    if (cause?.code !== 'ENOENT') {
+      log.warn('failed to read local credentials reference list', {
+        event: 'auto-sync.credential-refs.failed', error: cause,
+      });
+    }
+    refNames = [];
+  }
   const secrets = {};
   if (credentials && typeof credentials.resolve === 'function') {
     for (const ref of refNames) {
       try {
         const resolved = await credentials.resolve(ref);
         if (resolved && typeof resolved.value === 'string' && resolved.value.length > 0) secrets[ref] = resolved.value;
-      } catch { /* an unreadable single secret never blocks other settings */ }
+      } catch (cause) {
+        log.warn('failed to resolve a credential for auto-sync', {
+          event: 'auto-sync.credential-resolve.failed', ref, error: cause,
+        });
+      }
     }
   }
   const publicState = { dependencies, bundles, patchText, preferences, owners: { ...extraOwners }, knownPlugins };

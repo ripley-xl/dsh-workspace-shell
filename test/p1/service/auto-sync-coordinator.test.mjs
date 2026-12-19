@@ -37,7 +37,7 @@ function targetState(overrides = {}) {
   };
 }
 
-async function fixture(t, { desk = desktop(), target = targetState(), applyTarget } = {}) {
+async function fixture(t, { desk = desktop(), target = targetState(), applyTarget, configSchemas = null } = {}) {
   const home = await mkdtemp(path.join(os.tmpdir(), 'dsh-auto-sync-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   const store = new AutoSyncStore({ file: path.join(home, 'state.json') });
@@ -62,6 +62,7 @@ async function fixture(t, { desk = desktop(), target = targetState(), applyTarge
   });
   const coordinator = createAutoSyncCoordinator({
     home, store, readDesktop: async () => local,
+    configSchemas,
     listTargets: async () => available ? [targetObject] : [],
     readTarget: async () => remote,
     applyTarget: apply,
@@ -113,6 +114,20 @@ test('first tick applies strict mirror once; a changed Desktop triggers a second
   assert.equal(f.calls.length, before + 1);
   stored = f.store.snapshot().targets['host-1:web'];
   assert.equal(stored.status, 'synced');
+});
+
+test('a stale auto-incompatible record clears when the target already matches the Desktop spec', async (t) => {
+  const f = await fixture(t, {
+    desk: desktop({ dependencies: { 'dsh-ok': '1.0.0' } }),
+    target: targetState({ dependencies: { 'dsh-ok': '1.0.0' }, bundles: ['@deepseek-ai/dsh-web-app', 'dsh-ok'] }),
+  });
+  await f.store.setTarget('host-1:web', {
+    hostId: 'host-1', hostName: 'anydev', profileId: 'web', status: 'synced',
+    autoIncompatible: { 'dsh-ok': { version: '1.0.0', reason: 'REMOTE_OPERATION_FAILED' } },
+  });
+  await f.coordinator.tick();
+  const stored = f.store.snapshot().targets['host-1:web'];
+  assert.deepEqual(stored.autoIncompatible, {});
 });
 
 test('global whitelist exempts whole plugins and remote extras; unchecking restores strict mirror; infrastructure is locked', async (t) => {
@@ -249,11 +264,18 @@ test('machine-specific and rejected config exclusions are stored as safe read-on
   const f = await fixture(t, {
     desk: desktop({ dependencies: { 'dsh-local': '1.0.0', 'dsh-ok': '1.0.0' }, patchText: localPatch }),
     target: targetState({ patchText: '- id: keep\n  name: dsh-other\n  config:\n    command: /home/anydev/bin/tool\n' }),
+    configSchemas: {
+      'local-entry': { type: 'object', meta: {}, dict: {
+        cwd: { type: 'string', meta: {} },
+        token: { type: 'string', meta: { role: 'secret' } },
+      } },
+    },
   });
   await f.coordinator.tick();
   const stored = f.store.snapshot().targets['host-1:web'];
   assert.equal(stored.status, 'synced');
-  assert.ok(stored.autoExcluded.some((item) => item.scope === 'config' && item.field === 'local-entry' && item.reason === 'machine-specific'));
+  assert.ok(stored.autoExcluded.some((item) => item.scope === 'config' && item.field === 'local-entry.cwd' && item.reason === 'machine-specific'));
+  assert.ok(stored.autoExcluded.some((item) => item.scope === 'config' && item.field === 'local-entry.token' && item.reason === 'secret-or-credential'));
   assert.equal(JSON.stringify(stored).includes('/Users/me/project'), false);
   assert.equal(JSON.stringify(stored).includes('abc'), false);
   const ui = await f.coordinator.stateForUi();

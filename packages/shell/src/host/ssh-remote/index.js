@@ -1,7 +1,6 @@
-import { appendFile, stat, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import path from 'node:path';
 
+import { getLogger } from '../logging.js';
 import { ConnectionStore } from './store.js';
 import { SshRemoteService } from './service.js';
 import { createJobStore } from './jobs.js';
@@ -11,8 +10,18 @@ import { publicError, safeMessage } from './diagnostics.js';
 import { readLocalGuestPackage } from './local-guest.js';
 import { createAutoSyncCoordinator } from './auto-sync/coordinator.js';
 
+const log = getLogger('ssh-remote.http');
 const JSON_HEADERS = { 'cache-control': 'no-store' };
 const MAX_BODY_BYTES = 128 * 1024;
+const POLL_ROUTES = new Set([
+  '/api/ssh-remote/events',
+  '/api/ssh-remote/job/get',
+  '/api/ssh-remote/status',
+  '/api/ssh-remote/web/list',
+  '/api/ssh-remote/web/discovered',
+  '/api/ssh-remote/sync/state',
+  '/api/ssh-remote/ssh-hosts',
+]);
 
 function json(value, status = 200) {
   return Response.json(value, { status, headers: JSON_HEADERS });
@@ -30,9 +39,6 @@ function httpStatus(code) {
   return 400;
 }
 
-const ERROR_LOG = path.join(homedir(), '.dsh', 'ssh-remote', 'logs', 'manager-errors.log');
-const ERROR_LOG_MAX_BYTES = 512 * 1024;
-
 /**
  * Records every failed route call: HTTP method, path, error code, message and
  * stack. The client only maps a fixed set of codes, so a code it does not know
@@ -40,24 +46,34 @@ const ERROR_LOG_MAX_BYTES = 512 * 1024;
  * are needed to tell which call broke.
  */
 async function recordRouteFailure(request, cause) {
-  // Unit tests mount the real routes; their expected failures must not land in
-  // the user's diagnostics log.
-  if (String(cause?.stack ?? '').includes('node:internal/test_runner')) return;
-  const line = JSON.stringify({
-    time: new Date().toISOString(),
-    method: request.method,
-    path: new URL(request.url).pathname,
-    code: typeof cause?.code === 'string' ? safeMessage(cause.code).slice(0, 64) : null,
-    message: safeMessage(cause).slice(0, 600),
-    stack: cause instanceof Error ? String(cause.stack ?? '').slice(0, 2000) : null,
-  }) + '\n';
   try {
-    const info = await stat(ERROR_LOG).catch(() => null);
-    if (info && info.size > ERROR_LOG_MAX_BYTES) await writeFile(ERROR_LOG, line);
-    else await appendFile(ERROR_LOG, line);
-  } catch {
-    // Diagnostics never change the response.
-  }
+    log.error(safeMessage(cause), {
+      event: 'http.route.failed',
+      method: request.method,
+      path: new URL(request.url).pathname,
+      code: typeof cause?.code === 'string' ? safeMessage(cause.code).slice(0, 64) : null,
+      error: cause,
+    });
+  } catch { /* Diagnostics never change the response. */ }
+}
+
+function routeContext(input) {
+  const context = {};
+  if (!input || typeof input !== 'object') return context;
+  const hostId = typeof input.hostId === 'string' ? input.hostId : undefined;
+  const profileId = typeof input.profileId === 'string' ? input.profileId : undefined;
+  const instanceId = typeof input.instanceId === 'string' ? input.instanceId : undefined;
+  const action = typeof input.action === 'string' ? input.action : undefined;
+  if (hostId) context.hostId = hostId;
+  if (profileId) context.profileId = profileId;
+  if (instanceId) context.instanceId = instanceId;
+  if (action) context.action = action;
+  return context;
+}
+
+function jobCode(cause) {
+  const code = publicError(cause)?.code;
+  return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/u.test(code) ? code : 'REMOTE_OPERATION_FAILED';
 }
 
 function errorResponse(cause) {
@@ -200,6 +216,7 @@ export const inject = ['connection', 'pluginManager', 'settings', 'credentials',
 
 export async function apply(ctx, config = {}) {
   const store = await new ConnectionStore(ctx.storageDomain).open();
+  let autoSync = null;
   const service = new SshRemoteService({
     store,
     localVersion: () => dshVersion(ctx),
@@ -211,14 +228,22 @@ export async function apply(ctx, config = {}) {
     credentials: ctx.credentials,
     // Read lazily: the config editor may load after this plugin does.
     configEditor: () => ctx.get?.('configEditor') ?? null,
+    syncPolicy: (hostId, profileId) => autoSync?.store?.snapshot?.().targets?.[`${hostId}:${profileId}`] ?? null,
+    recordSyncState: async (hostId, profileId, update) => {
+      if (!autoSync) return;
+      const key = `${hostId}:${profileId}`;
+      const current = autoSync.store.snapshot().targets[key];
+      if (current) await autoSync.store.setTarget(key, { ...current, ...update });
+    },
     ...config.service,
   });
   const events = createEventChannel(service);
   ctx.effect(() => () => events.dispose(), 'ssh-remote: event channel');
   const syncHome = ctx.profileContext?.home ?? (typeof ctx.get === 'function' ? ctx.get('profileContext')?.home : null);
-  const autoSync = typeof syncHome === 'string' && path.isAbsolute(syncHome)
+  autoSync = typeof syncHome === 'string' && path.isAbsolute(syncHome)
     ? createAutoSyncCoordinator({
       service, home: syncHome, credentials: ctx.credentials,
+      settings: ctx.settings,
       configEditor: () => ctx.get?.('configEditor') ?? null,
     })
     : null;
@@ -235,10 +260,7 @@ export async function apply(ctx, config = {}) {
   // and the work keeps running here, so DSH Desktop's ten-second drain of
   // in-flight /api requests before an update never waits on one.
   const jobs = createJobStore({
-    codeOf: (cause) => {
-      const code = publicError(cause)?.code;
-      return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/u.test(code) ? code : 'REMOTE_OPERATION_FAILED';
-    },
+    codeOf: jobCode,
   });
 
   function route(path, methods, handler, { job = false } = {}) {
@@ -247,13 +269,44 @@ export async function apply(ctx, config = {}) {
       methods,
       requestBody: 'buffered',
       async fetch(request) {
+        const startedAt = Date.now();
+        let input;
         try {
-          const input = await body(request);
+          input = await body(request);
+          const context = routeContext(input);
           if (job) {
-            const id = jobs.start('ssh-remote: ' + path, (signal, progress) => handler(input, signal, request, progress));
+            const kind = 'ssh-remote: ' + path;
+            const id = jobs.start(kind, async (signal, progress) => {
+              const jobStartedAt = Date.now();
+              try {
+                const result = await handler(input, signal, request, progress);
+                log.info('job completed', {
+                  event: 'job.completed', method: 'JOB', path, jobKind: kind, jobId: id,
+                  durationMs: Date.now() - jobStartedAt, ...context,
+                });
+                return result;
+              } catch (cause) {
+                log.error(safeMessage(cause), {
+                  event: 'job.failed', method: 'JOB', path, jobKind: kind, jobId: id,
+                  code: jobCode(cause), error: cause, durationMs: Date.now() - jobStartedAt, ...context,
+                });
+                throw cause;
+              }
+            });
+            log.info('job accepted', {
+              event: 'job.accepted', method: 'JOB', path, jobKind: kind, jobId: id,
+              durationMs: Date.now() - startedAt, ...context,
+            });
             return Response.json({ ok: true, job: { id } }, { status: 202, headers: JSON_HEADERS });
           }
-          return json(await handler(input, request.signal, request));
+          const result = await handler(input, request.signal, request);
+          if (!POLL_ROUTES.has(path)) {
+            log.debug('route completed', {
+              event: 'http.route.completed', method: request.method, path, status: 200,
+              durationMs: Date.now() - startedAt, ...context,
+            });
+          }
+          return json(result);
         } catch (cause) {
           await recordRouteFailure(request, cause);
           return errorResponse(cause);
@@ -375,9 +428,15 @@ export async function apply(ctx, config = {}) {
   // Hot reload replaces this plugin without restarting the app: the storage
   // domain must be closed here or the next instance cannot open it.
   ctx.effect(() => async () => {
-    if (autoSync) await autoSync.dispose();
-    jobs.dispose();
-    await service.close();
-    await store.close();
+    try {
+      if (autoSync) await autoSync.dispose();
+      jobs.dispose();
+      await service.close();
+      await store.close();
+      log.info('ssh-remote disposed', { event: 'plugin.disposed' });
+    } catch (cause) {
+      log.error('ssh-remote disposal failed', { event: 'plugin.dispose.failed', error: cause });
+      throw cause;
+    }
   });
 }

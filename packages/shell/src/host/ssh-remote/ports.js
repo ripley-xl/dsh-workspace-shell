@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
+import { getLogger } from '../logging.js';
 import { publicError } from './diagnostics.js';
 import { SshRemoteError } from './ssh/errors.js';
 import { LoopbackGateway } from './ssh/gateway.js';
 
 const LOOPBACK_HOST = '127.0.0.1';
+const log = getLogger('ssh-remote.ports');
 
 function tunnelError(message, cause) {
   return new SshRemoteError('TUNNEL_FAILED', message, { cause });
@@ -135,6 +137,9 @@ export class PortForwardManager extends EventEmitter {
     this.onChannelClose = () => {
       this.closed = true;
       void this.closeAll().catch((error) => {
+        log.error('failed to close port forwards after SSH channel close', {
+          event: 'ports.channel-close.failed', error,
+        });
         this.emit('forwardError', { id: null, error: publicError(error) });
       });
     };
@@ -200,6 +205,10 @@ export class PortForwardManager extends EventEmitter {
       gateway.on('gatewayError', (error) => {
         if (!['opening', 'active'].includes(record.state)) return;
         record.error = publicError(error);
+        log.warn('SSH port forward gateway error', {
+          event: 'ports.gateway.failed', forwardId: record.id, remotePort: record.remotePort,
+          localPort: record.localPort, error,
+        });
         this.change(record);
         this.emit('forwardError', { id: record.id, error: record.error });
       });
@@ -227,9 +236,19 @@ export class PortForwardManager extends EventEmitter {
       if (!closing) {
         record.state = 'failed';
         record.error = publicError(error);
+        log.error('failed to open SSH port forward', {
+          event: 'ports.open.failed', forwardId: record.id, name: record.name,
+          remotePort: record.remotePort, localPort: record.localPort, error,
+        });
         this.change(record);
       }
-      if (record.gateway) await record.gateway.close().catch(() => {});
+      if (record.gateway) {
+        await record.gateway.close().catch((closeError) => {
+          log.warn('failed to close SSH port forward gateway after open failure', {
+            event: 'ports.gateway-cleanup.failed', forwardId: record.id, error: closeError,
+          });
+        });
+      }
       if (!closing) this.emit('forwardError', { id: record.id, error: record.error });
       throw error;
     }
@@ -257,6 +276,10 @@ export class PortForwardManager extends EventEmitter {
           : tunnelError('The port forward could not be closed.', cause);
         record.state = 'failed';
         record.error = publicError(error);
+        log.error('failed to close SSH port forward', {
+          event: 'ports.close.failed', forwardId: record.id, remotePort: record.remotePort,
+          localPort: record.localPort, error,
+        });
         this.change(record);
         this.emit('forwardError', { id: record.id, error: record.error });
         throw error;

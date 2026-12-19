@@ -1,21 +1,22 @@
-import { appendFileSync, mkdirSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
+import { getLogger } from '../logging.js';
+import { collectConfigSchemas } from './auto-sync/config-schema.js';
+import { digest, readDesktopState } from './auto-sync/desktop-state.js';
+import { buildTargetProjection, collectCredentialOwners, defaultWhitelist } from './auto-sync/policy.js';
+import { applyRemoteProjection, readRemoteTargetState, restartArgvFromCard } from './auto-sync/remote-ops.js';
 import { publicError, safeMessage } from './diagnostics.js';
+import { parsePatchEntries, readRemoteProfilePatch } from './remote-config.js';
 import { addPortForward, createRemoteDiagnosticReport, listPortForwards, removePortForward } from './service-extensions.js';
-import {
-  appendRemotePatch, planPatchSync, readLocalProfileDependencies, readLocalProfilePatch, readRemoteProfilePatch,
-} from './remote-config.js';
 import {
   ensureGuestDshVersion, ensureRemoteGuestVersion, interpreterFromCard, normalizeDshVersion, probeGuestDshVersion,
   readRemoteGuestVersion, resolveGuestInterpreter, startGuestHost, waitForProfileCard,
 } from './guest-hosts.js';
-import { applyPreferenceSync, planPreferenceSync } from './remote-state.js';
 import {
-  dependencyHash, filterLivePids, forwardedUrl, installRemotePlugin as installRemotePluginOverSsh, planDiscoveredSync,
+  filterLivePids, forwardedUrl,
   publicHost, readRemoteHostCards, readRemoteProfileDependencies, respawnRemoteProcess,
   terminateRemoteProcess, waitForReplacementCard,
 } from './remote-hosts.js';
@@ -305,6 +306,7 @@ async function bounded(callback, { timeoutMs, onController }) {
 export class HostSession extends EventEmitter {
   constructor(options) {
     super();
+    this.log = options.logger ?? getLogger('ssh-remote.session');
     this.hostId = options.hostId;
     this.alias = options.alias;
     this.channel = null;
@@ -339,7 +341,13 @@ export class HostSession extends EventEmitter {
     if (previous !== this.channel) {
       previous?.off('close', this.onChannelClose);
       this.channel.once('close', this.onChannelClose);
-      if (previous && !previous.closed) void previous.close().catch(() => {});
+      if (previous && !previous.closed) {
+        void previous.close().catch((cause) => {
+          this.log.warn('failed to close replaced SSH channel', {
+            event: 'channel.replace-close.failed', hostId: this.hostId, error: cause,
+          });
+        });
+      }
     }
   }
 
@@ -361,7 +369,13 @@ export class HostSession extends EventEmitter {
     this.controller = null;
     if (channel) {
       channel.off('close', this.onChannelClose);
-      if (!channel.closed) await channel.close().catch(() => {});
+      if (!channel.closed) {
+        await channel.close().catch((cause) => {
+          this.log.warn('failed to close SSH channel transport', {
+            event: 'channel.close.failed', hostId: this.hostId, error: cause,
+          });
+        });
+      }
     }
   }
 }
@@ -369,6 +383,7 @@ export class HostSession extends EventEmitter {
 export class SshRemoteService extends EventEmitter {
   constructor(options) {
     super();
+    this.log = options.logger ?? getLogger('ssh-remote.service');
     this.store = options.store;
     this.localVersion = options.localVersion;
     this.localGuest = options.localGuest ?? null;
@@ -392,6 +407,13 @@ export class SshRemoteService extends EventEmitter {
     // match. Falls back to the standard DSH home.
     this.localHome = options.localHome ?? (() => process.env.DSH_HOME ?? path.join(homedir(), '.dsh'));
     this.configEditor = options.configEditor ?? null;
+    this.configSchemas = options.configSchemas ?? null;
+    this.localSyncState = new Map();
+    this.syncPolicy = options.syncPolicy ?? ((hostId, profileId) => this.localSyncState.get(`${hostId}:${profileId}`) ?? null);
+    this.recordSyncState = options.recordSyncState ?? (async (hostId, profileId, update) => {
+      const key = `${hostId}:${profileId}`;
+      this.localSyncState.set(key, { ...(this.localSyncState.get(key) ?? {}), ...update });
+    });
     this.listConfiguredSshHosts = options.listConfiguredSshHosts ?? (async (input) => {
       const module = await import('./ssh/hosts.js');
       return module.listConfiguredSshHosts(input);
@@ -431,6 +453,12 @@ export class SshRemoteService extends EventEmitter {
     this.autoConnectStarted = false;
     this.autoConnectAttempts = new Set();
     this.closed = false;
+    this.log.info('SSH Remote service created', {
+      event: 'service.created',
+      autoConnectOnStart: options.autoConnectOnStart !== false,
+      hasLocalGuest: this.localGuest !== null,
+      hasConfigEditor: this.configEditor !== null,
+    });
     if (options.autoConnectOnStart !== false) this.autoConnectTimer = this.scheduleAutoConnectAll();
   }
 
@@ -438,7 +466,9 @@ export class SshRemoteService extends EventEmitter {
   scheduleAutoConnectAll() {
     const timer = setTimeout(() => {
       this.autoConnectTimer = null;
-      void this.autoConnectAll().catch(() => {});
+      void this.autoConnectAll().catch((cause) => {
+        this.log.error('auto-connect scheduling failed', { event: 'auto-connect.schedule.failed', error: cause });
+      });
     }, 0);
     timer.unref?.();
     return timer;
@@ -446,7 +476,20 @@ export class SshRemoteService extends EventEmitter {
 
   /** Runs one server-owned operation; the guard refuses a second one per host. */
   async runOperation(hostId, kind, task) {
-    return this.operations.run(hostId, kind, task);
+    const startedAt = Date.now();
+    this.log.info('remote operation started', { event: 'operation.started', hostId, operation: kind });
+    try {
+      const result = await this.operations.run(hostId, kind, task);
+      this.log.info('remote operation completed', {
+        event: 'operation.completed', hostId, operation: kind, durationMs: Date.now() - startedAt,
+      });
+      return result;
+    } catch (cause) {
+      this.log.error('remote operation failed', {
+        event: 'operation.failed', hostId, operation: kind, durationMs: Date.now() - startedAt, error: cause,
+      });
+      throw cause;
+    }
   }
 
   /**
@@ -484,13 +527,19 @@ export class SshRemoteService extends EventEmitter {
   session(hostId) {
     if (!this.sessions.has(hostId)) {
       const record = this.store.require(hostId);
-      const session = new HostSession({ hostId, alias: record.hostAlias });
+      const session = new HostSession({ hostId, alias: record.hostAlias, logger: this.log });
       // A dropped SSH channel must heal itself: the alternative is a panel that
       // silently stays disconnected and tabs whose forwarded port is gone.
       session.on('channelClose', (_connected, reason) => {
         const detail = reason?.error?.message ? ` ${reason.error.message}` : '';
         const uptime = Number.isFinite(reason?.uptimeMs) ? ` after ${Math.round(reason.uptimeMs / 1000)}s` : '';
         this.debugLog(`channel closed (${reason?.source ?? 'unknown'}) for ${hostId}${uptime}${detail}`);
+        this.log.warn('SSH channel closed', {
+          event: 'channel.closed', hostId,
+          source: reason?.source ?? null,
+          uptimeMs: Number.isFinite(reason?.uptimeMs) ? reason.uptimeMs : null,
+          ...(reason?.error !== undefined ? { error: reason.error } : {}),
+        });
         this.handleChannelLoss(hostId);
       });
       this.sessions.set(hostId, session);
@@ -509,7 +558,16 @@ export class SshRemoteService extends EventEmitter {
     runtime.reconnectAttempts = 0;
     // A connection whose switch is on is a desired state, not a one-off action:
     // it is redialled even when no forward was holding the channel open.
-    if (!runtime.savedForwards.length && !this.wantsAutoConnect(this.store.get(hostId))) return;
+    const autoConnect = this.wantsAutoConnect(this.store.get(hostId));
+    if (!runtime.savedForwards.length && !autoConnect) {
+      this.log.debug('channel loss has no reconnect policy', {
+        event: 'channel.no-reconnect', hostId, autoConnect, savedForwards: 0,
+      });
+      return;
+    }
+    this.log.info('SSH channel lost; scheduling reconnect', {
+      event: 'channel.reconnecting', hostId, autoConnect, savedForwards: runtime.savedForwards.length,
+    });
     this.transition(runtime, 'reconnecting');
     this.scheduleGuestReconnect(hostId);
   }
@@ -520,22 +578,29 @@ export class SshRemoteService extends EventEmitter {
     const attempt = runtime.reconnectAttempts + 1;
     runtime.reconnectAttempts = attempt;
     const delay = this.reconnectDelay(attempt);
+    this.log.info('SSH reconnect scheduled', { event: 'reconnect.scheduled', hostId, attempt, delayMs: delay });
     runtime.reconnectTimer = setTimeout(async () => {
       runtime.reconnectTimer = null;
       if (this.closed) return;
       try {
         await this.connect(hostId, { background: true });
+        this.log.info('SSH reconnect succeeded', { event: 'reconnect.succeeded', hostId, attempt });
         const saved = runtime.savedForwards ?? [];
         runtime.savedForwards = null;
         runtime.reconnectAttempts = 0;
         for (const forward of saved) {
           await addPortForward(this, hostId, {
             name: `restore-${forward.remotePort}`, remotePort: forward.remotePort, localPort: forward.localPort,
-          }).catch(() => {});
+          }).catch((cause) => {
+            this.log.warn('failed to restore SSH port forward after reconnect', {
+              event: 'reconnect.forward-restore.failed', hostId, remotePort: forward.remotePort, localPort: forward.localPort, error: cause,
+            });
+          });
         }
         this.publish(hostId);
       } catch (cause) {
         if (this.closed) return;
+        this.log.warn('SSH reconnect attempt failed', { event: 'reconnect.failed', hostId, attempt, error: cause });
         // A switched-on connection keeps trying for longer than a forward
         // restore: it is the state the user asked for, not a convenience.
         const attempts = this.wantsAutoConnect(this.store.get(hostId)) ? 20 : 6;
@@ -543,6 +608,7 @@ export class SshRemoteService extends EventEmitter {
           runtime.savedForwards = null;
           this.transition(runtime, 'failed', cause);
           this.debugLog(`reconnect gave up for ${hostId} after ${attempt} attempt(s): ${cause?.code ?? ''}`);
+          this.log.error('SSH reconnect gave up', { event: 'reconnect.gave-up', hostId, attempts: attempt, error: cause });
           return;
         }
         this.scheduleGuestReconnect(hostId);
@@ -634,7 +700,8 @@ export class SshRemoteService extends EventEmitter {
   async localDshVersion() {
     try {
       return normalizeDshVersion(await this.localVersion());
-    } catch {
+    } catch (cause) {
+      this.log.debug('local DSH version unavailable', { event: 'local-version.failed', error: cause });
       return null;
     }
   }
@@ -645,7 +712,8 @@ export class SshRemoteService extends EventEmitter {
       if (!raw) return null;
       const version = normalizeDshVersion(raw.version);
       return version ? { ...raw, version } : null;
-    } catch {
+    } catch (cause) {
+      this.log.debug('local Guest package unavailable', { event: 'local-guest.failed', error: cause });
       return null;
     }
   }
@@ -662,7 +730,14 @@ export class SshRemoteService extends EventEmitter {
     const channel = runtime.channel;
     if (!channel || channel.closed) return card;
     let interpreter = interpreterFromCard(card);
-    if (!interpreter) interpreter = await resolveGuestInterpreter(channel, { profileId: card.profileId, signal }).catch(() => null);
+    if (!interpreter) {
+      interpreter = await resolveGuestInterpreter(channel, { profileId: card.profileId, signal }).catch((cause) => {
+        this.log.warn('failed to resolve remote interpreter for alignment', {
+          event: 'guest-align.interpreter.failed', hostId: runtime.hostId, profileId: card.profileId, error: cause,
+        });
+        return null;
+      });
+    }
     if (interpreter && !interpreter.version) interpreter = { ...interpreter, version: await probeGuestDshVersion(channel, interpreter, { signal }) };
     if (!interpreter?.version) {
       report?.({ phase: 'opening' });
@@ -687,16 +762,34 @@ export class SshRemoteService extends EventEmitter {
       guestRunningOld = runningGuest !== guestTarget;
     }
     if (!cliStale && runningVersion === local && !guestStale && !guestRunningOld) {
+      this.log.debug('remote Host already aligned', {
+        event: 'guest-align.skipped', hostId: runtime.hostId, profileId: card.profileId,
+        dshVersion: local, guestVersion: guestTarget ?? undefined,
+      });
       report?.({ phase: 'opening', version: local, ...(guestTarget ? { guestVersion: guestTarget } : {}) });
       return card;
     }
     if (cliStale) {
+      this.log.info('aligning remote DSH CLI version', {
+        event: 'guest-align.dsh.started', hostId: runtime.hostId, profileId: card.profileId,
+        fromVersion: interpreter.version, toVersion: local,
+      });
       await ensureGuestDshVersion(channel, { interpreter, localVersion: local }, { signal, onProgress: report });
+      this.log.info('remote DSH CLI version aligned', {
+        event: 'guest-align.dsh.completed', hostId: runtime.hostId, profileId: card.profileId, version: local,
+      });
     }
     if (guestTarget && guestStale) {
+      this.log.info('aligning remote Guest version', {
+        event: 'guest-align.guest.started', hostId: runtime.hostId, profileId: card.profileId,
+        fromVersion: installedGuest ?? undefined, toVersion: guestTarget,
+      });
       await ensureRemoteGuestVersion(channel, {
         interpreter, profileId: card.profileId, targetVersion: guestTarget, source: guestPackage,
       }, { signal, onProgress: report });
+      this.log.info('remote Guest version aligned', {
+        event: 'guest-align.guest.completed', hostId: runtime.hostId, profileId: card.profileId, version: guestTarget,
+      });
     }
     report?.({ phase: 'restarting', fromVersion: runningVersion, toVersion: local, ...(guestTarget ? { guestVersion: guestTarget } : {}) });
     const restarted = await this.restartDiscoveredCard(runtime, card, { signal });
@@ -712,6 +805,11 @@ export class SshRemoteService extends EventEmitter {
       throw error('REMOTE_GUEST_ALIGN_FAILED', 'The restarted Host did not report the aligned Guest version.');
     }
     report?.({ phase: 'opening', version: local, ...(guestTarget ? { guestVersion: guestTarget } : {}) });
+    this.log.info('remote Host restarted for alignment', {
+      event: 'guest-align.restarted', hostId: runtime.hostId, profileId: card.profileId,
+      previousInstanceId: card.instanceId, instanceId: replacement.instanceId,
+      dshVersion: local, guestVersion: guestTarget ?? undefined,
+    });
     return replacement;
   }
 
@@ -729,7 +827,15 @@ export class SshRemoteService extends EventEmitter {
     const guestPackage = await this.localGuestTarget();
     const guestTarget = guestPackage?.version ?? null;
     report?.({ phase: 'checking', targetVersion: local, ...(guestTarget ? { targetGuestVersion: guestTarget } : {}) });
-    const { hosts } = await readRemoteHostCards(runtime.channel, { signal }).catch(() => ({ hosts: [] }));
+    this.log.debug('resolving remote Web profile Host', {
+      event: 'guest-profile.resolve.started', hostId, profileId, dshVersion: local ?? undefined, guestVersion: guestTarget ?? undefined,
+    });
+    const { hosts } = await readRemoteHostCards(runtime.channel, { signal }).catch((cause) => {
+      this.log.warn('failed to read remote Host cards', {
+        event: 'guest-profile.cards.failed', hostId, profileId, error: cause,
+      });
+      return { hosts: [] };
+    });
     const candidates = hosts.filter((card) => card.profileId === profileId && card.supervised !== true);
     if (candidates.length) {
       const alive = await filterLivePids(runtime.channel, candidates.map((card) => card.pid), { signal });
@@ -741,7 +847,12 @@ export class SshRemoteService extends EventEmitter {
       }
     }
     if (reuseOnly) return null;
-    const interpreter = await resolveGuestInterpreter(runtime.channel, { profileId, signal }).catch(() => null);
+    const interpreter = await resolveGuestInterpreter(runtime.channel, { profileId, signal }).catch((cause) => {
+      this.log.warn('failed to resolve remote interpreter', {
+        event: 'guest-profile.interpreter.failed', hostId, profileId, error: cause,
+      });
+      return null;
+    });
     if (!interpreter?.version) return null;
     let alignedInterpreter = interpreter;
     if (local) {
@@ -765,6 +876,7 @@ export class SshRemoteService extends EventEmitter {
 
   /** Opens or reuses the single healthy Host of one Web profile. */
   async webOpen(hostId, { profileId = DEFAULT_PROFILE_ID, profileName, signal, reuseOnly = false, onProgress } = {}) {
+    this.log.info('opening remote Web Host', { event: 'web.open.started', hostId, profileId });
     await this.ensureConnected(hostId);
     const id = normalizeProfileId(profileId);
     this.store.require(hostId);
@@ -779,7 +891,12 @@ export class SshRemoteService extends EventEmitter {
       throw error('HOST_NOT_CONNECTED', 'The SSH host is not connected.');
     }
     const guest = await this.guestProfileHost(hostId, id, { signal, reuseOnly, onProgress });
-    if (guest) return guest;
+    if (guest) {
+      this.log.info('remote Web Host ready', {
+        event: 'web.open.completed', hostId, profileId: id, instanceId: guest.instanceId, port: guest.port,
+      });
+      return guest;
+    }
     throw error('REMOTE_HOST_START_FAILED', 'No remote dsh was found to start this Web Host.', { profileId: id });
   }
 
@@ -903,115 +1020,184 @@ export class SshRemoteService extends EventEmitter {
         'SSH_EXEC_FAILED', 'SSH_CONNECTION_FAILED', 'SSH_CHANNEL_FAILED', 'SSH_SFTP_FAILED', 'SSH_UPLOAD_FAILED',
       ]);
       if (!transient.has(cause?.code)) throw cause;
-      await this.session(hostId).closeTransport().catch(() => {});
+      this.log.warn('transient SSH transport failure; reconnecting once', {
+        event: 'transport.retry', hostId, code: cause?.code ?? null, error: cause,
+      });
+      await this.session(hostId).closeTransport().catch((closeCause) => {
+        this.log.warn('closing failed SSH transport before retry failed', {
+          event: 'transport.retry.close.failed', hostId, error: closeCause,
+        });
+      });
       this.transition(this.runtime(hostId), 'reconnecting');
-      await this.connect(hostId, { background: true }).catch(() => {});
+      await this.connect(hostId, { background: true }).catch((connectCause) => {
+        this.log.warn('SSH reconnect before retry failed', { event: 'transport.retry.reconnect.failed', hostId, error: connectCause });
+      });
       return run();
     } finally {
     }
   }
 
   async syncDiscovered(hostId, { instanceId } = {}) {
+    this.log.info('syncing discovered remote Host', { event: 'sync.discovered.started', hostId, instanceId });
     return this.runOperation(hostId, 'sync', (signal) =>
       this.withTransportRetry(hostId, () => this.syncDiscoveredOnce(hostId, { instanceId, signal })));
   }
 
+  /** Entry-id -> plugin package name from the live Loader configuration editor. */
+  localPluginOwners() {
+    const owners = {};
+    try {
+      const editor = typeof this.configEditor === 'function' ? this.configEditor() : this.configEditor;
+      if (typeof editor?.entries === 'function') {
+        for (const entry of editor.entries()) {
+          if (typeof entry?.options?.id === 'string' && typeof entry?.options?.name === 'string') {
+            owners[entry.options.id] = entry.options.name;
+          }
+        }
+      }
+    } catch (cause) {
+      this.log.debug('manual sync could not read plugin owners', { event: 'sync.discovered.owners.failed', error: cause });
+    }
+    return owners;
+  }
+
+  async localConfigSchemas() {
+    if (typeof this.configSchemas === 'function') return await this.configSchemas();
+    if (this.configSchemas && typeof this.configSchemas === 'object') return this.configSchemas;
+    const editor = typeof this.configEditor === 'function' ? this.configEditor() : this.configEditor;
+    const settings = typeof this.settings === 'function' ? this.settings() : this.settings;
+    return collectConfigSchemas({ configEditor: editor, settings });
+  }
+
+  /**
+   * Manual "sync and update" uses the same model as automatic sync: Desktop
+   * phase -> schema-aware patch projection -> transactional remote apply.
+   */
   async syncDiscoveredOnce(hostId, { instanceId, signal } = {}) {
     await this.ensureConnected(hostId);
     this.store.require(hostId);
     const { runtime, card } = await this.requireDiscoveredCard(hostId, instanceId, signal);
-    const remoteDependencies = await readRemoteProfileDependencies(runtime.channel, card.profileId, { signal });
-    // The Desktop profile's whole dependency list is the baseline: bundles alone
-    // miss ordinary plugins (image-gen, recall, model packs), which is why their
-    // config entries could never resolve on the Host.
     const home = this.localHome() ?? process.env.DSH_HOME ?? path.join(homedir(), '.dsh');
-    const desktopDeps = await readLocalProfileDependencies(home, 'desktop').catch(() => null);
-    const localBundles = desktopDeps
-      ? Object.entries(desktopDeps).map(([name, spec]) => ({
-        name,
-        version: String(spec).replace(/^[\^~]/u, ''),
-        official: name.startsWith('@deepseek-ai/'),
-        enabled: true,
-      }))
-      : await this.localBundles().catch(() => []);
-    const plan = planDiscoveredSync({ localBundles, remoteDependencies });
-    const items = [];
-    for (const entry of plan.install) {
-      const result = await installRemotePluginOverSsh(runtime.channel, {
-        argv: card.argv, profileId: card.profileId, spec: entry.spec,
-      }, { signal }).catch((cause) => ({ ok: false, code: null, detail: safeMessage(cause) }));
-      items.push({ name: entry.name, spec: entry.spec, reason: entry.reason, ok: result.ok, detail: result.detail || '' });
+    const owners = this.localPluginOwners();
+    const [desktop, schemas] = await Promise.all([
+      readDesktopState({ home, credentials: this.credentials ?? null, extraOwners: owners }),
+      this.localConfigSchemas(),
+    ]);
+    const interpreter = restartArgvFromCard(card);
+    if (!interpreter?.node || !interpreter?.dsh) {
+      throw error('REMOTE_HOST_START_FAILED', 'The Host card does not carry a usable interpreter.');
     }
-    // Configuration: append what the same-name local profile declares and the
-    // remote lacks. Existing remote entries are never rewritten.
-    let config = { appended: [], backup: null, error: null };
-    try {
-      // The Desktop is the maintained source: every Host is aligned to its
-      // patch, not to this machine's same-name profile (which lags behind).
-      const localText = await readLocalProfilePatch(home, 'desktop').catch(() => '');
-      const remoteText = await readRemoteProfilePatch(runtime.channel, card.profileId, { signal });
-      // Entries this Host already refused are not re-offered; otherwise every
-      // list would report the same unfixable difference forever.
-      const ignore = this.syncExclusionsFor(hostId, card.profileId, remoteDependencies);
-      const plan = planPatchSync({ localText, remoteText, ignore });
-      config = { appended: [], skipped: plan.skipped, ignored: plan.ignored, dropped: [], backup: null, error: null };
-      if (plan.append.length) {
-        const applied = await appendRemotePatch(runtime.channel, {
-          argv: card.argv, profileId: card.profileId, remoteText, entries: plan.append, signal,
-        });
-        config = { ...config, ...applied, skipped: plan.skipped, ignored: plan.ignored };
-        // Installing a plugin rewrites the remote dependency map; the exclusions
-        // must be recorded against the map the next list will read, or they
-        // would be discarded as stale and the refused entries retried once more.
-        const after = items.some((item) => item.ok)
-          ? await readRemoteProfileDependencies(runtime.channel, card.profileId, { signal }).catch(() => remoteDependencies)
-          : remoteDependencies;
-        this.rememberSyncExclusions(hostId, card.profileId, after, {
-          dropped: applied.dropped ?? [], appended: applied.appended ?? [],
-        });
-      }
-    } catch (cause) {
-      config = { appended: [], backup: null, error: safeMessage(cause) };
-    }
-    // Plugin preferences (entry visibility, feature switches) live next to the
-    // profile, not in the patch; copy the Desktop's files over. A file that
-    // already matches is not rewritten, so an aligned Host stays untouched.
-    let preferences = { synced: [], unchanged: [], failed: [] };
-    try {
-      const planned = await planPreferenceSync({ home, profileId: 'desktop', targetProfileId: card.profileId });
-      preferences = await applyPreferenceSync(runtime.channel, { files: planned.files, signal });
-    } catch (cause) {
-      preferences = { synced: [], unchanged: [], failed: [], error: safeMessage(cause) };
-    }
-    const changed = items.some((item) => item.ok) || config.appended.length > 0 || preferences.synced.length > 0;
+    const targetState = await readRemoteTargetState(runtime.channel, { profileId: card.profileId, interpreter, signal });
+    const existing = (await Promise.resolve(this.syncPolicy(hostId, card.profileId))) ?? {};
+    const whitelist = Array.isArray(existing.whitelist) ? existing.whitelist : defaultWhitelist();
+    const autoIncompatible = existing.autoIncompatible ?? {};
+    const rejectedConfig = (existing.rejectedConfig ?? [])
+      .map((item) => typeof item === 'string' ? item : item?.id).filter((id) => typeof id === 'string');
+    const known = [...new Set([...Object.keys(desktop.dependencies ?? {}), ...(targetState.knownPlugins ?? [])])];
+    const credentialOwners = collectCredentialOwners({
+      whitelist, owners, knownPlugins: known, patchText: desktop.patchText,
+      knownRefs: Object.keys(desktop.credentials ?? {}),
+    });
+    const projection = buildTargetProjection({
+      desktop, target: targetState, whitelist, owners,
+      autoIncompatible, rejectedConfig, configSchemas: schemas,
+      managedCredentials: existing.managedCredentials ?? [], credentialOwners,
+      credentialFingerprints: existing.credentialFingerprints ?? {},
+      desktopCredentialFingerprints: null,
+    });
     let restarted = null;
     let restartFailed = false;
     let restartError = null;
-    if (changed) {
-      restarted = await this.restartDiscoveredCard(runtime, card, { signal }).catch((cause) => {
-        // The Host was stopped before the replacement failed to start: report
-        // that instead of letting the UI claim the Host came back.
-        restartFailed = true;
-        restartError = publicError(cause);
-        return null;
+    const applied = await applyRemoteProjection(runtime.channel, {
+      profileId: card.profileId, interpreter, targetState, plan: projection, signal,
+      restartHost: async () => {
+        try {
+          restarted = await this.restartDiscoveredCard(runtime, card, { signal });
+          return restarted;
+        } catch (cause) {
+          restartFailed = true;
+          restartError = publicError(cause);
+          throw cause;
+        }
+      },
+    });
+    const ok = applied.ok === true;
+    const failureMessage = ok ? '' : safeMessage(applied.error ?? '');
+    const dropped = Array.isArray(applied.droppedConfig) ? applied.droppedConfig : [];
+    const items = projection.plugins.install.map((entry) => ({
+      name: entry.name, spec: entry.spec, reason: entry.reason, ok, detail: failureMessage,
+    }));
+    const config = {
+      appended: ok && projection.patch.changed
+        ? projection.patch.changedIds.filter((id) => !dropped.includes(id) && !projection.patch.removed.includes(id))
+        : [],
+      backup: applied.backup ?? null,
+      error: ok ? null : (failureMessage || 'remote sync failed'),
+      skipped: projection.patch.exclusions,
+      ignored: dropped,
+      dropped,
+    };
+    const preferences = { synced: [], unchanged: [], failed: [] };
+    const changed = ok && applied.profileChanged === true;
+    if (ok) {
+      try {
+        const record = this.store.get(hostId);
+        if (record) this.store.markSynced(hostId);
+        const rejectedMap = new Map((existing.rejectedConfig ?? []).map((item) => [item.id, item]));
+        for (const id of applied.rejectedConfig ?? []) {
+          const entry = parsePatchEntries(desktop.patchText).find((row) => row.id === id);
+          rejectedMap.set(id, { id, hash: entry ? digest(entry.block) : '', reason: 'rejected-by-host' });
+        }
+        for (const [id, item] of rejectedMap) {
+          const entry = parsePatchEntries(desktop.patchText).find((row) => row.id === id);
+          if (!entry || digest(entry.block) !== item.hash) rejectedMap.delete(id);
+        }
+        const nextManaged = projection.credentials.nextManaged ?? existing.managedCredentials ?? [];
+        const nextFingerprints = { ...(existing.credentialFingerprints ?? {}) };
+        if (!applied.credentialError) {
+          for (const ref of nextManaged) {
+            if (desktop.credentials?.[ref] !== undefined) nextFingerprints[ref] = digest(`${ref}\u0000${desktop.credentials[ref]}`);
+          }
+        }
+        await Promise.resolve(this.recordSyncState(hostId, card.profileId, {
+          rejectedConfig: [...rejectedMap.values()],
+          managedCredentials: nextManaged,
+          credentialFingerprints: nextFingerprints,
+          autoIncompatible: existing.autoIncompatible ?? {},
+        })).catch((cause) => {
+          this.log.warn('failed to persist manual sync policy state', {
+            event: 'sync.discovered.state.failed', hostId, profileId: card.profileId, error: cause,
+          });
+        });
+      } catch (cause) {
+        this.log.warn('failed to record remote sync timestamp', {
+          event: 'sync.discovered.timestamp.failed', hostId, profileId: card.profileId, error: cause,
+        });
+      }
+    }
+    this.log.info('remote discovered Host sync finished', {
+      event: 'sync.discovered.finished', hostId, profileId: card.profileId, ok,
+      pluginsInstalled: ok ? items.length : 0,
+      pluginsFailed: ok ? 0 : items.length,
+      configChanged: projection.patch.changed, preferencesSynced: 0,
+      restarted: restarted ? true : false, changed,
+    });
+    if (!ok) {
+      this.log.warn('manual remote sync returned an error', {
+        event: 'sync.discovered.failed', hostId, profileId: card.profileId,
+        error: applied.error, credentialError: applied.credentialError ?? null,
       });
     }
-    // "Synchronized" means nothing is left that a further sync could apply.
-    try {
-      const record = this.store.get(hostId);
-      if (record && items.every((item) => item.ok !== false) && config.error == null) {
-        this.store.markSynced(hostId);
-      }
-    } catch { /* the timestamp is diagnostics, never a reason to fail a sync */ }
     return {
-      ok: true,
+      ok,
       profileId: card.profileId,
       items,
-      skipped: plan.skipped,
+      skipped: projection.patch.exclusions,
       config,
       preferences,
       restarted: restarted ? { instanceId: restarted.instanceId, pid: restarted.pid, port: restarted.port } : null,
       ...restartFailed ? { restartFailed: true, restartError } : {},
+      ...ok ? {} : { error: failureMessage || 'remote sync failed' },
       changed,
     };
   }
@@ -1022,6 +1208,7 @@ export class SshRemoteService extends EventEmitter {
    * shape. Repeated attaches reuse an existing forward for the same port.
    */
   async attachDiscovered(hostId, { instanceId, signal, onProgress } = {}) {
+    this.log.info('attaching discovered remote Host', { event: 'discovered.attach.started', hostId, instanceId });
     const report = typeof onProgress === 'function' ? onProgress : null;
     this.store.require(hostId);
     const runtime = this.runtime(hostId);
@@ -1055,16 +1242,22 @@ export class SshRemoteService extends EventEmitter {
     const known = (this.runtime(hostId).knownForwards ?? []).filter((item) => item.remotePort !== forward.remotePort);
     known.push({ remotePort: forward.remotePort, localPort: forward.localPort });
     this.runtime(hostId).knownForwards = known;
-    return {
+    const attached = {
       ok: true,
       instanceId: card.instanceId,
       profileId: card.profileId,
       url: forwardedUrl(card.url, forward.localPort),
       forwardId: forward.id,
     };
+    this.log.info('discovered remote Host attached', {
+      event: 'discovered.attach.completed', hostId, instanceId: card.instanceId, profileId: card.profileId,
+      localPort: forward.localPort, remotePort: card.port,
+    });
+    return attached;
   }
 
   async webAttach(hostId, { instanceId } = {}) {
+    this.log.info('attaching stored remote Web Host', { event: 'web.attach.started', hostId, instanceId });
     await this.ensureConnected(hostId);
     this.store.require(hostId);
     if (typeof instanceId !== 'string' || instanceId.length === 0) {
@@ -1072,11 +1265,22 @@ export class SshRemoteService extends EventEmitter {
     }
     const source = this.runtime(hostId);
     if (!source.channel || source.channel.closed) throw error('HOST_NOT_CONNECTED', 'The SSH host is not connected.');
-    const { hosts } = await readRemoteHostCards(source.channel, {}).catch(() => ({ hosts: [] }));
+    const { hosts } = await readRemoteHostCards(source.channel, {}).catch((cause) => {
+      this.log.warn('failed to read remote Host cards while attaching', {
+        event: 'web.attach.cards.failed', hostId, error: cause,
+      });
+      return { hosts: [] };
+    });
     const card = hosts.find((item) => item.instanceId === instanceId && item.supervised !== true);
     if (card) {
       const alive = await filterLivePids(source.channel, [card.pid], {});
-      if (alive.has(card.pid)) return this.adoptGuestHost(hostId, card, {});
+      if (alive.has(card.pid)) {
+        const attached = await this.adoptGuestHost(hostId, card, {});
+        this.log.info('stored remote Web Host attached', {
+          event: 'web.attach.completed', hostId, instanceId: card.instanceId, profileId: card.profileId, port: card.port,
+        });
+        return attached;
+      }
     }
     throw error('REMOTE_INSTANCE_UNAVAILABLE', 'The requested Web Host is not running.', { instanceId });
   }
@@ -1105,13 +1309,20 @@ export class SshRemoteService extends EventEmitter {
   /** Stops one profile Host; other profile Hosts of the same SSH connection stay up. */
   /** Stops a guest-started Host by signalling the process behind its card. */
   async stopGuestHost(hostId, instanceId) {
+    this.log.info('stopping remote Host', { event: 'host.stop.started', hostId, instanceId });
     const source = this.runtime(hostId);
     if (source.channel && !source.channel.closed) {
-      const { hosts } = await readRemoteHostCards(source.channel, {}).catch(() => ({ hosts: [] }));
+      const { hosts } = await readRemoteHostCards(source.channel, {}).catch((cause) => {
+        this.log.warn('failed to read remote Host cards while stopping a Host', {
+          event: 'host.stop.cards.failed', hostId, instanceId, error: cause,
+        });
+        return { hosts: [] };
+      });
       const card = hosts.find((item) => item.instanceId === instanceId && item.supervised !== true);
       if (card) {
         const stopped = await terminateRemoteProcess(source.channel, card.pid, {});
         if (!stopped) throw error('REMOTE_OPERATION_FAILED', 'The Host did not stop.');
+        this.log.info('remote Host stopped', { event: 'host.stop.completed', hostId, instanceId: card.instanceId, profileId: card.profileId });
         return { ok: true, instanceId: card.instanceId, profileId: card.profileId, stopped: true };
       }
     }
@@ -1173,6 +1384,9 @@ export class SshRemoteService extends EventEmitter {
     const record = this.store.require(session.hostId);
     const preferredVersion = await this.localVersion().catch((cause) => {
       this.debugLog(`transport: localVersion failed ${cause?.code ?? ''}`);
+      this.log.warn('failed to read local DSH version for transport', {
+        event: 'transport.local-version.failed', hostId: session.hostId, error: cause,
+      });
       return null;
     });
     this.debugLog(`transport: localVersion=${String(preferredVersion).slice(0, 24)}`);
@@ -1193,6 +1407,10 @@ export class SshRemoteService extends EventEmitter {
       return done;
     } catch (cause) {
       this.debugLog(`transport: failed ${cause?.code ?? ''} ${String(cause?.message ?? cause).slice(0, 120)}`);
+      this.log.error('SSH transport establishment failed', {
+        event: 'transport.failed', hostId: session.hostId, phase: session.phase,
+        interactive, background: options.background === true, error: cause,
+      });
       throw cause;
     } finally {
       if (session.operation === promise) session.operation = null;
@@ -1212,7 +1430,11 @@ export class SshRemoteService extends EventEmitter {
     });
     signal.throwIfAborted();
     if (session.closed) {
-      await opened.channel.close().catch(() => {});
+      await opened.channel.close().catch((cause) => {
+        this.log.warn('failed to close SSH channel opened for a closed session', {
+          event: 'transport.channel-close.failed', hostId: session.hostId, error: cause,
+        });
+      });
       throw operationCancelled(signal);
     }
     session.attachTransport(opened);
@@ -1254,13 +1476,10 @@ export class SshRemoteService extends EventEmitter {
     };
   }
 
-  /** Startup diagnostics land next to the route errors; failures are otherwise silent. */
-  debugLog(message) {
-    try {
-      const file = path.join(homedir(), '.dsh', 'ssh-remote', 'logs', 'auto-connect.log');
-      mkdirSync(path.dirname(file), { recursive: true });
-      appendFileSync(file, new Date().toISOString() + ' ' + message + '\n');
-    } catch { /* diagnostics never break the service */ }
+  /** Detailed transport diagnostics: structured debug record plus legacy plain trace. */
+  debugLog(message, fields = {}) {
+    this.log.debug(message, { event: 'transport.trace', ...fields });
+    this.log.trace?.(message);
   }
 
   publish(hostId) {
@@ -1308,6 +1527,9 @@ export class SshRemoteService extends EventEmitter {
     const record = await this.store.upsert(input);
     const runtime = this.runtime(record.id);
     runtime.preview = null;
+    this.log.info('SSH connection record saved', {
+      event: 'connection.saved', hostId: record.id, created: !existing, autoConnect: record.autoConnect === true,
+    });
     this.publish(record.id);
     if (record.autoConnect === true && !existing?.autoConnect) {
       this.autoConnectAttempts.delete(record.id);
@@ -1345,6 +1567,7 @@ export class SshRemoteService extends EventEmitter {
       if (runtime.operation || runtime.host) return;
       this.connect(hostId, { background: true }).catch((cause) => {
         this.debugLog(`auto-connect failed for ${hostId}: ${cause?.code ?? ''} ${String(cause?.message ?? cause).slice(0, 200)}`);
+        this.log.error('auto-connect failed', { event: 'auto-connect.failed', hostId, error: cause });
       });
     }, 0);
     timer.unref?.();
@@ -1368,6 +1591,7 @@ export class SshRemoteService extends EventEmitter {
     this.sessions.delete(hostId);
     this.autoConnectAttempts.delete(hostId);
     this.emit('removed', { hostId, removed });
+    this.log.info('SSH connection record removed', { event: 'connection.removed', hostId });
     return { ok: true, removed };
   }
 
@@ -1389,6 +1613,7 @@ export class SshRemoteService extends EventEmitter {
       onController: (controller) => { runtime.abort = controller; },
     }).catch((cause) => {
       if (cause?.code === 'OPERATION_TIMEOUT' && runtime.phase !== 'failed') this.transition(runtime, 'failed', cause);
+      this.log.error('SSH connect failed', { event: 'connect.failed', hostId, background, error: cause });
       throw cause;
     });
     runtime.operation = promise;
@@ -1424,9 +1649,19 @@ export class SshRemoteService extends EventEmitter {
     if (!runtime.channel || runtime.channel.closed) {
       throw error('HOST_NOT_CONNECTED', 'The SSH host is not connected.');
     }
-    const { hosts } = await readRemoteHostCards(runtime.channel, { signal }).catch(() => ({ hosts: [] }));
+    const { hosts } = await readRemoteHostCards(runtime.channel, { signal }).catch((cause) => {
+      this.log.warn('failed to list remote Host cards during cleanup', {
+        event: 'cleanup.cards.failed', hostId, error: cause,
+      });
+      return { hosts: [] };
+    });
     const alive = await filterLivePids(runtime.channel, hosts.filter((card) => card.supervised === true).map((card) => card.pid), { signal })
-      .catch(() => new Set());
+      .catch((cause) => {
+        this.log.warn('failed to verify remote Host processes during cleanup', {
+          event: 'cleanup.pids.failed', hostId, error: cause,
+        });
+        return new Set();
+      });
     if (alive.size > 0) {
       throw error('REMOTE_RUNTIME_IN_USE', 'A controller-managed Host is still running; stop it before cleaning up.');
     }
@@ -1434,7 +1669,10 @@ export class SshRemoteService extends EventEmitter {
       command: 'sh',
       args: ['-c', 'du -sk "$HOME/.dsh/ssh-remote" 2>/dev/null | cut -f1'],
       signal,
-    }).catch(() => ({ stdout: '' }));
+    }).catch((cause) => {
+      this.log.debug('remote runtime size probe failed', { event: 'cleanup.size.failed', hostId, error: cause });
+      return { stdout: '' };
+    });
     const kilobytes = Number(String(sizeRun.stdout).trim()) || 0;
     const removed = await runtime.channel.exec({
       command: 'sh',
@@ -1451,7 +1689,9 @@ export class SshRemoteService extends EventEmitter {
   }
 
   async performGuestConnect(runtime, { signal, background = false } = {}) {
+    const startedAt = Date.now();
     this.debugLog(`guest-connect: start ${runtime.hostId}`);
+    this.log.info('SSH connect started', { event: 'connect.started', hostId: runtime.hostId, background });
     // Guest transport only opens the SSH channel; "installing" belonged to the
     // removed bundled-runtime era and misdescribed this step to the user.
     this.transition(runtime, 'connecting');
@@ -1460,9 +1700,15 @@ export class SshRemoteService extends EventEmitter {
       this.debugLog(`guest-connect: transport ready ${runtime.hostId}`);
       signal?.throwIfAborted?.();
       this.transition(runtime, 'connected');
+      this.log.info('SSH connect completed', {
+        event: 'connect.completed', hostId: runtime.hostId, background, durationMs: Date.now() - startedAt,
+      });
       return { ok: true, host: this.publicConnection(runtime.hostId), browserUrl: null };
     } catch (cause) {
       this.transition(runtime, 'failed', cause);
+      this.log.error('SSH connect failed', {
+        event: 'connect.failed', hostId: runtime.hostId, background, durationMs: Date.now() - startedAt, error: cause,
+      });
       throw cause;
     }
   }
@@ -1483,17 +1729,30 @@ export class SshRemoteService extends EventEmitter {
           command: 'sh',
           args: ['-c', `cat "$HOME/.dsh/profiles/${id}/package.json" 2>/dev/null || true`],
           maxStdoutBytes: 256 * 1024,
-        }).catch(() => ({ stdout: '' }));
+        }).catch((cause) => {
+          this.log.debug('failed to read remote profile manifest', {
+            event: 'profiles.manifest.failed', hostId: session.hostId, profileId: id, error: cause,
+          });
+          return { stdout: '' };
+        });
         let bundles = [];
         try {
           const value = JSON.parse(String(manifest.stdout));
           bundles = Array.isArray(value?.dsh?.profile?.bundles) ? value.dsh.profile.bundles : [];
-        } catch { continue; }
+        } catch (cause) {
+          this.log.debug('remote profile manifest is not valid JSON', {
+            event: 'profiles.manifest.invalid', hostId: session.hostId, profileId: id, error: cause,
+          });
+          continue;
+        }
         if (!bundles.includes('@deepseek-ai/dsh-web-app')) continue;
         profiles.push({ id, name: id, web: true });
       }
       session.profiles = profiles.length ? profiles : null;
-    } catch {
+    } catch (cause) {
+      this.log.warn('failed to refresh remote Web profiles', {
+        event: 'profiles.refresh.failed', hostId: session.hostId, error: cause,
+      });
       session.profiles = session.profiles ?? null;
     }
     return session.profiles ?? null;
@@ -1508,67 +1767,60 @@ export class SshRemoteService extends EventEmitter {
     if (!runtime.channel || runtime.channel.closed) return null;
     try {
       const home = this.localHome() ?? process.env.DSH_HOME ?? path.join(homedir(), '.dsh');
-      const desktopDeps = await readLocalProfileDependencies(home, 'desktop').catch(() => null);
-      const localBundles = desktopDeps
-        ? Object.entries(desktopDeps).map(([name, spec]) => ({
-          name, version: String(spec).replace(/^[\^~]/u, ''), official: name.startsWith('@deepseek-ai/'), enabled: true,
-        }))
-        : await this.localBundles().catch(() => []);
-      const remoteDependencies = await readRemoteProfileDependencies(runtime.channel, profileId, { signal });
-      const plugins = planDiscoveredSync({ localBundles, remoteDependencies }).install.length;
-      let config = 0;
-      let unsupported = 0;
-      try {
-        const localText = await readLocalProfilePatch(home, 'desktop');
-        const remoteText = await readRemoteProfilePatch(runtime.channel, profileId, { signal });
-        const ignored = this.syncExclusionsFor(hostId, profileId, remoteDependencies);
-        const plan = planPatchSync({ localText, remoteText, ignore: ignored });
-        config = plan.append.length;
-        unsupported = plan.ignored.length;
-      } catch { config = 0; }
+      const owners = this.localPluginOwners();
+      const schemas = await this.localConfigSchemas();
+      const [desktop, remoteDependencies, remotePatch] = await Promise.all([
+        readDesktopState({ home, credentials: null, extraOwners: owners }),
+        readRemoteProfileDependencies(runtime.channel, profileId, { signal }),
+        readRemoteProfilePatch(runtime.channel, profileId, { signal }),
+      ]);
+      const existing = (await Promise.resolve(this.syncPolicy(hostId, profileId))) ?? {};
+      const whitelist = Array.isArray(existing.whitelist) ? existing.whitelist : defaultWhitelist();
+      const autoIncompatible = existing.autoIncompatible ?? {};
+      const rejectedConfig = (existing.rejectedConfig ?? []).filter((item) => {
+        if (typeof item === 'string') return true;
+        const entry = parsePatchEntries(desktop.patchText ?? '').find((row) => row.id === item.id);
+        return entry && digest(entry.block) === item.hash;
+      }).map((item) => typeof item === 'string' ? item : item?.id).filter((id) => typeof id === 'string');
+      const targetState = {
+        dependencies: remoteDependencies, bundles: [], patchText: remotePatch,
+        credentials: {}, knownPlugins: Object.keys(remoteDependencies),
+      };
+      const projection = buildTargetProjection({
+        desktop: { ...desktop, credentials: {} },
+        target: targetState, whitelist, owners, autoIncompatible, rejectedConfig,
+        configSchemas: schemas,
+      });
+      const plugins = projection.plugins.install.length;
+      const config = projection.patch.changed ? projection.patch.changedIds.length : 0;
+      const unsupported = projection.exclusions.filter((item) => item.scope === 'config'
+        && ['unsupported-config-schema', 'unsupported-config-field', 'rejected-by-host'].includes(item.reason)).length;
       return { plugins, config, unsupported, aligned: plugins === 0 && config === 0 };
-    } catch {
+    } catch (cause) {
+      this.log.debug('failed to compute remote sync counts', {
+        event: 'sync-count.failed', hostId, profileId, error: cause,
+      });
       return null;
     }
-  }
-
-  /**
-   * The patch entries this profile's Host already refused, unless the remote
-   * dependency set changed since they were learned: a newly installed plugin can
-   * give a previously unknown entry row to land on, so it gets retried once.
-   */
-  /**
-   * Remembers what this sync learned: `dropped` entries stay refused, `appended`
-   * ones are now in the remote file and leave the set. The dependency set the
-   * decision was made under is stored with it (see {@link syncExclusionsFor}).
-   */
-  rememberSyncExclusions(hostId, profileId, remoteDependencies, { dropped = [], appended = [] } = {}) {
-    if (!dropped.length && !appended.length) return;
-    try {
-      const previous = this.store.syncExclusions(hostId, profileId).ids;
-      const next = new Set(previous);
-      for (const id of appended) next.delete(id);
-      for (const id of dropped) next.add(id);
-      this.store.setSyncExclusions(hostId, profileId, { ids: [...next], depsHash: dependencyHash(remoteDependencies) });
-    } catch { /* an exclusion is an optimisation; never fail a sync over it */ }
-  }
-
-  syncExclusionsFor(hostId, profileId, remoteDependencies) {
-    let record;
-    try { record = this.store.get(hostId); } catch { return new Set(); }
-    const stored = record?.syncExclusions?.[profileId];
-    if (!stored || !stored.ids?.length) return new Set();
-    if (stored.depsHash !== dependencyHash(remoteDependencies)) return new Set();
-    return new Set(stored.ids);
   }
 
   /** One running row per profile, built from the Host cards. */
   async guestProfileHosts(hostId, { signal } = {}) {
     const runtime = this.runtime(hostId);
     if (!runtime.channel || runtime.channel.closed) return [];
-    const { hosts } = await readRemoteHostCards(runtime.channel, { signal }).catch(() => ({ hosts: [] }));
+    const { hosts } = await readRemoteHostCards(runtime.channel, { signal }).catch((cause) => {
+      this.log.warn('failed to read remote Host cards for profile listing', {
+        event: 'guest-profile.hosts.failed', hostId, error: cause,
+      });
+      return { hosts: [] };
+    });
     if (!hosts.length) return [];
-    const alive = await filterLivePids(runtime.channel, hosts.map((card) => card.pid), { signal }).catch(() => new Set());
+    const alive = await filterLivePids(runtime.channel, hosts.map((card) => card.pid), { signal }).catch((cause) => {
+      this.log.warn('failed to verify remote Host processes', {
+        event: 'guest-profile.pids.failed', hostId, error: cause,
+      });
+      return new Set();
+    });
     const byProfile = new Map();
     for (const card of hosts) {
       if (!alive.has(card.pid)) continue;
@@ -1593,6 +1845,7 @@ export class SshRemoteService extends EventEmitter {
   async disconnect(hostId) {
     const runtime = this.runtime(hostId);
     this.store.require(hostId);
+    this.log.info('disconnecting SSH host', { event: 'disconnect.started', hostId, phase: runtime.phase });
     runtime.intentionalClose = true;
     this.clearReconnect(runtime);
     this.interactions.cancelHost(hostId);
@@ -1608,6 +1861,7 @@ export class SshRemoteService extends EventEmitter {
     runtime.preview = null;
     runtime.intentionalClose = false;
     this.transition(runtime, 'idle');
+    this.log.info('SSH host disconnected', { event: 'disconnect.completed', hostId });
     return { ok: true, host: this.publicConnection(hostId) };
   }
 
@@ -1631,10 +1885,15 @@ export class SshRemoteService extends EventEmitter {
     const targetId = instanceId ?? runtime.host?.instanceId ?? record.lastInstanceId;
     if (!targetId) throw error('REMOTE_INSTANCE_UNAVAILABLE', 'No remote instance is recorded for this host.');
     const result = await this.stopGuestHost(hostId, targetId);
-    await this.store.clearInstance(hostId).catch(() => {});
+    await this.store.clearInstance(hostId).catch((cause) => {
+      this.log.warn('failed to clear stored remote instance after stop', {
+        event: 'host.stop.clear-instance.failed', hostId, instanceId: targetId, error: cause,
+      });
+    });
     runtime.host = null;
     runtime.phase = 'idle';
     this.publish(hostId);
+    this.log.info('remote Host stopped and runtime cleared', { event: 'host.stop.cleared', hostId, instanceId: targetId });
     return { ...result, host: this.publicConnection(hostId) };
   }
 
@@ -1655,6 +1914,7 @@ export class SshRemoteService extends EventEmitter {
 
   async close() {
     this.closed = true;
+    this.log.info('closing SSH Remote service', { event: 'service.closing', sessions: this.sessions.size, runtimes: this.runtimes.size });
     clearTimeout(this.autoConnectTimer);
     this.operations.close();
     for (const session of [...this.sessions.values()]) {
@@ -1667,8 +1927,15 @@ export class SshRemoteService extends EventEmitter {
       this.clearReconnect(runtime);
       this.interactions.cancelHost(runtime.hostId);
       runtime.abort?.abort(operationCancelled());
-      if (runtime.channel && !runtime.channel.closed) await runtime.channel.close().catch(() => {});
+      if (runtime.channel && !runtime.channel.closed) {
+        await runtime.channel.close().catch((cause) => {
+          this.log.warn('failed to close SSH channel during service shutdown', {
+            event: 'service.close.channel.failed', hostId: runtime.hostId, error: cause,
+          });
+        });
+      }
     }
     this.removeAllListeners();
+    this.log.info('SSH Remote service closed', { event: 'service.closed' });
   }
 }

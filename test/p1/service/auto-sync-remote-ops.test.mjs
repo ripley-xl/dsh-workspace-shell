@@ -81,15 +81,15 @@ function fakeChannel({ validate = () => ({ code: 0, stderr: '' }), credentialCod
 
 const interpreter = { node: '/usr/bin/node', dsh: '/opt/dsh/lib/bin.js' };
 
-test('remote target reader returns only preference candidates and configured credential names', async () => {
+const text = { type: 'string', meta: {} };
+const schemaOf = (...fields) => ({ type: 'object', meta: {}, dict: Object.fromEntries(fields.map((name) => [name, text])) });
+
+test('remote target reader returns manifest, patch and configured credential names only', async () => {
   const fake = fakeChannel();
   const state = await readRemoteTargetState(fake.channel, { profileId: 'web', interpreter });
   assert.deepEqual(state.dependencies, { 'dsh-restart-now': '1.5.0', 'dsh-pet': '1.0.0' });
   assert.deepEqual(state.bundles, ['@deepseek-ai/dsh-web-app', 'dsh-restart-now']);
-  assert.deepEqual(Object.keys(state.preferences).sort(), [
-    'profiles/web/.dsh-open-market-user.json',
-    'storages/dsh-ok/settings.json',
-  ]);
+  assert.deepEqual(state.preferences, {});
   assert.deepEqual(state.credentialRefs, ['DEEPSEEK_API_KEY', 'REMOTE_ONLY_KEY']);
   assert.equal(state.manifest.name, 'dsh-profile-web');
 });
@@ -138,6 +138,10 @@ test('remote apply writes manifest, validates patch, preferences, restarts and s
     desktop, target, whitelist: [], managedCredentials: ['DEEPSEEK_API_KEY', 'REMOVED_KEY'],
     desktopCredentialFingerprints: { DEEPSEEK_API_KEY: 'fp1', NEW_API_KEY: 'fp2' },
     credentialFingerprints: { DEEPSEEK_API_KEY: 'old', REMOVED_KEY: 'old' },
+    configSchemas: {
+      theme: schemaOf('mode'),
+      'remote-extra': schemaOf('x'),
+    },
   });
   let restarts = 0;
   const result = await applyRemoteProjection(fake.channel, {
@@ -162,13 +166,9 @@ test('remote apply writes manifest, validates patch, preferences, restarts and s
   assert.doesNotMatch(patch, /remote-extra/u);
   assert.match(patch, /id: remote-only-secret[\s\S]*token: keep-remote-only-secret/u, 'remote-only credential patch entry survives an unrelated rewrite');
   assert.match(patch, /id: remote-only-machine[\s\S]*cwd: \/home\/anydev\/only/u, 'remote-only machine patch entry survives an unrelated rewrite');
-  const pref = JSON.parse(fake.files.get(`${HOME}/.dsh/profiles/web/.dsh-open-market-user.json`));
-  assert.equal(pref.theme, 'dark');
-  assert.equal(pref.cwd, '/home/remote/x', 'machine-specific value preserves remote');
-  const okPref = JSON.parse(fake.files.get(`${HOME}/.dsh/storages/dsh-ok/settings.json`));
-  assert.equal(okPref.enabled, true);
-  assert.equal(okPref.secret, 'remote-secret');
-  assert.equal(fake.files.has(`${HOME}/.dsh/profiles/web/.dsh-old.json`), false);
+  assert.equal(fake.files.has(`${HOME}/.dsh/profiles/web/.dsh-open-market-user.json`), false, 'private preference files are never written');
+  assert.equal(fake.files.has(`${HOME}/.dsh/storages/dsh-ok/settings.json`), false);
+  assert.equal(fake.uploads.some((remote) => remote.includes('storages/') || remote.includes('.dsh-open-market')), false);
   assert.equal(fake.credentialInputs.length, 1);
   assert.deepEqual(fake.credentialInputs[0].set, [
     { ref: 'DEEPSEEK_API_KEY', value: 'secret-value' },
@@ -189,7 +189,9 @@ test('patch rejection rolls back the profile and restores prior package files', 
   const target = {
     dependencies: {}, bundles: [], patchText: '- id: theme\n  name: dsh-theme\n  config:\n    mode: light\n', preferences: {}, credentials: {},
   };
-  const projection = buildTargetProjection({ desktop, target, whitelist: [] });
+  const projection = buildTargetProjection({
+    desktop, target, whitelist: [], configSchemas: { theme: schemaOf('mode') },
+  });
   let restarts = 0;
   const result = await applyRemoteProjection(fake.channel, {
     profileId: 'web', interpreter, targetState: target, plan: projection, stamp,
@@ -216,7 +218,10 @@ test('unknown remote patch entries are dropped individually and reported while v
     preferences: [], credentials: {}, knownPlugins: [],
   };
   const target = { dependencies: {}, bundles: [], patchText: '', preferences: {}, credentials: {} };
-  const projection = buildTargetProjection({ desktop, target, whitelist: [] });
+  const projection = buildTargetProjection({
+    desktop, target, whitelist: [],
+    configSchemas: { good: schemaOf('mode'), 'bad-extra': schemaOf('enabled') },
+  });
   const result = await applyRemoteProjection(fake.channel, {
     profileId: 'web', interpreter, targetState: target, plan: projection, stamp, restartHost: async () => {},
   });
@@ -235,6 +240,7 @@ test('credential helper failure is isolated from a successful profile restart', 
   const target = { dependencies: {}, bundles: [], patchText: '- id: theme\n  name: dsh-theme\n  config:\n    mode: light\n', preferences: {}, credentials: {} };
   const projection = buildTargetProjection({
     desktop, target, whitelist: [], desktopCredentialFingerprints: { DEEPSEEK_API_KEY: 'fp' }, credentialFingerprints: {},
+    configSchemas: { theme: schemaOf('mode') },
   });
   let restarts = 0;
   const result = await applyRemoteProjection(fake.channel, {
@@ -247,7 +253,7 @@ test('credential helper failure is isolated from a successful profile restart', 
   assert.match(fake.files.get(`${HOME}/.dsh/profiles/web/cordis.patch.yml`), /mode: dark/u);
 });
 
-test('remote state reader filters oversized, excluded, stateful, root-state and invalid preference files before printing', async (t) => {
+test('remote state reader ignores private storage files and returns only manifest, patch and credential refs', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-auto-sync-target-state-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const dshHome = path.join(root, '.dsh');
@@ -255,10 +261,12 @@ test('remote state reader filters oversized, excluded, stateful, root-state and 
   const writable = path.join(dshHome, 'storages', 'dsh-ok');
   const excludedDir = path.join(dshHome, 'storages', 'dsh-secrets');
   const ledgerDir = path.join(dshHome, 'storages', 'cost-meter');
+  const composerDir = path.join(dshHome, 'storages', 'dsh-composer-plus');
   await mkdir(profile, { recursive: true });
   await mkdir(writable, { recursive: true });
   await mkdir(excludedDir, { recursive: true });
   await mkdir(ledgerDir, { recursive: true });
+  await mkdir(composerDir, { recursive: true });
   const tooBig = JSON.stringify({ blob: 'x'.repeat(300 * 1024) });
   const hugeLedger = JSON.stringify({ blob: 'x'.repeat(9 * 1024 * 1024) });
   await writeFile(path.join(dshHome, '.credentials.yaml'), 'version: 1\nrefs:\n  DEEPSEEK_API_KEY: dummy\nrecords: {}\n');
@@ -282,17 +290,18 @@ test('remote state reader filters oversized, excluded, stateful, root-state and 
   await writeFile(path.join(writable, 'notes.txt'), 'ignored');
   await writeFile(path.join(excludedDir, 'private.json'), JSON.stringify({ theme: 'private-dir' }));
   await writeFile(path.join(ledgerDir, 'ledger.json'), hugeLedger);
+  await writeFile(path.join(composerDir, 'board-progress.json'), JSON.stringify({ mode: 'fast' }));
+  await writeFile(path.join(composerDir, 'resume.json'), JSON.stringify({ on: false, sessions: [] }));
+  await writeFile(path.join(composerDir, 'active.json'), JSON.stringify({ day: '2026-12-19' }));
+  await writeFile(path.join(composerDir, 'assistant.json'), JSON.stringify({ sessionId: 'session-1' }));
+  await writeFile(path.join(composerDir, 'session-branches.json'), JSON.stringify({ session: { branch: 'main' } }));
 
   const run = spawnSync(process.execPath, ['-e', TARGET_STATE_SCRIPT, 'web'], {
     env: { ...process.env, HOME: root }, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
   });
   assert.equal(run.status, 0, run.stderr);
-  assert.ok(run.stdout.length < 100_000, `only candidate preferences cross SSH, got ${run.stdout.length} bytes`);
   const parsed = JSON.parse(run.stdout);
-  assert.deepEqual(Object.keys(parsed.preferences).sort(), [
-    'profiles/web/.dsh-open-market-user.json',
-    'storages/dsh-ok/settings.json',
-  ]);
+  assert.equal(Object.hasOwn(parsed, 'preferences'), false, 'private preference files never cross SSH');
   assert.deepEqual(parsed.credentialRefs, ['DEEPSEEK_API_KEY']);
   assert.equal(parsed.manifest.name, 'dsh-profile-web');
   assert.match(parsed.patchText, /id: kept/u);
@@ -307,6 +316,7 @@ test('whitespace-only or formatting-only patch differences do not upload, instal
   const projection = buildTargetProjection({
     desktop: { dependencies: {}, bundles: [], patchText: desktopText, preferences: [], credentials: {}, knownPlugins: [] },
     target, whitelist: [],
+    configSchemas: { theme: schemaOf('mode') },
   });
   assert.equal(projection.changed, false);
   assert.equal(projection.patch.changed, false);

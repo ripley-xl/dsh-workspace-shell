@@ -7,9 +7,11 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 import { resolveRemoteHome, interpreterBinDirectory, searchPathPrefix, shellQuote } from '../shell.js';
+import { getLogger } from '../../logging.js';
 import { SshRemoteError } from '../ssh/errors.js';
 import { parsePatchEntries } from '../remote-config.js';
-import { isPreferenceCandidatePath } from './policy.js';
+
+const log = getLogger('ssh-remote.auto-sync.remote-ops');
 
 export const TARGET_STATE_SCRIPT = String.raw`
 const fs = require('node:fs');
@@ -18,52 +20,9 @@ const home = process.env.HOME;
 const dsh = path.join(home, '.dsh');
 const profileId = process.argv[1];
 const dir = path.join(dsh, 'profiles', profileId);
-const out = { manifest: null, patchText: '', preferences: {}, credentials: {}, credentialRefs: [] };
-const excluded = /(?:secret|token|grant|credential|password|running|history|cache|discovery|session|ledger)/i;
-const stateful = /(?:^|[.-])(?:active|resume|branch|tree|worktree|worktrees|complete|predict|later|installed|board|turkish|untangle|auto-backup|goal|memory|secrets|state)(?:[.-]|$)/i;
-const MAX_PREFERENCE_BYTES = 256 * 1024;
+const out = { manifest: null, patchText: '', credentials: {}, credentialRefs: [] };
 try { out.manifest = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); } catch {}
 try { out.patchText = fs.readFileSync(path.join(dir, 'cordis.patch.yml'), 'utf8'); } catch {}
-const collect = (base, targetPrefix) => {
-  let names = [];
-  try { names = fs.readdirSync(base, { withFileTypes: true }); } catch { return; }
-  for (const ent of names) {
-    if (!ent.isDirectory() || excluded.test(ent.name)) continue;
-    let files = [];
-    try { files = fs.readdirSync(path.join(base, ent.name), { withFileTypes: true }); } catch { continue; }
-    for (const file of files) {
-      if (!file.isFile() || !file.name.endsWith('.json') || excluded.test(file.name) || stateful.test(file.name)) continue;
-      const target = targetPrefix + '/' + ent.name + '/' + file.name;
-      const filePath = path.join(base, ent.name, file.name);
-      try {
-        const stat = fs.statSync(filePath);
-        if (!stat.isFile() || stat.size > MAX_PREFERENCE_BYTES) continue;
-        const text = fs.readFileSync(filePath, 'utf8');
-        const value = JSON.parse(text);
-        if (value && typeof value === 'object' && !Array.isArray(value)
-          && ('sessionId' in value || 'pid' in value || 'host' in value)) continue;
-        out.preferences[target] = text;
-      } catch {}
-    }
-  }
-};
-try {
-  const files = fs.readdirSync(dir, { withFileTypes: true });
-  for (const file of files) {
-    if (!file.isFile() || !file.name.startsWith('.dsh-') || !file.name.endsWith('.json') || excluded.test(file.name)) continue;
-    try {
-      const filePath = path.join(dir, file.name);
-      const stat = fs.statSync(filePath);
-      if (!stat.isFile() || stat.size > MAX_PREFERENCE_BYTES) continue;
-      const text = fs.readFileSync(filePath, 'utf8');
-      const value = JSON.parse(text);
-      if (value && typeof value === 'object' && !Array.isArray(value)
-        && ('sessionId' in value || 'pid' in value || 'host' in value)) continue;
-      out.preferences['profiles/' + profileId + '/' + file.name] = text;
-    } catch {}
-  }
-} catch {}
-collect(path.join(dsh, 'storages'), 'storages');
 let cred = '';
 try { cred = fs.readFileSync(path.join(dsh, '.credentials.yaml'), 'utf8'); } catch {}
 const lines = cred.split(/\r?\n/u);
@@ -136,20 +95,10 @@ export async function readRemoteTargetState(channel, { profileId = 'web', interp
   const manifest = parsed.manifest && typeof parsed.manifest === 'object' && !Array.isArray(parsed.manifest) ? parsed.manifest : {};
   const dependencies = manifest.dependencies && typeof manifest.dependencies === 'object' && !Array.isArray(manifest.dependencies) ? manifest.dependencies : {};
   const bundles = Array.isArray(manifest?.dsh?.profile?.bundles) ? manifest.dsh.profile.bundles : [];
-  const preferences = {};
-  for (const [key, value] of Object.entries(parsed.preferences && typeof parsed.preferences === 'object' ? parsed.preferences : {})) {
-    if (!isPreferenceCandidatePath(key) || typeof value !== 'string') continue;
-    try {
-      const candidate = JSON.parse(value);
-      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)
-        && ('sessionId' in candidate || 'pid' in candidate || 'host' in candidate)) continue;
-      preferences[key] = value;
-    } catch { /* invalid JSON is not a safe preference to mirror or delete */ }
-  }
   const credentialRefs = Array.isArray(parsed.credentialRefs) ? parsed.credentialRefs.filter((ref) => typeof ref === 'string') : [];
   return {
     manifest, dependencies, bundles, patchText: typeof parsed.patchText === 'string' ? parsed.patchText : '',
-    preferences, credentialRefs, credentials: Object.fromEntries(credentialRefs.map((ref) => [ref, ref])),
+    preferences: {}, credentialRefs, credentials: Object.fromEntries(credentialRefs.map((ref) => [ref, ref])),
     knownPlugins: Object.keys(dependencies).sort(),
   };
 }
@@ -170,7 +119,11 @@ async function uploadAtomic(channel, remote, text, stamp, { signal } = {}) {
     const moved = await run(channel, 'sh', ['-c', `chmod 600 ${shellQuote(temporary)} && mv -f ${shellQuote(temporary)} ${shellQuote(remote)}`], { signal });
     if (moved.code !== 0) throw remoteError('REMOTE_SYNC_WRITE_FAILED', 'The remote file could not be replaced.');
   } finally {
-    await fs.unlink(local).catch(() => {});
+    await fs.unlink(local).catch((cause) => {
+      log.debug('failed to remove temporary sync upload file', {
+        event: 'auto-sync.remote.temp-unlink.failed', local, error: cause,
+      });
+    });
   }
 }
 
@@ -184,7 +137,12 @@ async function restorePath(channel, file, backupDir, label, { signal } = {}) {
   const backup = `${backupDir}/${label}`;
   try {
     return await run(channel, 'sh', ['-c', `if [ -f ${shellQuote(backup)} ]; then cp -p ${shellQuote(backup)} ${shellQuote(file)}; else rm -f ${shellQuote(file)}; fi`], { signal });
-  } catch { return { code: 1 }; }
+  } catch (cause) {
+    log.error('failed to restore remote profile file from backup', {
+      event: 'auto-sync.remote.restore.failed', file, label, error: cause,
+    });
+    return { code: 1 };
+  }
 }
 
 function stripUnknown(text, unknown) {
@@ -247,9 +205,16 @@ export async function applyRemoteProjection(channel, {
   const manifestPath = `${profileDir}/package.json`;
   const patchPath = `${profileDir}/cordis.patch.yml`;
   const target = plan.plugins;
-  const profileChanged = target.manifestChanged || plan.patch.changed || plan.preferences.writes.length > 0 || plan.preferences.deletes.length > 0;
+  const profileChanged = target.manifestChanged || plan.patch.changed;
   const result = { ok: true, profileChanged, restarted: false, rejectedConfig: [], droppedConfig: [], rejectedPreferences: [], credentialError: null, backup: `~/.dsh/profiles/${profileId}/.desktop-sync-backups/${stamp}` };
   if (!profileChanged && !plan.credentials.set.length && !plan.credentials.unset.length) return result;
+  log.info('applying remote profile projection', {
+    event: 'auto-sync.remote.apply.started', profileId,
+    manifestChanged: target.manifestChanged === true,
+    patchChanged: plan.patch.changed === true,
+    credentialsSet: plan.credentials.set.length,
+    credentialsUnset: plan.credentials.unset.length,
+  });
 
   // Back up every file before the first mutation.
   const backed = [];
@@ -257,21 +222,17 @@ export async function applyRemoteProjection(channel, {
     for (const [file, label] of [[manifestPath, 'package.json'], [patchPath, 'cordis.patch.yml'], [`${profileDir}/pnpm-lock.yaml`, 'pnpm-lock.yaml'], [`${profileDir}/pnpm-workspace.yaml`, 'pnpm-workspace.yaml']]) {
       await backupPath(channel, file, backupDir, label, { signal }); backed.push([file, label]);
     }
-    for (const file of plan.preferences.writes) {
-      const remote = `${dshHome}/${file.target}`;
-      const label = `pref-${backed.length}`;
-      await backupPath(channel, remote, backupDir, label, { signal }); backed.push([remote, label]);
-    }
-    for (const file of plan.preferences.deletes) {
-      const remote = `${dshHome}/${file}`;
-      const label = `pref-del-${backed.length}`;
-      await backupPath(channel, remote, backupDir, label, { signal }); backed.push([remote, label]);
-    }
   }
   const restoreAll = async () => {
     for (const [file, label] of [...backed].reverse()) await restorePath(channel, file, backupDir, label);
     if (target.manifestChanged) {
-      try { await remoteInstall(channel, interpreter, profileId, { signal }); } catch { /* rollback reports original failure */ }
+      try {
+        await remoteInstall(channel, interpreter, profileId, { signal });
+      } catch (cause) {
+        log.error('failed to reinstall remote packages while rolling back', {
+          event: 'auto-sync.remote.rollback-install.failed', profileId, error: cause,
+        });
+      }
     }
   };
   try {
@@ -312,20 +273,25 @@ export async function applyRemoteProjection(channel, {
       result.droppedConfig = [...new Set(dropped)];
       result.rejectedConfig = result.droppedConfig;
     }
-    for (const file of plan.preferences.writes) {
-      await uploadAtomic(channel, `${dshHome}/${file.target}`, file.text, `${stamp}-r`, { signal });
-    }
-    for (const file of plan.preferences.deletes) {
-      const removed = await run(channel, 'sh', ['-c', `rm -f ${shellQuote(`${dshHome}/${file}`)}`], { signal });
-      if (removed.code !== 0) throw remoteError('REMOTE_SYNC_WRITE_FAILED', 'A remote preference file could not be removed.');
-    }
     if (profileChanged) {
       await restartHost();
       result.restarted = true;
     }
   } catch (cause) {
+    log.error('remote profile projection failed; restoring previous files', {
+      event: 'auto-sync.remote.apply.failed', profileId,
+      manifestChanged: target.manifestChanged === true,
+      patchChanged: plan.patch.changed === true,
+      error: cause,
+    });
     await restoreAll();
-    try { await restartHost(); } catch { /* original error wins */ }
+    try {
+      await restartHost();
+    } catch (restartError) {
+      log.error('failed to restart remote Host after rollback', {
+        event: 'auto-sync.remote.rollback-restart.failed', profileId, error: restartError,
+      });
+    }
     result.ok = false;
     result.error = cause;
     return result;
@@ -336,7 +302,15 @@ export async function applyRemoteProjection(channel, {
     await backupPath(channel, `${dshHome}/.credentials.yaml`, `${profileDir}/.desktop-sync-backups/${stamp}`, '.credentials.yaml', { signal });
     await syncCredentialOps(channel, interpreter, home, plan.credentials, `${profileDir}/.desktop-sync-backups/${stamp}`, stamp, { signal });
   } catch (error) {
+    log.error('remote credential projection failed', {
+      event: 'auto-sync.remote.credentials.failed', profileId, error,
+    });
     result.credentialError = error?.code ?? 'REMOTE_SYNC_CREDENTIAL_FAILED';
   }
+  log.info('remote profile projection finished', {
+    event: 'auto-sync.remote.apply.completed', profileId, profileChanged,
+    restarted: result.restarted, credentialError: result.credentialError ?? null,
+    rejectedConfig: result.rejectedConfig.length,
+  });
   return result;
 }

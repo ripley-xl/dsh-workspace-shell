@@ -1,10 +1,12 @@
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
 
+import { getLogger } from '../../logging.js';
 import { SshRemoteError, operationTimeout } from './errors.js';
 
 const LOOPBACK_HOST = '127.0.0.1';
 const DEFAULT_CHANNEL_TIMEOUT_MS = 10_000;
+const log = getLogger('ssh-remote.gateway');
 
 function tunnelError(message, cause) {
   return new SshRemoteError('TUNNEL_FAILED', message, { cause });
@@ -89,9 +91,13 @@ export class LoopbackGateway extends EventEmitter {
 
   report(error) {
     if (this.closed || ['ECONNRESET', 'EPIPE'].includes(error?.code)) return;
-    this.emit('gatewayError', error instanceof SshRemoteError
+    const reported = error instanceof SshRemoteError
       ? error
-      : tunnelError('A loopback gateway connection failed.', error));
+      : tunnelError('A loopback gateway connection failed.', error);
+    log.warn('SSH loopback gateway error', {
+      event: 'gateway.error', remotePort: this.remotePort, error: reported,
+    });
+    this.emit('gatewayError', reported);
   }
 
   accept(socket) {

@@ -3,6 +3,9 @@ import path from 'node:path'; import { StringDecoder } from 'node:string_decoder
 import { createRequire } from 'node:module'; import { readTuiDeclaration, tuiAdapter, tuiEnvironment, tuiPackageName } from './tui-adapters.js';
 import { parseCommandLine } from './command-line.js'; import { isNewerVersion } from './registry.js';
 import { listHostCards } from './host-discovery.js';
+import { getLogger } from './logging.js';
+
+const log = getLogger('workspace-shell.local-runtimes');
 
 const WEB_BUNDLE = '@deepseek-ai/dsh-web-app'; const requireGuest = createRequire(import.meta.url);
 // The guest Host package provides the profile patch every Web Guest runs. A
@@ -111,7 +114,10 @@ async function consumeTerminal(record, stream) {
   const decoder = new StringDecoder('utf8'); try {
     for await (const chunk of stream) appendTerminal(record, decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
     appendTerminal(record, decoder.end());
-  } catch {
+  } catch (error) {
+    log.debug('terminal output stream ended with an error', {
+      event: 'runtime.terminal-stream.failed', runtimeId: record.id, profileId: record.profileId, error,
+    });
     // The exit metadata remains available without exposing stream errors.
   }
 }
@@ -188,13 +194,19 @@ export function createLocalRuntimeService(options) {
             const [stdout, outcome] = await Promise.all([collectText(handle.stdout, MAX_VERSION_BYTES, 'CLI_VERSION_CHECK_FAILED'), handle.done, ignoreStream(handle.stderr)]);
             const first = String(stdout ?? '').trim().split(/\r?\n/u)[0]?.trim() ?? '';
             if (outcome?.exitCode === 0 && CLI_VERSION_OUTPUT.test(first)) version = first;
-          } catch {
+          } catch (error) {
+            log.debug('local runtime version probe command failed', {
+              event: 'runtime.version-probe.failed', profileId, error,
+            });
             try { handle.terminate(); } catch { /* already gone */ }
             await Promise.resolve(handle.waitForExit?.()).catch(() => false);
           }
-        } catch {
+        } catch (error) {
             // A failed version probe only hides the version; spawning the Host
             // reports its own error if the executable cannot run at all.
+          log.debug('local runtime version probe could not start', {
+            event: 'runtime.version-probe.start.failed', profileId, error,
+          });
           version = null;
         }
         return { executable, version };
@@ -211,7 +223,10 @@ export function createLocalRuntimeService(options) {
     if (typeof currentDshVersion !== 'function') return null;
     const nowMs = Date.now();
     if (currentVersionCache.at && nowMs - currentVersionCache.at < 60_000) return currentVersionCache.value;
-    let value = null; try { const result = await currentDshVersion(); if (typeof result === 'string' && result) value = result; } catch { value = null; }
+    let value = null; try { const result = await currentDshVersion(); if (typeof result === 'string' && result) value = result; } catch (error) {
+      log.warn('failed to read current DSH version', { event: 'runtime.current-version.failed', error });
+      value = null;
+    }
     return (currentVersionCache = { at: nowMs, value }).value;
   }
   // Version and alignment probes are Host-side and cached; `catalog` only
@@ -226,7 +241,11 @@ export function createLocalRuntimeService(options) {
         const result = await upgrades.check({ profileId, dshVersion: version });
         entry.latestDshVersion = typeof result?.latestDshVersion === 'string' ? result.latestDshVersion : null;
         entry.alignPending = typeof result?.alignPending === 'boolean' ? result.alignPending : null; entry.dshUpgradeAllowed = result?.dshUpgradeAllowed !== false;
-      } catch { /* a failed check only hides the action */ } finally { entry.at = Date.now(); entry.checking = false; }
+      } catch (error) {
+        log.warn('local runtime upgrade check failed', {
+          event: 'runtime.upgrade-check.failed', profileId, error,
+        });
+      } finally { entry.at = Date.now(); entry.checking = false; }
     })(); return entry;
   }
   function upgradeFields(profileId, version, runtimeId, { probe = true } = {}) {
@@ -297,12 +316,20 @@ export function createLocalRuntimeService(options) {
           if (remaining <= 0) break;
           await sleep(Math.min(restartPollMs, remaining), controller.signal);
         }
-      } catch {
+      } catch (error) {
+        log.warn('local runtime restart wait discovery failed', {
+          event: 'runtime.restart-discovery.failed', runtimeId: record.id, profileId: record.profileId, error,
+        });
         // A discovery failure ends the wait; it must never surface as a crash.
       }
       if (stopped()) return;
       settleExit(record);
-    })(); record.restartTask = task.catch(() => null);
+    })(); record.restartTask = task.catch((error) => {
+      log.warn('local runtime restart wait rejected', {
+        event: 'runtime.restart.failed', runtimeId: record.id, profileId: record.profileId, error,
+      });
+      return null;
+    });
     // Announce only after the task is observable, so a listener that reacts to
     // `restarting` can already wait on it.
     record.phase = 'restarting'; notify(record); return record.restartTask;
@@ -315,7 +342,16 @@ export function createLocalRuntimeService(options) {
       // itself; only an explicit stop is final.
       if (record.kind === 'web' && record.phase === 'running' && !disposed) { await restart(record); return; }
       if (record.phase !== 'stopping' || record.exitCheckObserved) record.phase = 'exited'; notify(record); pruneRecords();
-    }; void record.handle.done.then(finish, () => finish(null)).catch(() => {});
+    }; void record.handle.done.then(finish, (error) => {
+      log.warn('local runtime exit wait rejected', {
+        event: 'runtime.exit-wait.failed', runtimeId: record.id, profileId: record.profileId, error,
+      });
+      finish(null);
+    }).catch((error) => {
+      log.warn('local runtime exit handler failed', {
+        event: 'runtime.exit-handler.failed', runtimeId: record.id, profileId: record.profileId, error,
+      });
+    });
   }
   async function terminateHandle(record) {
     if (!record.handle) return;
@@ -372,7 +408,12 @@ export function createLocalRuntimeService(options) {
     try {
       const profile = await loadProfile(profileId, { allowCurrent: true }), bundles = profile.manifest?.dsh?.profile?.bundles;
       return Array.isArray(bundles) && bundles.includes('dsh-workspace-guest');
-    } catch { return false; }
+    } catch (error) {
+      log.debug('local runtime profile guest check failed', {
+        event: 'runtime.profile-guest-check.failed', profileId, error,
+      });
+      return false;
+    }
   }
   async function startHostProcess(record, executable, extra, signal) {
     if (record.kind === 'web') {
@@ -446,8 +487,17 @@ export function createLocalRuntimeService(options) {
         throwIfAborted(signal); const result = await startHostProcess(record, probe.executable, extra, signal);
         throwIfAborted(signal);
         if (record.phase === 'starting' && !record.doneObserved) record.phase = 'running';
-        notify(record); return result;
+        notify(record);
+        log.info('local runtime started', {
+          event: 'runtime.started', runtimeId: record.id, kind: record.kind, profileId: record.profileId,
+          dshVersion: record.dshVersion, pid: record.pid ?? null, port: record.port ?? null,
+        });
+        return result;
       } catch (error) {
+        log.error('local runtime failed to start', {
+          event: 'runtime.start.failed', runtimeId: record.id, kind: record.kind, profileId: record.profileId,
+          ownerId: record.ownerId, timedOut, error,
+        });
         record.phase = kind === 'web' && record.handle ? 'stopping' : 'failed'; notify(record); await terminateHandle(record).catch(() => null);
         if (timedOut) fail('STARTUP_TIMEOUT'); throw safe(error, kind === 'web' ? 'WEB_STARTUP_FAILED' : 'INVALID_INPUT');
       } finally { timers.clearTimeout(timer); callerSignal?.removeEventListener('abort', cancel); record.startController = null; }
@@ -540,6 +590,9 @@ export function createLocalRuntimeService(options) {
         result = await upgrades.alignForOpen({ profileId, currentDshVersion: observed, localDshVersion: targetDsh, onProgress: report });
       } catch (error) {
         versionPromise = null;
+        log.error('local runtime open alignment failed', {
+          event: 'runtime.open.align.failed', profileId, ownerId, error,
+        });
         throw safe(error, 'UPGRADE_INSTALL_FAILED');
       }
       versionPromise = null;
@@ -607,7 +660,12 @@ export function createLocalRuntimeService(options) {
       try { await record.handle.resize(size.cols, size.rows); } catch (error) { throw safe(error, 'INVALID_INPUT'); }
     },
     async stop({ runtimeId, ownerId } = {}) {
-      try { await stopRecord(runtimeById(runtimeId, ownerId)); } catch (error) { throw safe(error, 'RUNTIME_STOP_FAILED'); }
+      try { await stopRecord(runtimeById(runtimeId, ownerId)); } catch (error) {
+        log.error('local runtime stop failed', {
+          event: 'runtime.stop.failed', runtimeId, ownerId, error,
+        });
+        throw safe(error, 'RUNTIME_STOP_FAILED');
+      }
     },
     async upgrade({ runtimeId, ownerId, profileId } = {}) {
       if (!upgrades) fail('UPGRADE_RUNTIME_UNAVAILABLE');
@@ -628,7 +686,15 @@ export function createLocalRuntimeService(options) {
       if (disposePromise) return disposePromise;
       disposed = true; disposePromise = (async () => {
         versionController?.abort(); await versionPromise?.catch(() => null);
-        const results = await Promise.allSettled([...records.values()].map((record) => stopRecord(record))); if (results.some((result) => result.status === 'rejected')) fail('RUNTIME_STOP_FAILED');
+        const results = await Promise.allSettled([...records.values()].map((record) => stopRecord(record)));
+        if (results.some((result) => result.status === 'rejected')) {
+          for (const result of results) if (result.status === 'rejected') {
+            log.error('local runtime failed to stop during disposal', {
+              event: 'runtime.dispose.stop.failed', error: result.reason,
+            });
+          }
+          fail('RUNTIME_STOP_FAILED');
+        }
       })(); return disposePromise;
     },
   };

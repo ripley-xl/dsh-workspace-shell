@@ -1,6 +1,6 @@
 {
   "name": "dsh-workspace-shell",
-  "version": "0.5.96",
+  "version": "0.5.99",
   "private": true,
   "type": "module",
   "description": "Plugin-only multi-profile workspace frame for DeepSeek Harness",
@@ -43,6 +43,7 @@
   },
   "dependencies": {
     "dsh-workspace-guest": "file:../guest",
-    "ssh2": "^1.17.0"
+    "ssh2": "^1.17.0",
+    "yaml": "^2.9.1"
   }
 }

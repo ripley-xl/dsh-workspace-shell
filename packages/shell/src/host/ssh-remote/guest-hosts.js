@@ -3,6 +3,7 @@
 // card is how we find it again.
 
 import { SshRemoteError } from './ssh/errors.js';
+import { getLogger } from '../logging.js';
 import { detachedCommandLine, filterLivePids, readRemoteHostCards } from './remote-hosts.js';
 import { interpreterBinDirectory, resolveRemoteHome, searchPathPrefix, shellQuote } from './shell.js';
 import { installRemotePlugin } from './sync-plan.js';
@@ -13,6 +14,7 @@ const VERSION = /^[vV]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$
 const NPM_PACKAGE = '@deepseek-ai/dsh';
 const GUEST_PACKAGE = 'dsh-workspace-guest';
 const INSTALL_TIMEOUT_MS = 600_000;
+const log = getLogger('ssh-remote.guest-hosts');
 
 function checkProfile(profileId) {
   if (typeof profileId !== 'string' || !PROFILE.test(profileId)) {
@@ -52,7 +54,10 @@ export async function probeGuestDshVersion(channel, interpreter, { signal, timeo
       timeoutMs,
       maxStdoutBytes: 4096,
     });
-  } catch {
+  } catch (cause) {
+    log.debug('failed to execute remote dsh version probe', {
+      event: 'guest-hosts.dsh-version-probe.failed', node: interpreter.node, error: cause,
+    });
     return null;
   }
   if (versionRun?.code !== 0) return null;
@@ -113,9 +118,16 @@ export async function installGuestDsh(channel, { interpreter, version }, { signa
     });
   } catch (cause) {
     if (cause?.code === 'OPERATION_CANCELLED' || signal?.aborted) throw cause;
+    log.error('remote DSH install command failed', {
+      event: 'guest-hosts.dsh-install.failed', version: target, error: cause,
+    });
     throw new SshRemoteError('REMOTE_DSH_ALIGN_FAILED', 'The remote DSH installation could not be aligned.');
   }
   if (result?.code !== 0) {
+    log.error('remote DSH install command exited with failure', {
+      event: 'guest-hosts.dsh-install.failed', version: target, exitCode: result?.code ?? null,
+      stderr: typeof result?.stderr === 'string' ? result.stderr.slice(-2048) : undefined,
+    });
     throw new SshRemoteError('REMOTE_DSH_ALIGN_FAILED', 'The remote DSH installation could not be aligned.');
   }
   return { ok: true, version: target };
@@ -151,12 +163,20 @@ export async function readRemoteGuestVersion(channel, profileId, { signal } = {}
     args: ['-c', `cat "$HOME/.dsh/profiles/${profileId}/node_modules/${GUEST_PACKAGE}/package.json" 2>/dev/null || true`],
     signal,
     maxStdoutBytes: 64 * 1024,
-  }).catch(() => null);
+  }).catch((cause) => {
+    log.debug('failed to read remote Guest package version', {
+      event: 'guest-hosts.guest-version-read.failed', profileId, error: cause,
+    });
+    return null;
+  });
   if (!result || result.code !== 0) return null;
   try {
     const manifest = JSON.parse(String(result.stdout ?? '').trim() || 'null');
     return normalizeDshVersion(manifest?.version);
-  } catch {
+  } catch (cause) {
+    log.debug('remote Guest package manifest is not valid JSON', {
+      event: 'guest-hosts.guest-version-read.invalid', profileId, error: cause,
+    });
     return null;
   }
 }
@@ -183,16 +203,42 @@ export async function ensureRemoteGuestVersion(channel, { interpreter, profileId
     const remoteDir = `${remoteHome}/.dsh/workspace-shell/guest-packages`;
     const remoteArchive = `${remoteDir}/${GUEST_PACKAGE}-${target}.tgz`;
     const made = await channel.exec({ command: 'mkdir', args: ['-p', remoteDir], signal }).catch((cause) => ({ code: 1, error: cause }));
-    if (made?.code !== 0) throw new SshRemoteError('REMOTE_GUEST_ALIGN_FAILED', 'The remote Guest package directory could not be created.');
-    await channel.upload(prepared.archive, remoteArchive, { signal }).catch(() => {
+    if (made?.code !== 0) {
+      log.error('failed to create remote Guest package directory', {
+        event: 'guest-hosts.guest-dir.failed', profileId, remoteDir, error: made?.error,
+      });
+      throw new SshRemoteError('REMOTE_GUEST_ALIGN_FAILED', 'The remote Guest package directory could not be created.');
+    }
+    await channel.upload(prepared.archive, remoteArchive, { signal }).catch((cause) => {
+      log.error('failed to upload remote Guest package', {
+        event: 'guest-hosts.guest-upload.failed', profileId, targetVersion: target, remoteArchive, error: cause,
+      });
       throw new SshRemoteError('REMOTE_GUEST_ALIGN_FAILED', 'The Guest package could not be uploaded to the remote machine.');
     });
     const result = await installRemotePlugin(channel, {
       argv: [interpreter.node, interpreter.dsh], profileId, spec: `file:${remoteArchive}`,
-    }, { signal, timeoutMs }).catch(() => ({ ok: false }));
-    if (result?.ok !== true) throw new SshRemoteError('REMOTE_GUEST_ALIGN_FAILED', 'The remote Guest component could not be installed.');
+    }, { signal, timeoutMs }).catch((cause) => {
+      log.error('remote Guest package install failed', {
+        event: 'guest-hosts.guest-install.failed', profileId, targetVersion: target, error: cause,
+      });
+      return { ok: false };
+    });
+    if (result?.ok !== true) {
+      log.error('remote Guest package install did not succeed', {
+        event: 'guest-hosts.guest-install.failed', profileId, targetVersion: target, resultCode: result?.code ?? null,
+      });
+      throw new SshRemoteError('REMOTE_GUEST_ALIGN_FAILED', 'The remote Guest component could not be installed.');
+    }
     const verified = await readRemoteGuestVersion(channel, profileId, { signal });
-    if (verified !== target) throw new SshRemoteError('REMOTE_GUEST_ALIGN_FAILED', 'The remote Guest version did not match after installation.');
+    if (verified !== target) {
+      log.error('remote Guest version did not match after install', {
+        event: 'guest-hosts.guest-verify.failed', profileId, targetVersion: target, installedVersion: verified,
+      });
+      throw new SshRemoteError('REMOTE_GUEST_ALIGN_FAILED', 'The remote Guest version did not match after installation.');
+    }
+    log.info('remote Guest component installed', {
+      event: 'guest-hosts.guest-installed', profileId, previousVersion: installed ?? undefined, version: target,
+    });
     return { version: target, aligned: true, previousVersion: installed, spec: `file:${remoteArchive}` };
   } finally {
     prepared.cleanup();

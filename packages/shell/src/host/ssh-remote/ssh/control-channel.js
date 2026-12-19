@@ -1,9 +1,12 @@
 import { EventEmitter } from 'node:events';
 
+import { getLogger } from '../../logging.js';
 import { execJson, execRemote } from './exec.js';
 import { LoopbackGateway } from './gateway.js';
 import { uploadFile } from './sftp.js';
 import { SshRemoteError } from './errors.js';
+
+const log = getLogger('ssh-remote.channel');
 
 export class SshControlChannel extends EventEmitter {
   constructor(client, config, options = {}) {
@@ -18,11 +21,25 @@ export class SshControlChannel extends EventEmitter {
     this.onClientClose = () => {
       this.closed = true;
       for (const gateway of [...this.gateways]) void gateway.close();
-      for (const resource of this.resources) void Promise.resolve(resource.close()).catch(() => {});
+      for (const resource of this.resources) {
+        void Promise.resolve(resource.close()).catch((cause) => {
+          log.warn('failed to close SSH channel resource after client close', {
+            event: 'channel.resource-close.failed', host: config.hostname, port: config.port, error: cause,
+          });
+        });
+      }
+      log.info('SSH control channel closed', {
+        event: 'channel.closed', host: config.hostname, port: config.port,
+        uptimeMs: Date.now() - this.openedAt, source: 'client',
+        ...(this.lastError ? { error: this.lastError } : {}),
+      });
       this.emit('close', { source: 'client', error: this.lastError, uptimeMs: Date.now() - this.openedAt });
     };
     this.onClientError = (error) => {
       this.lastError = error ?? this.lastError;
+      log.warn('SSH control channel error', {
+        event: 'channel.error', host: config.hostname, port: config.port, error,
+      });
       if (!this.closed) this.emit('transportError', error);
     };
     client.once('close', this.onClientClose);
@@ -70,6 +87,10 @@ export class SshControlChannel extends EventEmitter {
       this.client.destroy();
     }
     await Promise.allSettled(this.resources.map((resource) => resource.close()));
+    log.info('SSH control channel closed locally', {
+      event: 'channel.closed', host: this.config.hostname, port: this.config.port,
+      uptimeMs: Date.now() - this.openedAt, source: 'local',
+    });
     this.resources = [];
     this.emit('close', { source: 'local', error: null, uptimeMs: Date.now() - this.openedAt });
   }

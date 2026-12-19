@@ -6,8 +6,10 @@ import {
   abortError,
   operationTimeout,
 } from './errors.js';
+import { getLogger } from '../../logging.js';
 
 const DEFAULT_PROXY_TIMEOUT_MS = 10_000;
+const log = getLogger('ssh-remote.proxy');
 
 function proxyError(message, cause) {
   return new SshRemoteError('SSH_PROXY_FAILED', message, { cause });
@@ -120,6 +122,7 @@ export async function openProxyCommandTransport(config, options = {}) {
     });
     return transport;
   } catch (error) {
+    log.warn('ProxyCommand transport failed', { event: 'proxy.command.failed', error });
     await close();
     throw error;
   }
@@ -152,6 +155,7 @@ export async function openProxyJumpTransport(client, config, options = {}) {
       settled = true;
       cleanup();
       if (error) {
+        log.warn('ProxyJump transport failed', { event: 'proxy.jump.failed', host: config.hostname, port: config.port, error });
         reject(error instanceof SshRemoteError
           ? error
           : proxyError('The ProxyJump direct-tcpip channel could not be opened.', error));

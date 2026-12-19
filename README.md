@@ -22,7 +22,7 @@
 - 「新建页签」优先接管已有卡片；没有卡片时用远端 `dsh --profile <p> --host 127.0.0.1 --port 0 --no-open` 启动，等新卡片上报后接管。两种路径都按顺序对齐：先把远端 DSH 对齐到本机精确版本（必要时远端 npm 安装并复验），再把远端 `dsh-workspace-guest` 对齐到本机 Shell 版本（上传本机 Guest tarball，通过远端 `dsh plugin --profile <p> add file:...` 安装并复验；远端不安装完整的 Shell）。已有 Host 版本不一致时，等两步完成后只按原 argv 和端口重启一次，不等待其任务结束。打开过程中 launcher 会显示当前步骤，并在重启提示中说明该 Host 上运行中的任务会被中断。
 - 启动、重启和远端插件安装都走登录 shell，并把卡片里 Node 解释器所在的 bin 目录放到 `PATH` 最前面。nvm 管理的 `node`、`pnpm`、`dsh` 因此对 Host 及其插件面板可见；登录 shell 不加载 nvm 时，这个目录仍然能兜底。
 - 每一行的「打开 / 重启 / 停止」：重启用卡片里的 argv 重放并钉住卡片端口（argv 是 `--port 0` 或没有 `--port` 时替换成卡片端口，页签不失效）；停止按 pid 发信号。旧的手动「同步并更新」入口已移除，插件与配置同步由 Desktop 自动同步管理。
-- **Desktop 自动同步（0.5.88 起）**：manager Host 轮询 Desktop profile 的依赖、`cordis.patch.yml`、`.dsh-*.json` 与 `storages/<plugin>/*.json`，结合 Desktop credentials 中可同步的 API Key / 静态 Token，为每个已连接的远端 Web profile 计算严格镜像计划。有变更时备份并写入 package.json、补丁、偏好与凭据，按需立即重启 Host；安装或配置失败会恢复备份，不兼容的插件版本记录后跳过，直到 Desktop spec 变化。全局白名单在 DSH 全局「设置 → Desktop 同步」中维护，对所有远端共用；基础设施锁定，已知 Desktop 专属插件预置勾选。机器专属值按条目或字段自动跳过并保留远端原值，只在页面折叠的只读「自动排除项」中记录。
+- **Desktop 自动同步（0.5.88 起）**：manager Host 轮询 Desktop profile 的插件依赖与启用状态、`cordis.patch.yml` 中符合 DSH Config schema 的插件配置，以及 Desktop credentials 中可同步的 API Key / 静态 Token，为每个已连接的远端 Web profile 计算严格镜像计划。Config 按 schema 字段级投影：`role('secret')` 和机器本地值保留远端对应字段，`role('credential-ref')` 随配置同步引用名，其余声明字段按 Desktop 覆盖；没有 Config schema 的条目不自动同步。插件私有 `storages/<plugin>/*.json` 与 `.dsh-*.json` 不属于 DSH Config，不参与同步（远端已有文件保持原样）。有变更时备份并写入 package.json、补丁与凭据，按需立即重启 Host；失败恢复备份，不兼容的插件版本记录后跳过，直到 Desktop spec 变化。全局白名单在 DSH 全局「设置 → Desktop 同步」中维护，对所有远端共用；基础设施锁定，已知 Desktop 专属插件预置勾选。自动排除项只在页面折叠的只读「自动排除项」中记录。
 
 ## 已实现
 
@@ -64,6 +64,16 @@ node scripts/test.mjs
 DSH_SSH_REMOTE_P0_VM=1 node --test test/p0/transport/*.test.mjs
 DSH_SSH_REMOTE_P2_VM=1 node --test test/p2/transport/*.test.mjs
 ```
+
+## Host 日志
+
+Host 侧日志写在 `~/.dsh/ssh-remote/logs/`，按 JSON Lines 记录：
+
+- `manager.log`：全部级别（默认 `debug`），包含 `scope`、`event`、耗时与上下文。
+- `manager-errors.log`：仅 `error`，与 `manager.log` 中对应记录相同，保留 `code`、`stack` 和完整 `cause` 链，便于先看错误。
+- `auto-connect.log`：保留的纯文本 SSH 传输跟踪。
+
+所有路由失败、Job 失败、SSH 建连/认证/通道/执行/上传/端口转发失败、远端 DSH 与 Guest 对齐失败、同步失败和本地运行时启动/停止失败都会写入 `manager-errors.log`；正常连接、重连、同步、Job 与路由生命周期写入 `manager.log`。写入前会对 token、密码、私钥、Cookie、凭据和带认证信息的 URL 脱敏。日志同步写入且不会因写盘失败影响业务；单文件超限时轮转，默认保留 3 个备份（`manager.log` 4 MiB、`manager-errors.log` 2 MiB、`auto-connect.log` 4 MiB）。可用环境变量 `DSH_WORKSPACE_SHELL_LOG_LEVEL`（`debug`/`info`/`warn`/`error`/`silent`）和 `DSH_WORKSPACE_SHELL_LOG_DIR` 调整。
 
 ## 当前限制
 

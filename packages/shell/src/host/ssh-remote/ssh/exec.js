@@ -4,10 +4,12 @@ import {
   operationTimeout,
 } from './errors.js';
 import { safeMessage } from '../diagnostics.js';
+import { getLogger } from '../../logging.js';
 
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_STDOUT = 1024 * 1024;
 const DEFAULT_MAX_STDERR = 64 * 1024;
+const log = getLogger('ssh-remote.exec');
 
 function validateText(value, field, allowEmpty = true) {
   if (typeof value !== 'string' || value.includes('\0') || (!allowEmpty && value.length === 0)) {
@@ -41,6 +43,7 @@ function timeoutLimit(value) {
 
 export async function execRemote(client, request, options = {}) {
   const command = buildRemoteCommand(request.command, request.args);
+  const startedAt = Date.now();
   const maxStdoutBytes = byteLimit(
     options.maxStdoutBytes ?? request.maxStdoutBytes,
     DEFAULT_MAX_STDOUT,
@@ -79,8 +82,21 @@ export async function execRemote(client, request, options = {}) {
       cleanup();
       if (error) {
         channel?.destroy();
+        log.error('SSH exec failed', {
+          event: 'ssh.exec.failed', command: request.command,
+          argCount: Array.isArray(request.args) ? request.args.length : 0,
+          timeoutMs, durationMs: Date.now() - startedAt, error,
+        });
         reject(error);
       } else {
+        log.debug('SSH exec completed', {
+          event: 'ssh.exec.completed', command: request.command,
+          argCount: Array.isArray(request.args) ? request.args.length : 0,
+          code: result?.code ?? null, signal: result?.signal ?? null,
+          stdoutBytes: typeof result?.stdout === 'string' ? Buffer.byteLength(result.stdout) : null,
+          stderrBytes: typeof result?.stderr === 'string' ? Buffer.byteLength(result.stderr) : null,
+          durationMs: Date.now() - startedAt,
+        });
         resolve(result);
       }
     };

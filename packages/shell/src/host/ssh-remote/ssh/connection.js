@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 
+import { getLogger } from '../../logging.js';
 import { resolveSshConfig } from './config.js';
 import {
   authenticationCandidates,
@@ -21,6 +22,7 @@ const DEFAULT_READY_TIMEOUT_MS = 20_000;
 const DEFAULT_INTERACTION_TIMEOUT_MS = 5 * 60_000;
 const MAX_PROXY_HOPS = 8;
 const require = createRequire(import.meta.url);
+const log = getLogger('ssh-remote.ssh');
 
 async function defaultClientFactory() {
   // Read current CommonJS exports after HMR instead of a cached ESM namespace.
@@ -122,9 +124,17 @@ async function attemptConnection(client, config, authentication, options, transp
           // The connection is already unusable.
         }
         client.destroy();
+        log.warn('SSH connection attempt failed', {
+          event: 'ssh.attempt.failed', hostname: config.hostname, port: config.port, user: config.user,
+          authType: authentication.type, error,
+        });
         Promise.resolve(transport?.close()).catch(() => {}).then(() => reject(error));
         return;
       }
+      log.info('SSH connection authenticated', {
+        event: 'ssh.ready', hostname: config.hostname, port: config.port, user: config.user,
+        authType: authentication.type, proxy: Boolean(transport),
+      });
       const channel = new SshControlChannel(client, config, {
         resources: transport ? [transport] : [],
       });
@@ -279,11 +289,23 @@ export async function connectResolvedSsh(config, options = {}) {
     } catch (error) {
       if (isAuthenticationError(error)) {
         lastAuthenticationError = error;
+        log.warn('SSH authentication method failed; trying next candidate', {
+          event: 'ssh.auth.fallback', hostname: config.hostname, port: config.port, user: config.user,
+          authType: authentication.type, error,
+        });
         continue;
       }
+      log.error('SSH connection failed', {
+        event: 'ssh.connect.failed', hostname: config.hostname, port: config.port, user: config.user,
+        authType: authentication.type, error,
+      });
       throw error;
     }
   }
+  log.error('SSH authentication failed for all candidates', {
+    event: 'ssh.auth.failed', hostname: config.hostname, port: config.port, user: config.user,
+    candidateCount: candidates.length, error: lastAuthenticationError,
+  });
   throw authenticationFailed(lastAuthenticationError);
 }
 

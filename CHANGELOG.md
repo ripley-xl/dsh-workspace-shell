@@ -1,4 +1,45 @@
+## dsh-workspace-shell 0.5.99 · dsh-workspace-guest 0.5.99（2026-12-19）
+
+- **按 DSH 插件配置规则重构同步（设计见 `docs/dsh-config-sync-design.md`）。** 只同步能由插件 Config schema 解释的 `cordis.patch.yml` 配置项：从活动 Loader 的 `Config` schema / `dsh-settings.describe()` 读取字段语义，字段级投影。`role('secret')` 丢弃本地值并保留远端字段，`role('credential-ref')`（OpenCode Go 的 `apiKeyEnv`、`accounts[].apiKeyEnv`）作为普通配置同步，字符串绝对路径/`file:`/`link:` 视为机器本地值保留远端，未声明字段不进入同步；未变化条目保留远端原始文本。
+- **移除整个偏好文件镜像与猜名启发式。** 删除 `PREFERENCE_ALLOWLIST`、`PREFERENCE_STATE_FIELDS`、`planPreferenceMirror`、`preferenceOwner`、`remote-state.js` 及自动/手动同步中的 `storages/*`、`.dsh-*.json` 扫描、上传、删除和字段猜测。Composer Plus 等把设置存放于私有存储的插件不再自动同步其设置；远端已有文件不删除、不覆盖。
+- **自动与手动同步共用单一引擎。** 手动“同步并更新”改用 `readDesktopState → buildTargetProjection → applyRemoteProjection`，保留旧 UI 返回结构但不再使用 append-only patch 与独立偏好规划；远端状态读取脚本只返回 manifest、patch 文本、凭据引用名。手动同步会把拒绝记录回写到共享同步状态。
+- **移除无 schema 条目的猜测与陈旧特判。** OpenCode Go 配置直接由真实 Config schema 驱动；没有 schema 的配置项标记 `unsupported-config-schema` 并保持远端原样。`autoIncompatible` 在目标版本匹配后清除；新增 `yaml` 依赖用于结构化解析。
+- **测试与文档。** 新增 schema 投影（序列化 schemastery 图、嵌套对象/数组/dict、secret/credential-ref/机器本地/未声明字段）与策略/手动同步回归测试；全量具名测试通过。
+
+### 升级方式
+
+```sh
+~/.dsh/bin/pnpm11 add file:/path/to/dsh-workspace-shell-0.5.99.tgz
+```
+
 # Changelog
+
+## dsh-workspace-shell 0.5.98 · dsh-workspace-guest 0.5.98（2026-12-19）
+
+- **修复 OpenCode Go 配置未同步到远端。** `apiKeyEnv` 这类凭据引用字段（值为环境变量/凭据引用名）被旧的密钥关键词规则误判为秘密值，导致整个 `opencode-go` 配置条目被跳过，远端仍保留不含账号池的旧配置。现在引用字段随插件配置同步，真正的密钥字段仍按原规则排除；对应凭据继续由凭据镜像单独同步。
+- **修复 Composer Plus 配置未同步到远端。** 该插件把多个用户开关分别存成 `storages/dsh-composer-plus/*.json`，其中 `board-progress`、`predict`、`resume`、`goal-check`、`board-switch`、`auto-backup` 等被“状态文件”命名启发式误排除。现在显式分类该插件的设置文件并同步；混合文件中的 `sessions`、`grants`、`version` 等机器本地状态字段保留远端的值，不会用本机会话状态覆盖远端；`active`、`idea-history`、`later`、`installed`、`session-branches` 等运行时状态仍不同步。
+- **修复陈旧的不兼容记录。** 远端依赖已经与 Desktop 规格一致时，旧的 `autoIncompatible` 记录会被清除，不再长期影响插件状态展示。
+- **日志脱敏精度修正。** 只对敏感字段名本身脱敏（如 `credentials`、`token`、`apiKey`），不再把 `credentialsSet`、`credentialError` 等统计/错误字段误涂黑，同时保持 `apiKeyEnv` 这类引用名可见以方便排查。
+- **测试更新。** 覆盖凭据引用配置同步、Composer Plus 设置同步与状态字段保留、远端读取脚本白名单、陈旧不兼容记录清理；Guest 版本随统一版本号同步，无功能改动。
+
+### 升级方式
+
+```sh
+~/.dsh/bin/pnpm11 add file:/path/to/dsh-workspace-shell-0.5.98.tgz
+```
+
+## dsh-workspace-shell 0.5.97 · dsh-workspace-guest 0.5.97（2026-12-19）
+
+- **补齐 Host 结构化日志。** 新增 `src/host/logging.js`，统一把 `debug`/`info`/`warn`/`error` 写成 JSON Lines：全部级别写入 `~/.dsh/ssh-remote/logs/manager.log`，`error` 同时写入 `~/.dsh/ssh-remote/logs/manager-errors.log`，并保留原有 `auto-connect.log` 纯文本传输跟踪。每条日志包含时间、级别、模块、事件名、上下文与脱敏后的错误对象（完整错误链、`code`、`stack`、`details`）。
+- **所有路由、Job 与后台异常落盘。** SSH Remote 与 workspace-shell 路由的同步失败和 Job 失败都会记录原始错误（含堆栈和耗时），不再只回传 `REMOTE_OPERATION_FAILED` 通用错误码；SSH 建连/认证/通道/exec/SFTP/端口转发、远端 DSH/Guest 对齐、插件与偏好同步、Desktop 自动同步、本地运行时启动/停止/升级失败，以及本地 Guest 打包失败都会写入日志。
+- **补充 info 与 debug 运行记录。** 记录服务生命周期、连接过程、通道关闭与重连计划、端口恢复、远端 Host 打开/附着/停止、同步计划与结果、Job 接收/完成、路由完成、SSH exec/SFTP 结果和自动同步状态转换。脱敏所有 token、密码、私钥、Cookie、凭据与带认证信息的 URL；日志默认 `debug`，每类文件最多保留 4 个分片（`manager.log` 单文件 4 MiB、`manager-errors.log` 2 MiB、`auto-connect.log` 4 MiB），可用 `DSH_WORKSPACE_SHELL_LOG_LEVEL`、`DSH_WORKSPACE_SHELL_LOG_DIR` 调整。
+- **测试更新。** 新增日志分级/错误双写/脱敏/轮转/错误链单元测试，以及真实 SSH Remote 路由与 Job 失败落盘的集成测试；现有传输、服务、路由和 UI 测试通过。Guest 版本随统一版本号同步，无功能改动。
+
+### 升级方式
+
+```sh
+~/.dsh/bin/pnpm11 add file:/path/to/dsh-workspace-shell-0.5.97.tgz
+```
 
 ## dsh-workspace-shell 0.5.96 · dsh-workspace-guest 0.5.96（2026-12-19）
 

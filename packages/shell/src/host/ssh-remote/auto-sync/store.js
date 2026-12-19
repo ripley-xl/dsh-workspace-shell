@@ -6,8 +6,10 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+import { getLogger } from '../../logging.js';
 import { normalizeWhitelist, defaultWhitelist } from './policy.js';
 
+const log = getLogger('ssh-remote.auto-sync.store');
 const MAX_WHITELIST = 512;
 const MAX_TARGETS = 128;
 const MAX_RECORDS = 512;
@@ -92,8 +94,21 @@ export class AutoSyncStore {
       this.state = validateState(JSON.parse(await this.fs.readFile(this.file, 'utf8')));
     } catch (error) {
       if (error?.code !== 'ENOENT') {
+        log.error('auto-sync state file is unreadable; resetting state', {
+          event: 'auto-sync.store.load.failed', file: this.file, error,
+        });
         // A damaged file must not kill sync; keep a private copy for repair.
-        try { await this.fs.rename(this.file, `${this.file}.damaged-${Date.now()}`); } catch { /* best effort */ }
+        try {
+          await this.fs.rename(this.file, `${this.file}.damaged-${Date.now()}`);
+        } catch (renameError) {
+          log.warn('failed to preserve damaged auto-sync state file', {
+            event: 'auto-sync.store.backup.failed', file: this.file, error: renameError,
+          });
+        }
+      } else {
+        log.debug('auto-sync state file does not exist; starting with defaults', {
+          event: 'auto-sync.store.created', file: this.file,
+        });
       }
       this.state = emptyState();
       await this.persist();
@@ -108,7 +123,13 @@ export class AutoSyncStore {
     const temporary = `${this.file}.${process.pid}.${randomUUID()}.tmp`;
     await this.fs.writeFile(temporary, `${JSON.stringify(this.state, null, 2)}\n`, { mode: 0o600 });
     await this.fs.rename(temporary, this.file);
-    try { await this.fs.chmod(this.file, 0o600); } catch { /* platform mode */ }
+    try {
+      await this.fs.chmod(this.file, 0o600);
+    } catch (error) {
+      log.debug('auto-sync state file mode could not be restricted', {
+        event: 'auto-sync.store.chmod.failed', file: this.file, error,
+      });
+    }
   }
 
   async update(mutate) {

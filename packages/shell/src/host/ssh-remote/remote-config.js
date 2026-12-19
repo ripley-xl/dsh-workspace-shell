@@ -10,12 +10,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+import { getLogger } from '../logging.js';
 import { resolveRemoteHome, shellQuote } from './shell.js';
 import { SshRemoteError } from './ssh/errors.js';
 
 const PROFILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const ENTRY_ID = /^-\s+id:\s*([A-Za-z0-9][A-Za-z0-9._-]{0,127})\s*$/u;
 const MAX_PATCH_BYTES = 512 * 1024;
+const log = getLogger('ssh-remote.remote-config');
 
 /** Never ship the Desktop's own management entries to a guest profile. */
 const NEVER_SYNC_IDS = new Set(['workspace-shell', 'ssh-remote']);
@@ -104,7 +106,10 @@ export async function readLocalProfilePatch(home, profileId, { fs: fsImpl = fs }
   try {
     const text = await fsImpl.readFile(file, 'utf8');
     return text.length > MAX_PATCH_BYTES ? '' : text;
-  } catch {
+  } catch (cause) {
+    log.debug('local profile patch is unavailable', {
+      event: 'remote-config.local-patch.failed', profileId, error: cause,
+    });
     return '';
   }
 }
@@ -120,7 +125,10 @@ export async function readLocalProfileDependencies(home, profileId, { fs: fsImpl
     const manifest = JSON.parse(await fsImpl.readFile(path.join(home, 'profiles', profileId, 'package.json'), 'utf8'));
     const dependencies = manifest?.dependencies;
     return dependencies && typeof dependencies === 'object' && !Array.isArray(dependencies) ? dependencies : null;
-  } catch {
+  } catch (cause) {
+    log.debug('local profile dependencies are unavailable', {
+      event: 'remote-config.local-dependencies.failed', profileId, error: cause,
+    });
     return null;
   }
 }
@@ -137,7 +145,12 @@ export async function readRemoteProfilePatch(channel, profileId, { signal } = {}
     signal,
     maxStdoutBytes: MAX_PATCH_BYTES,
   });
-  if (result.code !== 0) throw new SshRemoteError('REMOTE_CONFIG_SYNC_FAILED', 'The remote profile configuration could not be read.');
+  if (result.code !== 0) {
+    log.error('failed to read remote profile configuration', {
+      event: 'remote-config.remote-patch.failed', profileId, exitCode: result.code,
+    });
+    throw new SshRemoteError('REMOTE_CONFIG_SYNC_FAILED', 'The remote profile configuration could not be read.');
+  }
   return result.stdout;
 }
 
@@ -154,7 +167,12 @@ async function remoteFileExists(channel, file, { signal } = {}) {
     command: 'sh',
     args: ['-c', `test -f ${quoteRemote(file)} && printf yes || printf no`],
     signal,
-  }).catch(() => null);
+  }).catch((cause) => {
+    log.debug('failed to probe remote configuration file existence', {
+      event: 'remote-config.exists-probe.failed', file, error: cause,
+    });
+    return null;
+  });
   return result?.code === 0 && String(result.stdout).trim() === 'yes';
 }
 
@@ -200,9 +218,27 @@ export async function appendRemotePatch(channel, {
   // the case that must not leave an unvalidated file behind.
   const restore = async () => {
     const restored = existed
-      ? await channel.exec({ command: 'sh', args: ['-c', `mv -f ${quoteRemote(backup)} ${quoteRemote(target)} 2>/dev/null`], signal: undefined }).catch(() => null)
-      : await channel.exec({ command: 'sh', args: ['-c', `rm -f ${quoteRemote(target)}`], signal: undefined }).catch(() => null);
-    return restored?.code === 0;
+      ? await channel.exec({ command: 'sh', args: ['-c', `mv -f ${quoteRemote(backup)} ${quoteRemote(target)} 2>/dev/null`], signal: undefined }).catch((cause) => {
+        log.error('failed to restore remote profile patch from backup', {
+          event: 'remote-config.restore.failed', profileId, target, backup, existed, error: cause,
+        });
+        return null;
+      })
+      : await channel.exec({ command: 'sh', args: ['-c', `rm -f ${quoteRemote(target)}`], signal: undefined }).catch((cause) => {
+        log.error('failed to remove rejected remote profile patch', {
+          event: 'remote-config.restore.failed', profileId, target, existed, error: cause,
+        });
+        return null;
+      });
+    if (restored?.code !== 0) {
+      log.error('restoring remote profile patch did not succeed', {
+        event: 'remote-config.restore.failed', profileId, target, backup, existed,
+        exitCode: restored?.code ?? null,
+      });
+      return false;
+    }
+    log.info('restored remote profile patch', { event: 'remote-config.restore.completed', profileId, target, existed });
+    return true;
   };
 
   let kept = entries.slice();
@@ -227,7 +263,11 @@ export async function appendRemotePatch(channel, {
       try {
         await channel.upload(local, temporary, { signal });
       } finally {
-        await fs.unlink(local).catch(() => {});
+        await fs.unlink(local).catch((cause) => {
+          log.debug('failed to remove temporary remote patch upload file', {
+            event: 'remote-config.temp-unlink.failed', local, error: cause,
+          });
+        });
       }
       const move = await channel.exec({
         command: 'sh', args: ['-c', `mv -f ${quoteRemote(temporary)} ${quoteRemote(target)}`], signal,
@@ -267,7 +307,12 @@ export async function appendRemotePatch(channel, {
   } catch (cause) {
     // The merged file may already be live: whatever went wrong, the profile
     // is put back before the failure surfaces.
-    if (replaced) await restore().catch(() => {});
+    log.error('appending remote profile patch failed', {
+      event: 'remote-config.append.failed', profileId, replaced, entries: entries.length, error: cause,
+    });
+    if (replaced) await restore().catch((restoreError) => {
+      log.error('remote profile patch rollback threw', { event: 'remote-config.restore.failed', profileId, error: restoreError });
+    });
     throw cause instanceof SshRemoteError ? cause
       : new SshRemoteError('REMOTE_CONFIG_SYNC_FAILED', 'The remote configuration could not be replaced.', { cause });
   }

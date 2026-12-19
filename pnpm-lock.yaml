@@ -35,6 +35,9 @@ importers:
       ssh2:
         specifier: ^1.17.0
         version: 1.17.0
+      yaml:
+        specifier: ^2.9.1
+        version: 2.9.1
 
   packages/guest: {}
 
@@ -55,6 +58,9 @@ importers:
       ssh2:
         specifier: ^1.17.0
         version: 1.17.0
+      yaml:
+        specifier: ^2.9.1
+        version: 2.9.1
 
   packages/tianshu-profile:
     dependencies:

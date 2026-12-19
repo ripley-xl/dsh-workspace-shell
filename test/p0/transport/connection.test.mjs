@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { createServer } from 'node:net';
 import test from 'node:test';
 
 import { connectResolvedSsh } from '../../../packages/shell/src/host/ssh-remote/ssh/connection.js';
@@ -110,6 +111,41 @@ test('cancelling an unfinished SSH connection closes the client', async () => {
   await assert.rejects(connecting, { code: 'OPERATION_CANCELLED' });
   assert.equal(client.ended, true);
   assert.equal(client.destroyed, true);
+});
+
+test('a cancelled handshake ignores ssh2 errors emitted while the socket closes', async (t) => {
+  let peer;
+  const server = createServer((socket) => {
+    peer = socket;
+    socket.on('error', () => {});
+    socket.resume();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    peer?.destroy();
+    await new Promise((resolve) => server.close(() => resolve()));
+  });
+
+  const controller = new AbortController();
+  const connecting = connectResolvedSsh(baseConfig({
+    hostname: '127.0.0.1',
+    port: server.address().port,
+    identityAgent: null,
+  }), {
+    authCallbacks: { password: async () => 'unused' },
+    env: {},
+    interactive: true,
+    signal: controller.signal,
+  });
+  const [socket] = await once(server, 'connection');
+  await new Promise((resolve) => setImmediate(resolve));
+  controller.abort();
+  await assert.rejects(connecting, { code: 'OPERATION_CANCELLED' });
+
+  // The peer's FIN arrives after cleanup() removed the attempt's error listener.
+  // ssh2 then emits "Connection lost before handshake" on the client.
+  socket.end();
+  await new Promise((resolve) => setTimeout(resolve, 50));
 });
 
 test('transport failures use SSH_CONNECTION_FAILED', async () => {

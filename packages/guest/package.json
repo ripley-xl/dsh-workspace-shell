@@ -1,6 +1,6 @@
 {
   "name": "dsh-workspace-guest",
-  "version": "0.5.95",
+  "version": "0.5.96",
   "private": true,
   "type": "module",
   "description": "Guest-side workspace bridge for DSH Web profiles",

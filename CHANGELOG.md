@@ -1,5 +1,15 @@
 # Changelog
 
+## dsh-workspace-shell 0.5.96 · dsh-workspace-guest 0.5.96（2026-12-19）
+
+- **修复取消 SSH 握手后 host 进程崩溃。** 连接在 TCP 已建立、SSH banner 尚未收到时被取消（断开、关闭或超时），ssh2 会在对端关闭后补发 `Connection lost before handshake`。原清理流程已经移除了 client 的 `error` 监听，这个迟到的错误因此成为未捕获异常，使 DSH host 以 1 退出。现在失败清理会保留一个 `error` 监听直到连接销毁；新增基于真实 ssh2 client 与本地 TCP 服务端的回归测试。Guest 版本随统一版本号同步，无功能改动。
+
+### 升级方式
+
+```sh
+~/.dsh/bin/pnpm11 add file:/path/to/dsh-workspace-shell-0.5.96.tgz
+```
+
 ## dsh-workspace-shell 0.5.95 · dsh-workspace-guest 0.5.95（2026-12-17）
 
 - **修复「自动排除项」点击后只有箭头旋转、内容不展开。** 补上折叠面板的展开规则（`.details.open .details-panel { grid-template-rows: 1fr }`），并加回归测试同时验证 `aria-expanded`、展开类名和样式规则。

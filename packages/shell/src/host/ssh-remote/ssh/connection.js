@@ -111,6 +111,11 @@ async function attemptConnection(client, config, authentication, options, transp
       settled = true;
       cleanup();
       if (error) {
+        // ssh2 can emit a late protocol error (for example, "Connection lost
+        // before handshake") when an aborted socket receives the peer's FIN.
+        // cleanup() has already removed onError, so keep a sink attached until
+        // the client is closed to prevent an uncaught 'error' event.
+        client.on('error', () => {});
         try {
           client.end();
         } catch {
